@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   KB_PROJECTION_KEY,
+  KB_RULES_VERSION,
   KB_STATE_VERSION,
   KB_USAGE,
   KbStateError,
@@ -298,4 +299,257 @@ test('durability stays unconfirmed until the flush that follows the settle succe
   rejectFlush();
   await settle();
   assert.equal(rejecting.read().durability, 'unconfirmed', 'a rejected flush confirms nothing');
+});
+
+/* -------------------------------------------------------------------------- */
+/* `/kb index`: the one verb that works instead of deciding a value            */
+/* -------------------------------------------------------------------------- */
+
+test('`/kb on` 之后一次成功的 `/kb index` 不关掉开关（v1 会静默置 false）', async () => {
+  const harness = createHarness();
+  const invocations = [];
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => true,
+    index: async (invocation) => {
+      invocations.push(invocation);
+      return { kind: 'success', text: '本次处理 120 个文档' };
+    },
+  });
+
+  await harness.execute('/kb on');
+  const afterOn = harness.state();
+  assert.equal(harness.read().enabled, true);
+
+  const indexed = await harness.execute('/kb index');
+  assert.equal(indexed.kind, 'success');
+  assert.equal(indexed.text, '本次处理 120 个文档', '处理器给的文本必须原样交回调用方');
+
+  // This is the v1 bug, stated as an assertion: v1 read every successful settle as
+  // `enabled = argument === 'on'`, so one perfectly good `/kb index` silently turned
+  // a working knowledge base **off**. A crawl that succeeded must never be a switch
+  // decision — up or down.
+  assert.equal(harness.read().enabled, true, '/kb index 不得移动开关');
+  assert.equal(harness.state().settledSeq, afterOn.settledSeq,
+    'index 不是开关决策，不得覆盖最后一次真正决定开关的 settle');
+  assert.equal(harness.read().pending, false, '这次 run 已经 settle，不能留在 pending 里');
+
+  // The processor is handed the invocation, not a bare string: it needs `rawInput`
+  // to know which roots the caller named.
+  assert.equal(invocations.length, 1);
+  assert.equal(typeof invocations[0].commandId, 'string');
+  assert.equal(typeof invocations[0].rawInput, 'string');
+});
+
+test('v2 的纯规则：只有 on/off 移动开关，` index` 的成功 settle 什么都不改（与是否接线无关）', () => {
+  // The command handler and the projection are two different witnesses for the same
+  // rule. The test above proves the wiring routes `/kb index` to a success settle;
+  // this one proves the fold itself is what refuses to read that settle as a value,
+  // so a Host that wires a processor differently still cannot resurrect the v1 bug.
+  const harness = createHarness();
+
+  harness.append('command/run', { commandId: 'cmd-a', name: 'kb', args: ' on', source: { kind: 'user' } });
+  harness.append('command/done', { commandId: 'cmd-a', kind: 'success', text: '知识库已开启' });
+  const settledByOn = harness.state().settledSeq;
+  assert.equal(harness.state().enabled, true);
+
+  harness.append('command/run', { commandId: 'cmd-b', name: 'kb', args: ' index', source: { kind: 'user' } });
+  harness.append('command/done', { commandId: 'cmd-b', kind: 'success', text: '本次处理 120 个文档' });
+  assert.equal(harness.state().enabled, true, 'index 的成功 settle 不得移动开关');
+  assert.equal(harness.state().settledSeq, settledByOn, 'settledSeq 仍停在上一次真正的开关决策');
+  assert.deepEqual(harness.state().pending, {}, 'settle 之后 pending 必须清空');
+
+  // Positive control: on the very same path `off` does move the switch, so the two
+  // assertions above are not "nothing ever happens here".
+  harness.append('command/run', { commandId: 'cmd-c', name: 'kb', args: ' off', source: { kind: 'user' } });
+  harness.append('command/done', { commandId: 'cmd-c', kind: 'success', text: '知识库已关闭' });
+  assert.equal(harness.state().enabled, false);
+  assert.ok(harness.state().settledSeq > settledByOn);
+});
+
+test('v2 规则被版本化：rulesVersion 1 的旧行被丢弃，同一行标成 2 就通过', () => {
+  const harness = createHarness();
+  const row = { enabled: false, pending: {}, rulesVersion: 1, settledSeq: 3, inheritedEventCount: 0 };
+
+  // A v1 row may record "off" whose cause was an index run, so it cannot be trusted
+  // and is rejected; the kernel then folds the key from `init` again, replaying every
+  // historical /kb on|off. Forgetting a toggle would be the unsafe direction.
+  assert.throws(
+    () => harness.projection.stateSchema.parse(row),
+    (error) => error instanceof KbStateError && error.code === 'kb-state-invalid',
+  );
+  assert.equal(KB_RULES_VERSION, 2, 'the v1 bug is only fixed if the rules revision moved');
+
+  // The same row under the current revision parses, which proves the refusal above is
+  // about the rules version and not about some other field.
+  const accepted = harness.projection.stateSchema.parse({ ...row, rulesVersion: 2 });
+  assert.equal(accepted.enabled, false);
+});
+
+test('on → index → off：中间那次 index 不改变最终结果', async () => {
+  const harness = createHarness();
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => true,
+    index: async () => ({ kind: 'success', text: '本次处理 50 个文档' }),
+  });
+
+  await harness.execute('/kb on');
+  assert.equal(harness.read().enabled, true);
+
+  const indexed = await harness.execute('/kb index');
+  assert.equal(indexed.kind, 'success');
+  assert.equal(harness.read().enabled, true, 'index 既不开也不关');
+
+  await harness.execute('/kb off');
+  assert.equal(harness.read().enabled, false, '最后那次 off 才是最终值');
+  assert.equal(harness.read().pending, false);
+});
+
+test('未接 index 处理器时 `/kb index` 报“未接线”，开关保持原值', async () => {
+  const harness = createHarness();
+  // No `index`: this Host has no crawl at all.
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => true,
+  });
+  await harness.execute('/kb on');
+
+  const unwired = await harness.execute('/kb index');
+  assert.equal(unwired.kind, 'error', '没爬过就不能报成功：那会让人以为索引已经填好');
+  assert.ok(unwired.text.startsWith('/kb index 未接线：'),
+    `文本必须说明这台 Host 没有爬取能力，实际：${unwired.text}`);
+  assert.equal(harness.read().enabled, true, '未接线也不得移动开关');
+
+  // The other direction too: an unwired verb must not be readable as "turned on" when
+  // the switch was never on.
+  const closed = createHarness();
+  await installKbCommand({
+    ctx: closed.ctx,
+    projectionHandle: closed.projectionHandle,
+    flush: async () => true,
+  });
+  const stillClosed = await closed.execute('/kb index');
+  assert.equal(stillClosed.kind, 'error');
+  assert.equal(closed.read().enabled, false);
+});
+
+test('index 处理器抛错：文本只带稳定 code，消息里的路径不进入文本，开关不变', async () => {
+  const harness = createHarness();
+  const leak = 'C:\\Users\\someone\\云空间\\薪资表.xlsx';
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => true,
+    index: async () => {
+      const error = new Error(`crawl failed: ${leak}`);
+      error.code = 'KB_INGEST_CRAWLER_UNAVAILABLE';
+      throw error;
+    },
+  });
+  await harness.execute('/kb on');
+
+  const failed = await harness.execute('/kb index');
+  assert.equal(failed.kind, 'error');
+  assert.ok(failed.text.startsWith('/kb index 执行失败：'), `实际：${failed.text}`);
+  assert.ok(failed.text.includes('KB_INGEST_CRAWLER_UNAVAILABLE'), '稳定 code 必须出现在文本里，否则没法排查');
+  // A provider message can carry a path or a file name; the switch quotes the code
+  // and nothing else, so a failed crawl cannot become a corpus disclosure.
+  assert.equal(failed.text.includes('薪资表'), false, '处理器消息里的文件名不得转给用户');
+  assert.equal(failed.text.includes(leak), false);
+  assert.equal(harness.read().enabled, true, '抓取失败不是“关闭知识库”');
+
+  // Anything that is not a stable code collapses to UNKNOWN: an arbitrary string is
+  // neither loggable nor safe to echo.
+  for (const thrown of [
+    () => { throw new Error('boom'); },
+    () => { const error = new Error('boom'); error.code = 'kb lowercase'; throw error; },
+  ]) {
+    const unknown = createHarness();
+    await installKbCommand({
+      ctx: unknown.ctx,
+      projectionHandle: unknown.projectionHandle,
+      flush: async () => true,
+      index: async () => thrown(),
+    });
+    const result = await unknown.execute('/kb index');
+    assert.equal(result.kind, 'error');
+    assert.equal(result.text, '/kb index 执行失败：UNKNOWN');
+  }
+});
+
+test('index 处理器返回非法形状：报“不可用”，绝不当成成功', async () => {
+  const cases = [
+    ['kind 不认识', async () => ({ kind: 'weird', text: '看起来成功了' })],
+    ['success 但没有 text', async () => ({ kind: 'success' })],
+    ['text 不是字符串', async () => ({ kind: 'success', text: 42 })],
+    ['返回 undefined', async () => undefined],
+  ];
+  for (const [label, index] of cases) {
+    const harness = createHarness();
+    await installKbCommand({
+      ctx: harness.ctx,
+      projectionHandle: harness.projectionHandle,
+      flush: async () => true,
+      index,
+    });
+    const result = await harness.execute('/kb index');
+    assert.equal(result.kind, 'error', `${label}：必须是 error，不能把不认识的结果当成功`);
+    assert.ok(result.text.includes('不可用的结果'), `${label}：实际文本 ${result.text}`);
+    assert.equal(harness.read().enabled, false, `${label}：不得移动开关`);
+  }
+
+  // Positive control: a well-formed `error` result passes through untouched, so the
+  // rule above refuses *shapes* rather than all processors that fail.
+  const passthrough = createHarness();
+  await installKbCommand({
+    ctx: passthrough.ctx,
+    projectionHandle: passthrough.projectionHandle,
+    flush: async () => true,
+    index: async () => ({ kind: 'error', text: '处理器说自己失败了' }),
+  });
+  const passed = await passthrough.execute('/kb index');
+  assert.equal(passed.kind, 'error');
+  assert.equal(passed.text, '处理器说自己失败了');
+});
+
+test('index 成功不推进 settledSeq：durability 仍按上一次开关 settle，也不会再触发一次 flush', async () => {
+  const harness = createHarness();
+  let flushes = 0;
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => {
+      flushes += 1;
+      return true;
+    },
+    index: async () => ({ kind: 'success', text: '本次处理 120 个文档' }),
+  });
+
+  await harness.execute('/kb on');
+  await settle();
+  const afterOn = harness.state();
+  assert.equal(harness.read().durability, 'confirmed', 'on 的 settle 已被 flush 确认');
+  assert.equal(flushes, 1);
+
+  await harness.execute('/kb index');
+  await settle();
+  // Measured, not assumed: the fold deliberately leaves `settledSeq` on the last
+  // settle that decided the switch, so the durability witness keeps reporting the
+  // durability of *that* settle. If it advanced, an unrelated command would be able
+  // to degrade a confirmed switch to `unconfirmed`.
+  assert.equal(harness.state().settledSeq, afterOn.settledSeq, 'index 不推进 settledSeq');
+  assert.equal(flushes, 1, 'index 不移动开关，就没有需要新确认的 settle');
+  assert.equal(harness.read().durability, 'confirmed',
+    '一次与开关无关的命令，不能把已确认的开关降级成 unconfirmed');
+
+  // `off` really does decide the switch, so it earns its own flush.
+  await harness.execute('/kb off');
+  await settle();
+  assert.ok(harness.state().settledSeq > afterOn.settledSeq);
+  assert.equal(flushes, 2);
+  assert.equal(harness.read().durability, 'confirmed');
 });

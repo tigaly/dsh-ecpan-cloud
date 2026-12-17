@@ -1,12 +1,12 @@
 /**
- * The business half of `kb_search` / `kb_read`.
+ * The business half of `kb_search` / `kb_read` / `kb_index`.
  *
  * `./tools.mjs` owns *whether* a call may run — visibility, refusal, the re-check
  * in the body — and takes the two bodies as injected functions. This file is the
  * thing it delegates to, so it owns the two questions a tool body actually
  * answers: **which hits may a model see**, and **may this citation still be read**.
  *
- * Every collaborator is injected (`searchKnowledge`, `readIndex`,
+ * Every collaborator is injected (`searchKnowledge`, `readIndex`, `runIndex`,
  * `authorizedGroupIds`, `decode`, `verdict`, `readKnowledge`, the clock). That is
  * partly so this file can be exercised without a Host and partly because the call
  * sites live in modules that are being rewritten in parallel: a body that reached
@@ -730,6 +730,11 @@ export const MODEL_VISIBLE_FIELDS = Object.freeze([
   'modifiedAt', 'bodyIndexed', 'source',
   // `kb_read`'s body: the text itself and its truncation accounting.
   'text', 'textLength', 'maxChars',
+  // `kb_index`'s answer: the chunk it honoured, the per-root crawl receipts
+  // (`documents`/`filesSeen`/`bytesRead`/`skipped`/`stopReason`) and whether another
+  // call continues the same corpus. Every one of these numbers is the pipeline's.
+  'chunk', 'totals', 'continues', 'documents', 'filesSeen', 'bytesRead',
+  'skipped', 'stopReason', 'unsupported', 'tooLarge', 'unchanged',
   // `coverage`/`bodyIndex` detail (stable codes only, never a provider message).
   'complete', 'scannedCount', 'failures', 'ok', 'code',
 ]);
@@ -873,6 +878,207 @@ export function createKbSearch({ searchKnowledge, readIndex, authorizedGroupIds,
       coverage,
       roots,
       bodyIndex,
+    });
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* kb_index                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/** The default `chunk`: how many new documents one call may add. */
+export const KB_INDEX_CHUNK_DEFAULT = 120;
+
+/**
+ * The hard ceiling on `chunk`.
+ *
+ * A crawl is measured in hundreds of provider requests (a listing walk plus one
+ * download per text file), so the caller declares how much work one call may do.
+ * A value above the ceiling is **refused**, not clamped: a caller that asked for
+ * 5 000 and silently got 500 would believe a much larger slice of the corpus was
+ * indexed than really was.
+ */
+export const KB_INDEX_CHUNK_MAX = 500;
+
+function chunkOf(value) {
+  if (value === undefined || value === null) return KB_INDEX_CHUNK_DEFAULT;
+  if (!Number.isSafeInteger(value) || value < 1 || value > KB_INDEX_CHUNK_MAX) {
+    throw new KbToolImplError(KB_INVALID_ARGUMENT, 'chunk-not-an-integer-in-range');
+  }
+  return value;
+}
+
+/**
+ * One counter the pipeline reported, or a named refusal.
+ *
+ * Deliberately not `?? 0`: a count this file invented would read to a model as
+ * "the crawl indexed nothing", which is a different answer from "the crawl did
+ * not say". Every number in a `kb_index` result is either reported by the run or
+ * the exact sum of reported numbers.
+ */
+function reportedCount(value, reason) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new KbToolImplError(KB_UPSTREAM_INVALID, reason);
+  }
+  return value;
+}
+
+/** The skip buckets `ingest.mjs` reports; a phone-book of other keys is not forwarded. */
+const SKIP_BUCKETS = Object.freeze(['unsupported', 'tooLarge', 'unchanged']);
+
+/**
+ * The `skipped` figure(s), forwarded exactly as the pipeline reported them: a
+ * plain count for a caller-supplied pipeline, or the ingest helper's
+ * `{ unsupported, tooLarge, unchanged }` buckets. Absent stays absent rather than
+ * becoming a confident `0`.
+ */
+function skippedOf(value) {
+  if (Number.isSafeInteger(value) && value >= 0) return value;
+  if (!isObjectLike(value)) return undefined;
+  const buckets = {};
+  for (const field of SKIP_BUCKETS) {
+    const count = value[field];
+    if (Number.isSafeInteger(count) && count >= 0) buckets[field] = count;
+  }
+  return Object.keys(buckets).length > 0 ? Object.freeze(buckets) : undefined;
+}
+
+/**
+ * The stable codes of one root's failures — the same reduction `coverageOf` does
+ * for a search's `coverage.failures`.
+ *
+ * `id` and `name` are a space/file identifier and a file name (`ingest.mjs`
+ * `failureOf`), so only the code survives: a failure list is a diagnostic, not a
+ * second way to leak a corpus. The list is kept whole (no cap) so it stays
+ * consistent with the exact count in `totals.failures`.
+ */
+function failureCodesOf(value) {
+  if (!Array.isArray(value)) {
+    throw new KbToolImplError(KB_UPSTREAM_INVALID, 'index-run-result-failures');
+  }
+  return Object.freeze(value.map((failure) => {
+    const code = failure?.code;
+    return typeof code === 'string' && STABLE_CODE.test(code) ? code : KB_UPSTREAM_INVALID;
+  }));
+}
+
+/**
+ * One root's crawl result, in the shape this tool publishes.
+ *
+ * The input is `src/kb/ingest.mjs`'s own result
+ * (`{ documents, filesSeen, bytesRead, skipped, truncated, stopReason, failures }`),
+ * which `src/index.mjs` `ingestKnowledgeRootOnce` returns verbatim. Nothing here
+ * is re-derived except `skipped` (forwarded) and `failures` (reduced to codes).
+ *
+ * @throws {@link KbToolImplError} `KB_UPSTREAM_INVALID` when a documented field is
+ *   missing or malformed — a shape this file cannot read is not a zero.
+ */
+function indexedRootOf(entry) {
+  if (!isObjectLike(entry)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'index-run-result-entry');
+  const rootId = textOf(entry.rootId, 256);
+  if (rootId === undefined) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'index-run-result-root-id');
+  const result = entry.result;
+  if (!isObjectLike(result)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'index-run-result');
+  if (typeof result.truncated !== 'boolean') {
+    // `continues` is decided by this flag alone, so guessing here would either stop
+    // a half-built index or promise work that will never be done.
+    throw new KbToolImplError(KB_UPSTREAM_INVALID, 'index-run-result-truncated');
+  }
+  const skipped = skippedOf(result.skipped);
+  const stopReason = result.stopReason === undefined || result.stopReason === null
+    ? null
+    : textOf(result.stopReason, 128);
+  if (stopReason === undefined) {
+    throw new KbToolImplError(KB_UPSTREAM_INVALID, 'index-run-result-stop-reason');
+  }
+  return Object.freeze({
+    rootId,
+    documents: reportedCount(result.documents, 'index-run-result-documents'),
+    filesSeen: reportedCount(result.filesSeen, 'index-run-result-files-seen'),
+    bytesRead: reportedCount(result.bytesRead, 'index-run-result-bytes-read'),
+    ...(skipped === undefined ? {} : { skipped }),
+    truncated: result.truncated,
+    stopReason,
+    failures: failureCodesOf(result.failures),
+  });
+}
+
+/**
+ * Build `kb_index` — the **explicit, bounded, resumable** index trigger.
+ *
+ * ## Why a tool and not a side effect
+ * Filling the index walks an authorized space and downloads every text file in it:
+ * hundreds of provider requests. Nothing in this plugin may do that on its own — a
+ * crawl started from a search would spend the user's quota and time without being
+ * asked, and a Host stuck crawling looks exactly like a broken Host. So the crawl
+ * is only ever reached through this tool, with a `chunk` bound and a `continues`
+ * flag the caller can act on.
+ *
+ * ## Contract (the Host must provide `runIndex`)
+ * `runIndex({ rootIds, chunk })` resolves to
+ * `{ results: [{ rootId, result }] }`, where `result` is `src/kb/ingest.mjs`'s own
+ * crawl result: `{ documents, filesSeen, bytesRead, skipped, truncated,
+ * stopReason, failures }`. `src/index.mjs`'s `ingestKnowledgeRootOnce` already
+ * returns exactly that shape, so a Host wraps it once per requested root. A root
+ * that could not be crawled at all belongs in `failures` (or the call throws) —
+ * this file never turns a missing root into a silent zero.
+ *
+ * This file re-shapes nothing it was handed: the counts in the result are the
+ * pipeline's own counts, and `totals` is their exact sum.
+ *
+ * @param {object} options
+ * @param {(input: {rootIds?: string[], chunk: number}) => Promise<object>} options.runIndex
+ *   the injected crawl entry point (the Host owns grants, transport and the index).
+ * @param {() => number} [options.now]
+ * @returns {(args: object) => Promise<object>}
+ *   Accepts `{ rootIds?, chunk? }` — exactly the parameters `./tools.mjs` publishes
+ *   for `kb_index` — and resolves to
+ *   `{ observedAt, chunk, roots, totals, continues }`:
+ *   - `roots`: one `{ rootId, documents, filesSeen, bytesRead, skipped, truncated,
+ *     stopReason, failures }` per crawled root (`failures` = stable codes);
+ *   - `totals`: `{ documents, filesSeen, bytesRead, failures }`, exact sums;
+ *   - `continues`: `true` when any root reported `truncated` — calling again with a
+ *     fresh `chunk` keeps advancing the same corpus.
+ */
+export function createKbIndex({ runIndex, now = Date.now } = {}) {
+  assertFunction(runIndex, 'runIndex');
+  assertFunction(now, 'now');
+
+  return async function kbIndex(args = {}) {
+    if (!isObjectLike(args)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'arguments-not-an-object');
+    const rootIds = rootIdsOf(args.rootIds);
+    const chunk = chunkOf(args.chunk);
+
+    let envelope;
+    try {
+      envelope = await runIndex({ rootIds, chunk });
+    } catch (error) {
+      // The pipeline's stable code is kept (`KB_INGEST_CRAWLER_UNAVAILABLE`,
+      // `KB_INDEX_SERVICE_INVALID_ARGUMENT`, …); its message is not, because a
+      // provider message can carry a path, an id or a signed address.
+      throw new KbToolImplError(codeOf(error), 'index-run-threw');
+    }
+    if (!isObjectLike(envelope) || !Array.isArray(envelope.results)) {
+      throw new KbToolImplError(KB_UPSTREAM_INVALID, 'index-run-envelope');
+    }
+
+    const roots = envelope.results.map(indexedRootOf);
+    const totals = { documents: 0, filesSeen: 0, bytesRead: 0, failures: 0 };
+    for (const root of roots) {
+      totals.documents += root.documents;
+      totals.filesSeen += root.filesSeen;
+      totals.bytesRead += root.bytesRead;
+      totals.failures += root.failures.length;
+    }
+
+    return deepFreeze({
+      observedAt: now(),
+      chunk,
+      roots,
+      totals,
+      // Decided by the pipeline's own flag and nothing else: an optimistic "probably
+      // finished" would leave a caller with a half-built index and no way to know.
+      continues: roots.some((root) => root.truncated === true),
     });
   };
 }

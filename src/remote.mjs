@@ -22,6 +22,13 @@ export const ECPAN_CLOUD_REMOTE_METHODS = Object.freeze([
   // 面板需要「按名字选云盘群组空间」：该空间没有名称搜索接口，只能由 Host 枚举后
   // 收敛成 { spaceId, name }。见 `cloud/management.mjs` 的 `listGroupDisks`。
   'groupDisksList',
+  // 用户的心智是「把哪个空间接进来当知识库」，不是「手工拼一张 Grant」。这三个方法
+  // 把 Grant 降为后台实现：一次添加 = 白名单 + 建 Grant + 启用。它们不是新的授权
+  // 捷径——每次写前仍由 Host 实时校验账号，Grant 的 provider/epoch/revision 校验
+  // 一个不少（见 `cloud/management.mjs` 的 `addSource`/`removeSource`）。
+  'sourcesList',
+  'sourcesAdd',
+  'sourcesRemove',
 ]);
 
 function marker() {
@@ -288,6 +295,11 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
     groupsSearch(providerId, keyword) { return this.invoke(() => this.management.groupsSearch(providerId, keyword)); }
     groupsResolve(providerId, groupIds) { return this.invoke(() => this.management.groupsResolve(providerId, groupIds)); }
     groupDisksList(providerId) { return this.invoke(() => this.management.groupDisksList(providerId)); }
+    // 参数名就是线格式：`source` 与 `sourceId` 必须和 `remote-contribution.mjs` 里
+    // 声明的参数名一致，否则 Gateway 会把它当成一个多余参数拒掉。
+    sourcesList(providerId) { return this.invoke(() => this.management.sourcesList(providerId)); }
+    sourcesAdd(providerId, source) { return this.invoke(() => this.management.sourcesAdd(providerId, source)); }
+    sourcesRemove(providerId, sourceId) { return this.invoke(() => this.management.sourcesRemove(providerId, sourceId)); }
   }
 
   Object.defineProperty(EcpanCloudController.prototype, REMOTE_METHOD_DESCRIPTOR, {

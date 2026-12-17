@@ -156,10 +156,16 @@ test('真实 Typert/Gateway：全部端点可调，管理读写到达 Host store
   assert.equal(success(await remote.ecpanCloud.settingsGet('bot-1')).config.enabled, false);
   assert.equal(success(await remote.ecpanCloud.account('bot-1')).cloudSubject, 'u-alpha');
   const configured = success(await remote.ecpanCloud.settingsSet('bot-1', {
-    enabled: true, domains: { drive: true, groups: true }, groups: { authorizedGroupIds: ['g456'] },
+    enabled: true,
+    domains: { drive: true, groups: true },
+    groups: { authorizedGroupIds: ['g456'] },
+    // `groupDisks` 必须在结果 codec 里声明：否则它会在浏览器侧被剥掉，面板下一次
+    // 保存配置就会把 `sourcesAdd` 写入的授权空间静默清空。
+    groupDisks: { authorizedSpaceIds: ['750780'] },
   }));
   assert.equal(configured.config.enabled, true);
   assert.deepEqual(configured.config.groups.authorizedGroupIds, ['456']);
+  assert.deepEqual(configured.config.groupDisks.authorizedSpaceIds, ['750780']);
   assert.equal(host.ecpanCloud.settings.get('bot-1').domains.drive, true);
 
   const grant = success(await remote.ecpanCloud.grantsCreate('bot-1', draft()));
@@ -178,6 +184,26 @@ test('真实 Typert/Gateway：全部端点可调，管理读写到达 Host store
   assert.equal(found.items[0].userId, '456');
   const resolved = success(await remote.ecpanCloud.groupsResolve('bot-1', ['456']));
   assert.equal(resolved[0].name, '群-456');
+
+  // 「知识库来源」：一次调用 = 白名单 + 后台 Grant + 启用；列表只投影坐标与生效状态；
+  // 删除只撤本插件那张 Grant，并在空间无其它来源时收回白名单条目。
+  const addedSource = success(await remote.ecpanCloud.sourcesAdd('bot-1', { spaceId: '750781' }));
+  assert.equal(addedSource.created, true);
+  assert.equal(addedSource.spaceId, '750781');
+  assert.equal(addedSource.dirId, null);
+  assert.equal(addedSource.sourceId, addedSource.grantId);
+  assert.equal(host.ecpanCloud.grants.get(addedSource.grantId).callerId, 'iface:ecpan-cloud:kb');
+  assert.equal(host.ecpanCloud.grants.get(addedSource.grantId).enabled, true);
+  assert.deepEqual(host.ecpanCloud.settings.get('bot-1').groupDisks.authorizedSpaceIds,
+    ['750780', '750781']);
+  const listedSources = success(await remote.ecpanCloud.sourcesList('bot-1'));
+  assert.deepEqual(listedSources.map((source) => [source.spaceId, source.dirId, source.enabled]),
+    [['750781', null, true]]);
+  const removedSource = success(await remote.ecpanCloud.sourcesRemove('bot-1', addedSource.sourceId));
+  assert.equal(removedSource.removed, true);
+  assert.equal(removedSource.spaceUnlisted, true);
+  assert.equal(host.ecpanCloud.grants.get(addedSource.grantId).enabled, false);
+  assert.deepEqual(host.ecpanCloud.settings.get('bot-1').groupDisks.authorizedSpaceIds, ['750780']);
 });
 
 test('真实 Gateway 保留 revision/provider/账号/兼容业务码，Host 本地仍抛 CloudError', async (t) => {

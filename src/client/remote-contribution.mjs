@@ -6,6 +6,10 @@ export const ECPAN_CLOUD_NAMESPACE = 'ecpanCloud';
 
 const PROVIDER = () => z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:@-]+$/u);
 const GRANT_ID = () => z.string().min(1).max(512);
+// `sourceId` 就是后台 Grant 的 id（见 `cloud/management.mjs` 的 `sourceIdOf`）：
+// 不透明、单行、无通配。这里不校验 `grant_<uuid>` 这种具体形状——那会把客户端的
+// 猜测变成一份需要与 Host 同步的第二真相。
+const SOURCE_ID = () => z.string().min(1).max(512).regex(/^[^\s*]+$/u);
 const REVISION = () => z.number().int().nonnegative().optional();
 const RESOURCE = () => z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('drive-root'), parentId: z.string(), recursive: z.boolean() }),
@@ -32,6 +36,15 @@ const CONFIG = () => z.object({
   }),
   personal: z.object({ mode: z.literal('directOnly') }),
   groups: z.object({ authorizedGroupIds: z.array(z.string()) }),
+  // `groupDisks` 是云盘群组空间的独立白名单（`src/cloud/config.mjs`）。这里必须声明它，
+  // 否则 zod 会把一个"不认识的键"直接剥掉：面板每次 `settingsSet` 都会把 Host 上
+  // `sourcesAdd` 写入的授权空间清空——那是"添加来源后，改一次开关就静默失效"的数据
+  // 丢失，而不是一个可以留给 UI 去处理的表现问题。
+  //
+  // 声明为 optional 而不是 required：这个 codec 同时用于 `settingsGet`/`grantsList` 的
+  // **结果**投影，而老快照（以及本仓库之外的调用方）没有这个键。缺省就如实保持缺省，
+  // 由消费方按空列表处理；在编解码层替它补一个 `[]` 等于伪造一个用户没做过的选择。
+  groupDisks: z.object({ authorizedSpaceIds: z.array(z.string().regex(/^[0-9]{1,32}$/u)) }).optional(),
 });
 const GRANT = () => z.object({
   grantId: z.string(), callerId: z.string(), providerId: z.string(), botId: z.string(),
@@ -86,6 +99,41 @@ const GROUP_SEARCH = () => z.object({ items: z.array(GROUP()), hasMore: z.boolea
 const GROUP_DISK_SPACE = () => z.object({
   spaceId: z.string().regex(/^[0-9]{1,32}$/u),
   name: z.string().min(1),
+});
+// 「知识库来源」的**选择用**投影：用户在面板上只看得到一个空间 + 一个可选的目录。
+// `dirId: null` 表示空间根（Host 用省略键表达同一件事）。`enabled` 是"此刻对这个
+// 账号生效"，不是"Grant 文件里写着 enabled"——旧 epoch 的 Grant 永远是 false。
+// 输出是**白名单**：`callerId`/`accountEpoch`/`cloudSubject`/`revision` 等 Grant 内部
+// 字段一个都不出现，浏览器即使拿到也不该知道它们。
+const SOURCE = () => z.object({
+  sourceId: z.string().min(1).max(512),
+  spaceId: z.string().regex(/^[0-9]{1,32}$/u),
+  dirId: z.string().min(1).max(512).nullable(),
+  enabled: z.boolean(),
+  grantId: z.string().min(1).max(512),
+});
+// 输入同样是白名单 `.strict()`：夹带 `callerId`/`accountEpoch`/`cloudSubject` 的
+// "来源"必须在这一层就被拒，而不是靠 Host 的 `assertKeys` 兜底。
+const SOURCE_INPUT = () => z.object({
+  spaceId: z.string().regex(/^[0-9]{1,32}$/u),
+  // 目录 id 原样回传（provider 的 appFileId 是大小写敏感的 32 位十六进制），只做
+  // "非空、单行、无通配"的形状校验；精确规则与 Grant 资源一致，由 Host 的
+  // `normalizeCloudResource` 最终裁定。
+  dirId: z.string().min(1).max(512).regex(/^[^\s\u0000-\u001f\u007f*]+$/u).optional(),
+}).strict();
+const SOURCE_ADD_RESULT = () => z.object({
+  sourceId: z.string().min(1).max(512),
+  spaceId: z.string().regex(/^[0-9]{1,32}$/u),
+  dirId: z.string().min(1).max(512).nullable(),
+  grantId: z.string().min(1).max(512),
+  created: z.boolean(),
+});
+const SOURCE_REMOVE_RESULT = () => z.object({
+  removed: z.literal(true),
+  spaceId: z.string().regex(/^[0-9]{1,32}$/u),
+  dirId: z.string().min(1).max(512).nullable(),
+  spaceUnlisted: z.boolean(),
+  grantId: z.string().min(1).max(512),
 });
 const CONFIRM_RESULT = () => z.object({
   grant: GRANT(),
@@ -230,6 +278,27 @@ const methods = {
     description: '列出当前账号可见的云盘群组空间（名称 + 数字 id），供面板按名字选择授权。',
     parameters: [parameter('providerId', '当前 provider 标识。', PROVIDER)],
     result: () => z.array(GROUP_DISK_SPACE()),
+  },
+  sourcesList: {
+    description: '列出本插件创建的知识库来源（空间 + 可选目录），`enabled` 表示此刻对当前账号生效。',
+    parameters: [parameter('providerId', '当前 provider 标识。', PROVIDER)],
+    result: () => z.array(SOURCE()),
+  },
+  sourcesAdd: {
+    description: '添加一个知识库来源：补空间白名单、创建并启用后台 Grant；同坐标重入不新建。',
+    parameters: [
+      parameter('providerId', '当前 provider 标识。', PROVIDER),
+      parameter('source', '来源坐标：spaceId（1–32 位数字）与可选 dirId（缺省=空间根）。', SOURCE_INPUT),
+    ],
+    result: SOURCE_ADD_RESULT,
+  },
+  sourcesRemove: {
+    description: '移除一个由本插件创建的知识库来源；该空间无其他来源时同步收回白名单条目。',
+    parameters: [
+      parameter('providerId', '当前 provider 标识。', PROVIDER),
+      parameter('sourceId', '来源标识（即后台 Grant 的 id）。', SOURCE_ID),
+    ],
+    result: SOURCE_REMOVE_RESULT,
   },
 };
 

@@ -196,6 +196,30 @@ node -e "const s=require('node:fs').readFileSync('lib/index.js','utf8');for(cons
 
 ### 9.3 已知边界（未做，别当成已做）
 
+### 9.0 根因第 8 条（2026-12-18 定位并修复）：`ecpanClient` 晚到被永久记住
+
+**现象**：连接器插件行全是 `active`，连接器自己的日志显示
+`services.provided ecpanClient`（06:10:07，重启后约 300ms），但插件面板始终报
+`ecpan-cloud-unavailable / ecpan-client-absent`，写操作全部禁用。
+
+**根因**：`src/index.mjs` 在 `apply()` 里做了一次
+`const client = ctx.get('ecpanClient')`，把这个快照交给 `CloudConnection`，而
+`CloudConnection` 又在构造函数里一次性 `createSharedClientPort(client)` 并冻结成
+`this.port`。连接器**晚于**本插件提供该服务，于是那次读取拿到的 `undefined` 被永久记住，
+之后每一次云调用都如实报告"服务不存在"——服务其实一直在。
+
+**为什么之前的排查没抓到**：面板把这种状态显示成"未就绪"，看起来像连接器没起来；
+而 `active` 只表示插件的 `apply` 跑完没抛错，**不表示它 `provide` 了服务**。两个信号都
+指向"上游坏了"，实际是消费侧读早了。
+
+**修复**：`CloudConnection` 接受**解析器**（`client: () => ctx.get('ecpanClient')`），
+按**对象身份**缓存 port——服务出现就用，连接器重连换了新对象也跟着换。配套回归测试
+`test/connection.test.mjs`「晚到的 ecpanClient 会被后续调用取到」先把"安装时确实不可用"
+钉住，再钉"服务出现后同一个实例立刻可用并能解析出账号"。
+
+**修复后实测**：面板从「未就绪」变成「已就绪」，用户名解析出真实账号，写操作从
+「仅停用撤权可用」变成「可配置」。
+
 - `sourcesAdd` 不开全局开关（见上，属设计而非缺陷）；
 - `remote.mjs#countAuthorizedRoots`（`kbStatus.roots`）只按 `grant.enabled` 计数、不比对 `accountEpoch`，
   换号后旧代际来源会短暂计进 roots；

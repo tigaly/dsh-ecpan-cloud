@@ -22,14 +22,28 @@
  * `kbStatus` answers from the same fold the `kb_*` tools gate on. Nothing else
  * about the install order changes; without that option the method reports
  * `unready` instead of failing.
+ *
+ * The same install is what puts the two knowledge tools in front of a model
+ * (`installKbTools` below): `createKbToolDefinitions` supplies the schemas and the
+ * in-body re-check, `createKbSearch`/`createKbRead` the bodies, this file the three
+ * collaborators they were only ever tested with — the Grant fan-out, the
+ * `documentId → latest body` resolver, and `mintKnowledgeCitation` for the card's
+ * `citationId`. A Host without a tool registry (a CLI context, a unit test double)
+ * still installs: the tools report `registered: false` with a named reason instead
+ * of taking the cloud facade down with them.
  */
 
-import { CloudError } from './contract/index.mjs';
+import { randomUUID } from 'node:crypto';
+import { open as openFile } from 'node:fs/promises';
+import { extname } from 'node:path';
+
+import { CloudError, createCallContext } from './contract/index.mjs';
 import { AccountEpochStore } from './cloud/account-epoch.mjs';
 import { CloudAuditLog } from './cloud/audit.mjs';
 import { CloudConfigStore } from './cloud/config.mjs';
 import { CloudConnection } from './cloud/connection.mjs';
 import { CloudGrantStore } from './cloud/grants.mjs';
+import { knowledgeRootsFromGrant } from './cloud/knowledge.mjs';
 import { defaultCloudDataDir, legacyCloudDataDir } from './cloud/paths.mjs';
 import { createEcpanCloudService } from './cloud/service.mjs';
 import {
@@ -38,8 +52,12 @@ import {
 } from './cloud/transport-provider.mjs';
 import { TransportRegistry } from './cloud/transport.mjs';
 import { provideEcpanCloudRemote } from './remote.mjs';
-import { createKbProjection } from './kb/state.mjs';
+import { decodeCitation } from './kb/citation.mjs';
+import { mintKnowledgeCitation, requireCitationSecret } from './kb/mint.mjs';
+import { createKbProjection, readKbEnabled } from './kb/state.mjs';
 import { registerKbOpenRoute } from './kb/open-route.mjs';
+import { KbToolImplError, KB_READ_LATEST_UNAVAILABLE, createKbRead, createKbSearch } from './kb/tools-impl.mjs';
+import { createKbToolDefinitions, createKbToolGate, syncExistingAgents } from './kb/tools.mjs';
 
 export const name = 'ecpan-cloud';
 export const inject = ['ecpanClient'];
@@ -68,6 +86,836 @@ function readConfig(config) {
     citationMaxBytes: Number.isSafeInteger(source.citationMaxBytes) && source.citationMaxBytes > 0
       ? source.citationMaxBytes : null,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* The knowledge tools: a switch nobody wires is a switch nothing can call (R12) */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The parser version a minted citation pins (`revision.parserVersion`).
+ *
+ * `src/kb/index-store.mjs` owns `KB_PARSER_VERSION` and the consume side requires the
+ * field (`CITATION_MISSING_PARSER_VERSION`), but importing that module from here would
+ * pull `node:sqlite` into every plugin load of a Host that may never open an index.
+ * The value is therefore repeated, and `test/host-wiring.test.mjs` asserts it equals
+ * `KB_PARSER_VERSION`: drift fails a test instead of minting citations that name a
+ * parser nobody used.
+ */
+export const KB_CITATION_PARSER_VERSION = 1;
+
+/** The `reason` an automatic knowledge call carries, so the audit line names it. */
+const KB_SEARCH_REASON = 'knowledge base tool';
+const KB_READ_REASON = 'knowledge base read';
+
+/** Mirrors `src/kb/tools-impl.mjs` `KB_READ_DEFAULT_MAX_CHARS` (a bound, not a policy). */
+const KB_READ_DEFAULT_MAX_CHARS = 40_000;
+
+/** The service's own scan ceilings (`KNOWLEDGE_LIMITS`), applied where the walk starts. */
+const KB_MAX_DEPTH = 6;
+const KB_MAX_ITEMS_PER_ROOT = 2_000;
+const KB_MAX_ROOTS = 4;
+
+/**
+ * How many `documentId → address` rows one install remembers.
+ *
+ * The register is what makes `kb_read({documentId, mode:'latest'})` a *Host* read
+ * instead of a guess: a model only ever receives a `documentId`, while the address
+ * (root kind, group, folder, drive parent) is what the service needs. It is bounded
+ * and FIFO because it is a cache of what this process handed out, never a store.
+ */
+const KB_DOCUMENT_ADDRESS_LIMIT = 2_000;
+
+/** The byte ceiling one leased artifact is read with before it is decoded. */
+const KB_ARTIFACT_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Extensions whose bytes are *text*.
+ *
+ * A body is fetched as a file, so the text of a body is only available when the file
+ * itself is a text document. Anything else (PDF, Office, images) has no parser in
+ * this package, and pretending otherwise would feed a model binary noise —
+ * `KB_READ_EMPTY` is the honest answer, exactly as `src/kb/tools-impl.mjs` documents
+ * for a body that cannot be returned.
+ */
+const KB_TEXT_ARTIFACT_EXTENSIONS = Object.freeze([
+  'txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'json', 'yaml', 'yml',
+  'xml', 'html', 'htm', 'sql', 'ini', 'conf', 'properties',
+]);
+
+/** The hex spelling of an md5 this package will pin in a citation. */
+const KB_MD5 = /^[a-f\d]{32}$/iu;
+
+/** A one-line bounded string, or `undefined` (`tools-impl`'s rule, locally repeated). */
+function kbTextOf(value, max = 512) {
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim();
+  if (!text || text.length > max) return undefined;
+  if (/[\u0000-\u001f\u007f]/u.test(text)) return undefined;
+  return text;
+}
+
+/** A provider id that may arrive as a number, normalized to its text form. */
+function kbIdOf(value, max = 512) {
+  if (Number.isSafeInteger(value) && value >= 0) return String(value);
+  return kbTextOf(value, max);
+}
+
+/**
+ * Every Grant a knowledge call may run under: enabled, `knowledge.read`-scoped, and
+ * declaring at least one root. Nothing else is a candidate — a Grant with no root
+ * authorizes no document, and an unreadable store is "no candidate", never "all".
+ */
+function knowledgeGrantsOf(service) {
+  let listed;
+  try {
+    listed = typeof service?.grants?.list === 'function' ? service.grants.list() : [];
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(listed)) return [];
+  return listed.filter((grant) => isObjectLike(grant)
+    && grant.enabled === true
+    && knowledgeRootsFromGrant(grant).length > 0);
+}
+
+/** The Grant a citation or a remembered address names, or `null`. */
+function knowledgeGrantOf(service, grantId) {
+  const id = kbTextOf(grantId, 200);
+  if (id === undefined) return null;
+  try {
+    const grant = typeof service?.grants?.get === 'function' ? service.grants.get(id) : null;
+    return isObjectLike(grant) ? grant : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The group ids this Host may see, as the local search filter reads them.
+ *
+ * `src/kb/tools-impl.mjs` drops every hit whose claimed `groupId` is not in this
+ * list, because the provider's `parentId` does not converge (`p0-search-endpoint.md`
+ * §3-Q3) and a search therefore returns other spaces' file names. The list is derived
+ * from the *Grant roots* rather than from a name-based allowlist: a root is the only
+ * thing the service itself authorizes, and every group-scoped root carries the id the
+ * hits will claim. `group-disk` is the live plane; an IM `group-space` root
+ * contributes its `groupId` for the same reason — dropping it would make every hit of
+ * a granted IM space unreadable while the service happily searched it.
+ */
+function authorizedGroupIdsOf(grants) {
+  const ids = [];
+  for (const grant of grants) {
+    for (const root of knowledgeRootsFromGrant(grant)) {
+      const groupId = root.resource?.groupId;
+      if (groupId === undefined || groupId === null) continue;
+      const text = String(groupId).trim();
+      if (text && !ids.includes(text)) ids.push(text);
+    }
+  }
+  return ids;
+}
+
+/**
+ * The address of one search hit, as far as this Host can prove it.
+ *
+ * Everything comes from the hit itself plus the Grant root that produced it; nothing
+ * is inferred from a file name. `null` means "this hit cannot be re-located later",
+ * and such a hit is not remembered — it is still returned, because searching works
+ * without reading.
+ */
+function addressOfHit(raw, grant) {
+  if (!isObjectLike(raw)) return null;
+  const documentId = kbIdOf(raw.documentId) ?? kbIdOf(raw.appFileId) ?? kbIdOf(raw.fileId) ?? kbIdOf(raw.id);
+  const rootId = kbIdOf(raw.rootId) ?? kbIdOf(raw.resource?.rootId);
+  if (documentId === undefined || rootId === undefined) return null;
+  const roots = knowledgeRootsFromGrant(grant);
+  const root = roots.find((candidate) => candidate.rootId === rootId);
+  const kind = kbIdOf(raw.kind) ?? kbIdOf(raw.resource?.kind) ?? kbIdOf(root?.resource?.kind);
+  if (kind === undefined) return null;
+  const groupId = kbIdOf(raw.groupId)
+    ?? kbIdOf(raw.resource?.groupId)
+    ?? kbIdOf(root?.resource?.groupId)
+    // `citation.mjs` requires `groupId` on *every* payload; `-2` is the provider's own
+    // spelling of "no group space" and the documented sentinel for a drive citation.
+    ?? (kind === 'drive-root' ? '-2' : undefined);
+  const dirId = kbIdOf(raw.dirId) ?? kbIdOf(raw.resource?.dirId) ?? kbIdOf(root?.resource?.dirId);
+  const parentId = kbIdOf(raw.parentId);
+  const rootUsn = kbIdOf(raw.rootUsn);
+  const md5 = kbTextOf(raw.fileMd5, 128);
+  return Object.freeze({
+    documentId,
+    rootId,
+    kind,
+    ...(kbTextOf(grant?.grantId, 200) === undefined ? {} : { grantId: kbTextOf(grant?.grantId, 200) }),
+    ...(groupId === undefined ? {} : { groupId }),
+    ...(dirId === undefined ? {} : { dirId }),
+    ...(parentId === undefined ? {} : { parentId }),
+    ...(rootUsn === undefined ? {} : { rootUsn }),
+    ...(md5 !== undefined && KB_MD5.test(md5) ? { md5 } : {}),
+    ...(raw.version === undefined || raw.version === null || raw.version === '' ? {} : { version: raw.version }),
+  });
+}
+
+/**
+ * The revision a citation pins: always the parser version, plus whichever version
+ * facts the hit actually carries. A hit with neither `md5` nor `version` is refused by
+ * the minter (`CITATION_INVALID_PAYLOAD`) rather than signed into an unverifiable
+ * token — an unversioned citation cannot be re-proved against fresh metadata.
+ */
+function revisionForMint(address) {
+  const revision = { parserVersion: KB_CITATION_PARSER_VERSION };
+  if (address.md5 !== undefined) revision.md5 = address.md5;
+  if (address.version !== undefined) revision.version = address.version;
+  return revision;
+}
+
+/**
+ * The resource reference `knowledge.read` takes for one remembered address.
+ *
+ * The kinds are the ones each service arm accepts (`group-file`, `group-disk-file`,
+ * `drive-file`); passing the *root* kind would make the arm refuse a document the
+ * search had just returned.
+ */
+function referenceOfAddress(address) {
+  if (address.kind === 'drive-root') {
+    return {
+      kind: 'drive-file',
+      id: address.documentId,
+      ...(address.parentId === undefined ? {} : { parentId: address.parentId }),
+    };
+  }
+  if (address.kind === 'group-disk') {
+    return {
+      kind: 'group-disk-file',
+      id: address.documentId,
+      ...(address.groupId === undefined ? {} : { groupId: address.groupId }),
+      ...(address.dirId === undefined ? {} : { dirId: address.dirId }),
+      diskType: 2,
+    };
+  }
+  return {
+    kind: 'group-file',
+    id: address.documentId,
+    ...(address.groupId === undefined ? {} : { groupId: address.groupId }),
+    ...(address.dirId === undefined ? {} : { dirId: address.dirId }),
+  };
+}
+
+/** The text of a leased artifact, or `''` when the file carries no readable text. */
+async function textOfArtifact(artifact, maxChars) {
+  const path = kbTextOf(artifact?.path, 4_096);
+  if (path === undefined) return '';
+  const extension = extname(path).slice(1).toLowerCase();
+  if (!KB_TEXT_ARTIFACT_EXTENSIONS.includes(extension)) return '';
+  const requested = Number.isSafeInteger(maxChars) && maxChars > 0 ? maxChars : KB_READ_DEFAULT_MAX_CHARS;
+  const bytes = Math.min(Math.max(requested * 4, 64 * 1024), KB_ARTIFACT_MAX_BYTES);
+  let handle;
+  try {
+    handle = await openFile(path, 'r');
+    const buffer = Buffer.alloc(bytes);
+    const { bytesRead } = await handle.read(buffer, 0, bytes, 0);
+    const text = buffer.subarray(0, bytesRead).toString('utf8');
+    // A NUL byte in the first page is the signature of a binary file that merely
+    // *claims* a text extension; returning it would put noise in a prompt.
+    return text.includes('\u0000') ? '' : text;
+  } catch {
+    return '';
+  } finally {
+    if (handle !== undefined) await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * One `knowledge.read` envelope as the body shape `createKbRead` consumes.
+ *
+ * `knowledge.read` answers with fresh *metadata* plus a leased, hash-checked local
+ * artifact — never with a text body — so the mapping is stated once here: the head
+ * comes from the metadata and the text from the artifact when the artifact is text.
+ * No text is not an error to invent; `tools-impl` turns an empty body into the named
+ * `KB_READ_EMPTY` refusal, which is the truth about a PDF this package cannot parse.
+ */
+async function bodyFromEnvelope(envelope, maxChars) {
+  const data = isObjectLike(envelope?.data) ? envelope.data : {};
+  const metadata = isObjectLike(data.metadata) ? data.metadata : {};
+  const body = {};
+  const title = kbTextOf(metadata.fileName) ?? kbTextOf(metadata.name);
+  if (title !== undefined) body.title = title;
+  const path = kbTextOf(data.parentPath, 1_024)
+    ?? kbTextOf(metadata.parentPath, 1_024)
+    ?? kbTextOf(metadata.filePath, 1_024);
+  if (path !== undefined) body.path = path;
+  const revision = {};
+  const md5 = kbTextOf(metadata.fileMd5, 128);
+  if (md5 !== undefined && KB_MD5.test(md5)) revision.md5 = md5;
+  if (metadata.version !== undefined && metadata.version !== null) revision.version = metadata.version;
+  if (Object.keys(revision).length > 0) {
+    revision.parserVersion = KB_CITATION_PARSER_VERSION;
+    body.revision = revision;
+  }
+  // `data.text` is honoured first so a Host that learns to extract text in-process
+  // does not have to change this function; today only the artifact path produces it.
+  const text = typeof data.text === 'string' ? data.text : await textOfArtifact(data.artifact, maxChars);
+  if (text) body.text = text;
+  return body;
+}
+
+/**
+ * Install `kb_search` / `kb_read` on a Cordis context — the three layers, wired.
+ *
+ * Until this existed the plugin had *every* knowledge capability except a way for a
+ * model to reach it: `ctx.tools.register` had no caller, `createKbSearch`'s injected
+ * `readLatest` had no producer, and `mintKnowledgeCitation` was tree-shaken out of the
+ * build. This function is that one wiring point, exported so the Host install and a
+ * unit test cannot drift apart.
+ *
+ * @param {object} options
+ * @param {object} options.ctx the Cordis context (`tools`, optionally `agents`, `on`)
+ * @param {object} options.service the cloud facade (`knowledge`, `grants`, `account`)
+ * @param {object} [options.config] plugin config (`citationSecret`, download limits)
+ * @param {object} [options.env] environment fallback for the citation secret
+ * @param {object} [options.logger] host logger; every refusal is logged by code only
+ * @param {() => number} [options.now] injected clock
+ * @param {{ stateOf: (session: object) => object }|null} [options.projectionHandle]
+ *   the registered `/kb` projection; without it the switch reads *closed*
+ * @param {(input: object) => Promise<object>} [options.readLatest] a caller that owns
+ *   the `documentId → latest body` resolver; omitted means the service-backed one
+ * @returns {object} `{ registered, names, definitions, gate, readLatest, mintStatus, dispose }`
+ */
+export function installKbTools({
+  ctx,
+  service,
+  config = null,
+  env = process.env,
+  logger = null,
+  now = Date.now,
+  projectionHandle = null,
+  readLatest: readLatestOverride,
+} = {}) {
+  const log = isObjectLike(logger) ? logger : null;
+  const settings = readConfig(config);
+  const warn = (message, detail) => {
+    try {
+      log?.warn?.(message, detail);
+    } catch {
+      // A logging sink must never decide whether a tool is registered.
+    }
+  };
+  const unavailable = (reason) => Object.freeze({
+    registered: false,
+    reason,
+    names: Object.freeze([]),
+    definitions: Object.freeze([]),
+    dispose: () => undefined,
+  });
+
+  const tools = isObjectLike(ctx?.tools) ? ctx.tools : null;
+  if (!tools || typeof tools.register !== 'function') {
+    // Not an error: a CLI context or a bare test double has no tool registry, and the
+    // rest of the plugin must still load (the rule the open route follows too).
+    return unavailable('tools-unavailable');
+  }
+
+  // Bound at the seam, never detached: `service.account` is a class method and a
+  // bare reference would lose its `this` (a drive read would then fail as
+  // "actor unresolved" instead of reading as the signed-in account).
+  const searchOperation = typeof service?.knowledge?.search === 'function'
+    ? (call, input) => service.knowledge.search(call, input)
+    : null;
+  const readOperation = typeof service?.knowledge?.read === 'function'
+    ? (call, input) => service.knowledge.read(call, input)
+    : null;
+  const accountOperation = typeof service?.account === 'function'
+    ? (options) => service.account(options)
+    : null;
+  if (searchOperation === null || readOperation === null) {
+    // Fail closed and visible: registering a tool whose implementation cannot reach
+    // the provider would hand a model a schema that always errors.
+    warn('[ecpan-cloud] the knowledge tools were NOT registered: the service publishes no knowledge.search/read');
+    return unavailable('knowledge-unavailable');
+  }
+
+  if (settings.citationDownloadHosts === null) {
+    // The same statement the open route makes: without an exact host allowlist the
+    // service refuses every download, so a body read is *closed*, not open.
+    warn('[ecpan-cloud] no citation download host allowlist configured; every kb_read body fetch will be refused',
+      'ECPAN_CITATION_DOWNLOAD_HOSTS');
+  }
+
+  /** The switch, as the Session projection reports it; anything unreadable is closed. */
+  function switchOf(session) {
+    if (!isObjectLike(projectionHandle) || typeof projectionHandle.stateOf !== 'function') return false;
+    return readKbEnabled({ session, projectionHandle });
+  }
+
+  function callFor(grant, reason) {
+    return createCallContext({
+      auth: { kind: 'service', callerId: String(grant.callerId), grantId: String(grant.grantId) },
+      requestId: randomUUID(),
+      reason,
+    });
+  }
+
+  function downloadOptions() {
+    return {
+      allowedHosts: settings.citationDownloadHosts ?? [],
+      ...(settings.citationMaxBytes === null ? {} : { maxBytes: settings.citationMaxBytes }),
+    };
+  }
+
+  /**
+   * The signed-in subject a personal-drive read must be stated as.
+   *
+   * `evaluateCloudAccess` requires `actor === cloudSubject` for the personal space, and
+   * the connection derives that subject from the identity the connector verified — so
+   * it is read from the live account, never from config (a config editor could
+   * otherwise read files as somebody else).
+   */
+  async function runtimeSubject(providerId) {
+    if (accountOperation === null) return null;
+    try {
+      const account = await accountOperation({ providerId });
+      const subject = account?.cloudSubject;
+      return typeof subject === 'string' && subject ? subject : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /* ------------------------------- R5: one mint per hit, for the card only */
+
+  const minted = { minted: 0, skipped: Object.create(null) };
+
+  /** Remember one named mint refusal; the search itself still succeeds. */
+  function noteSkipped(code) {
+    const named = typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/u.test(code) ? code : 'KB_MINT_FAILED';
+    minted.skipped[named] = (minted.skipped[named] ?? 0) + 1;
+  }
+
+  /** A key the deployment really chose, or `null` with the refusal recorded. */
+  function citationKey() {
+    try {
+      return requireCitationSecret({ config: settings, env });
+    } catch (error) {
+      noteSkipped(error?.code);
+      return null;
+    }
+  }
+
+  /**
+   * Attach a `citationId` to one hit — for the card, never for the model.
+   *
+   * `src/kb/tools-impl.mjs` keeps `citationId` in the hit and `kbModelView` strips it
+   * from `render()`, so putting it here is what makes the UI's precise reference work
+   * while the model keeps only a `documentId`. A mint refusal degrades *this hit* (no
+   * token, so the card renders plain text) and never the search: a key-less deployment
+   * still answers, it just cannot sign.
+   */
+  function withCitation(raw, address, grant, key) {
+    if (key === null) return raw;
+    let citationId;
+    try {
+      citationId = mintKnowledgeCitation({
+        hit: {
+          documentId: address.documentId,
+          revision: revisionForMint(address),
+          rootId: address.rootId,
+          kind: address.kind,
+          ...(address.groupId === undefined ? {} : { groupId: address.groupId }),
+          ...(address.dirId === undefined ? {} : { dirId: address.dirId }),
+          ...(address.parentId === undefined ? {} : { parentId: address.parentId }),
+          ...(address.rootUsn === undefined ? {} : { rootUsn: address.rootUsn }),
+        },
+        secret: key.secret,
+        secretSource: key.source,
+        context: {
+          providerId: grant.providerId,
+          accountEpoch: grant.accountEpoch,
+          grantId: grant.grantId,
+        },
+        now,
+      }).citationId;
+    } catch (error) {
+      noteSkipped(error?.code);
+      return raw;
+    }
+    minted.minted += 1;
+    return { ...raw, citationId };
+  }
+
+  /* ---------------------------- R13: what this process handed to a reader */
+
+  /** `documentId → address`, bounded FIFO: what this process handed out. */
+  const addresses = new Map();
+
+  function remember(address) {
+    if (addresses.has(address.documentId)) addresses.delete(address.documentId);
+    addresses.set(address.documentId, address);
+    while (addresses.size > KB_DOCUMENT_ADDRESS_LIMIT) {
+      const oldest = addresses.keys().next().value;
+      if (oldest === undefined) break;
+      addresses.delete(oldest);
+    }
+  }
+
+  /**
+   * `kb_read`'s `documentId` + `mode:"latest"` resolver.
+   *
+   * A citation is revision-level and may be old by design; `mode:'latest'` means
+   * "re-locate the current version", so this reads *without* a citation and lets the
+   * service re-run its own Grant / epoch / ancestry / revision checks. A document this
+   * process never handed out is not one this Host can authorize — that is
+   * `KB_READ_LATEST_UNAVAILABLE`, named, never a best effort.
+   */
+  async function readLatestDefault({ documentId, rootId, maxChars } = {}) {
+    const id = kbIdOf(documentId);
+    const address = id === undefined ? undefined : addresses.get(id);
+    if (address === undefined) {
+      throw new KbToolImplError(KB_READ_LATEST_UNAVAILABLE, 'document-not-in-address-register');
+    }
+    const requestedRoot = kbIdOf(rootId);
+    if (requestedRoot !== undefined && requestedRoot !== address.rootId) {
+      throw new KbToolImplError('SCOPE_NOT_GRANTED', 'document-root-mismatch');
+    }
+    const grant = knowledgeGrantOf(service, address.grantId);
+    if (grant === null || grant.enabled !== true) {
+      throw new KbToolImplError('SCOPE_NOT_GRANTED', 'document-grant-unavailable');
+    }
+    const actor = address.kind === 'drive-root' ? await runtimeSubject(grant.providerId) : null;
+    if (address.kind === 'drive-root' && actor === null) {
+      throw new KbToolImplError('SCOPE_NOT_GRANTED', 'document-actor-unresolved');
+    }
+    const envelope = await readOperation(callFor(grant, KB_READ_REASON), {
+      providerId: grant.providerId,
+      rootId: address.rootId,
+      resource: referenceOfAddress(address),
+      ...(actor === null ? {} : { actor }),
+      // `rootUsn` is not a resource-reference field (`contract/resource-ref.mjs`
+      // rejects it), and a citation is exactly what this read does not present, so
+      // the drive address has to travel beside the reference — without it the
+      // vendored `drive.info` refuses a personal-drive read.
+      ...(address.rootUsn === undefined ? {} : { rootUsn: address.rootUsn }),
+      download: downloadOptions(),
+    });
+    return bodyFromEnvelope(envelope, maxChars);
+  }
+
+  const readLatest = typeof readLatestOverride === 'function' ? readLatestOverride : readLatestDefault;
+
+  /* ---------------------------------------------------------- the two bodies */
+
+  /**
+   * Fan one `kb_search` out over the Grants this Host may read.
+   *
+   * `knowledge.search` resolves exactly one Grant (its roots are the Grant's), so a
+   * Host whose reader may see two spaces must ask twice. The merge below is the same
+   * fold `service.#combineKnowledge` performs for one Grant: items concatenated, scan
+   * counts summed, and `complete` only ever *downgraded* — a failed root or an
+   * unknown-completeness space never reads as `true`.
+   */
+  async function searchKnowledge({ query, rootIds, maxDepth, maxItemsPerRoot }) {
+    const grants = knowledgeGrantsOf(service);
+    const requested = Array.isArray(rootIds) ? new Set(rootIds) : null;
+    const hits = [];
+    const roots = [];
+    const failures = [];
+    const key = citationKey();
+    let scannedCount = 0;
+    let anyUnknown = false;
+    let anyIncomplete = false;
+    let answered = 0;
+    let firstError;
+
+    for (const grant of grants) {
+      const available = knowledgeRootsFromGrant(grant);
+      const selected = requested === null
+        ? available
+        : available.filter((root) => requested.has(root.rootId));
+      if (selected.length === 0) continue;
+      // A Grant may declare more roots than one scan accepts, and a caller cannot
+      // raise the service ceiling from here.
+      const callRootIds = selected.slice(0, KB_MAX_ROOTS).map((root) => root.rootId);
+      try {
+        const envelope = await searchOperation(callFor(grant, KB_SEARCH_REASON), {
+          providerId: grant.providerId,
+          rootIds: callRootIds,
+          query,
+          // The pass that owns the walk owns the clamp (`tools-impl` forwards these,
+          // it does not apply them), so the service ceiling is applied exactly here.
+          ...(Number.isSafeInteger(maxDepth) ? { maxDepth: Math.min(maxDepth, KB_MAX_DEPTH) } : {}),
+          ...(Number.isSafeInteger(maxItemsPerRoot)
+            ? { maxItemsPerRoot: Math.min(maxItemsPerRoot, KB_MAX_ITEMS_PER_ROOT) }
+            : {}),
+        });
+        answered += 1;
+        const items = Array.isArray(envelope?.data?.items) ? envelope.data.items : [];
+        for (const raw of items) {
+          const address = addressOfHit(raw, grant);
+          if (address === null) {
+            hits.push(raw);
+            continue;
+          }
+          remember(address);
+          hits.push(withCitation(raw, address, grant, key));
+        }
+        for (const rootId of callRootIds) if (!roots.includes(rootId)) roots.push(rootId);
+        if (Number.isSafeInteger(envelope?.coverage?.scannedCount)) {
+          scannedCount += envelope.coverage.scannedCount;
+        }
+        if (envelope?.coverage?.complete === false) anyIncomplete = true;
+        else if (envelope?.coverage?.complete === 'unknown') anyUnknown = true;
+      } catch (error) {
+        // One failing space must not hide the others' hits (the service makes the
+        // same call for its own roots); the failure is reported as a coverage fact.
+        anyIncomplete = true;
+        failures.push(typeof error?.code === 'string' ? error.code : 'UPSTREAM_REJECTED');
+        firstError ??= error;
+      }
+    }
+
+    if (answered === 0 && firstError !== undefined) throw firstError;
+    const complete = anyIncomplete ? false : (anyUnknown ? 'unknown' : true);
+    return {
+      hits,
+      roots,
+      coverage: {
+        complete,
+        scannedCount,
+        ...(failures.length === 0 ? {} : { failures }),
+      },
+    };
+  }
+
+  /**
+   * The local full-text pass.
+   *
+   * `index-store.mjs` has no production producer wired to a crawler in this install, so
+   * this *throws by name* instead of resolving `[]`: an empty result would let
+   * `coverageOf` claim a corpus was consulted, which is exactly the "green but never
+   * ran" shape this task exists to remove. `createKbSearch` catches it and reports
+   * narrowed recall, which is the truth.
+   */
+  async function readIndex() {
+    const error = new Error('The local knowledge index is not wired on this Host.');
+    error.code = 'KB_INDEX_UNAVAILABLE';
+    throw error;
+  }
+
+  /** The citation path: decode → parserVersion → local verdict → fetch. */
+  async function readKnowledge({ citationId, payload }) {
+    const grant = knowledgeGrantOf(service, payload?.grantId);
+    if (grant === null) throw new KbToolImplError('SCOPE_NOT_GRANTED', 'citation-grant-unavailable');
+    const actor = String(payload?.kind ?? '').startsWith('drive-')
+      ? await runtimeSubject(grant.providerId)
+      : null;
+    const envelope = await readOperation(callFor(grant, KB_READ_REASON), {
+      providerId: grant.providerId,
+      rootId: payload?.rootId,
+      citationId,
+      ...(actor === null ? {} : { actor }),
+      download: downloadOptions(),
+    });
+    return bodyFromEnvelope(envelope, KB_READ_DEFAULT_MAX_CHARS);
+  }
+
+  /**
+   * The cheap authorization re-check `createKbRead` runs before any fetch.
+   *
+   * It answers only what the Host's own stores can answer (Grant present, enabled, this
+   * provider, this account epoch, this scope, this root). The authoritative half — live
+   * epoch, ancestor chain, fresh revision, provider addressing — is the service's
+   * four-step re-verification inside `knowledge.read`, which a caller cannot skip;
+   * re-implementing it here would be a second authorizer to keep in agreement, so it is
+   * deliberately not attempted.
+   */
+  function citationVerdict({ payload } = {}) {
+    if (!isObjectLike(payload)) return { ok: false, code: 'CITATION_MALFORMED' };
+    const grant = knowledgeGrantOf(service, payload.grantId);
+    if (grant === null) return { ok: false, code: 'GRANT_NOT_FOUND' };
+    if (grant.enabled !== true) return { ok: false, code: 'GRANT_DISABLED' };
+    if (String(grant.providerId) !== String(payload.providerId)) {
+      return { ok: false, code: 'GRANT_PROVIDER_MISMATCH' };
+    }
+    if (grant.accountEpoch !== undefined && grant.accountEpoch !== null
+      && String(grant.accountEpoch) !== String(payload.accountEpoch)) {
+      return { ok: false, code: 'ACCOUNT_MISMATCH' };
+    }
+    if (!Array.isArray(grant.scopes) || !grant.scopes.includes('knowledge.read')) {
+      return { ok: false, code: 'SCOPE_NOT_GRANTED' };
+    }
+    const root = knowledgeRootsFromGrant(grant).find((candidate) => candidate.rootId === payload.rootId);
+    if (root === undefined) return { ok: false, code: 'SCOPE_NOT_GRANTED' };
+    // The root's `dirId` is the start of an authorized subtree while a hit's `dirId` is
+    // the folder it was found in, so only the group axis is compared here — the subtree
+    // proof belongs to the service that fetches the bytes.
+    if (root.resource?.groupId !== undefined && payload.groupId !== undefined && payload.groupId !== null
+      && String(root.resource.groupId) !== String(payload.groupId)) {
+      return { ok: false, code: 'SCOPE_NOT_GRANTED' };
+    }
+    return { ok: true };
+  }
+
+  /** `decodeCitation` with the Host's key, as `createKbRead` expects to call it. */
+  function decode({ token, now: clock, secret }) {
+    const key = typeof secret === 'string' && secret
+      ? secret
+      : settings.citationSecret ?? (isObjectLike(env) ? env.ECPAN_CITATION_SECRET : undefined);
+    if (typeof key !== 'string' || key.length === 0) {
+      // A citation cannot exist without a key, so "no key" is a decode refusal carrying
+      // the citation layer's own code instead of a TypeError from inside it.
+      return { ok: false, code: 'CITATION_SECRET_TOO_WEAK', reason: 'citation-secret-absent' };
+    }
+    return decodeCitation({ token, secret: key, now: clock ?? now });
+  }
+
+  const searchBody = createKbSearch({
+    searchKnowledge,
+    readIndex,
+    authorizedGroupIds: () => authorizedGroupIdsOf(knowledgeGrantsOf(service)),
+    now,
+  });
+  const readBody = createKbRead({
+    readKnowledge,
+    decode,
+    verdict: citationVerdict,
+    readLatest,
+    now,
+  });
+
+  /* ------------------------------------------------ R12: the registrations */
+
+  const definitions = createKbToolDefinitions({
+    search: searchBody,
+    read: readBody,
+    // A definition may only carry a static hint (the kernel projects it per
+    // registration), and `rootsHint` swallows a throwing probe.
+    describeRoots: () => knowledgeGrantsOf(service)
+      .flatMap((grant) => knowledgeRootsFromGrant(grant).map((root) => root.rootId)),
+    isEnabledForSession: switchOf,
+  });
+
+  const toolDisposers = [];
+  const names = [];
+  try {
+    for (const definition of definitions) {
+      const disposeTool = tools.register(definition);
+      if (typeof disposeTool !== 'function') {
+        throw new TypeError(`tools.register(${definition.name}) must return a disposer`);
+      }
+      toolDisposers.push(disposeTool);
+      names.push(definition.name);
+    }
+  } catch (error) {
+    // A half-registered pair is a schema the model can call but the switch never
+    // gated: undo what landed and report the failure once, by code.
+    for (const disposeTool of toolDisposers.reverse()) {
+      try {
+        disposeTool();
+      } catch {
+        // The registration failure is the one worth reporting.
+      }
+    }
+    warn('[ecpan-cloud] the knowledge tools were NOT registered', error?.code ?? error?.message);
+    return unavailable('tools-registration-failed');
+  }
+
+  /* ------------------------------- the three-layer gate, on the four sources */
+
+  const agentRegistry = isObjectLike(ctx.agents) && typeof ctx.agents.list === 'function'
+    ? ctx.agents
+    : (typeof ctx.get === 'function' ? ctx.get('agents') : undefined);
+
+  const gate = createKbToolGate({
+    readEnabled: switchOf,
+    registries: { agents: agentRegistry },
+  });
+
+  const unsubscribers = [];
+  const listen = (eventName, listener) => {
+    if (typeof ctx.on !== 'function') return;
+    try {
+      // `global: true` is load-bearing: an Agent's events are dispatched with that
+      // Agent's own scope carrier, so a listener on this plugin's fiber would never see
+      // them (the same reason `state.mjs` registers its `session/event` feed globally).
+      const unsubscribe = ctx.on(eventName, listener, { global: true });
+      if (typeof unsubscribe === 'function') unsubscribers.push(unsubscribe);
+    } catch (error) {
+      warn(`[ecpan-cloud] could not listen for ${eventName}`, error?.code ?? error?.message);
+    }
+  };
+
+  listen('agent/created', (payload) => {
+    try {
+      gate.applyTo(payload?.agent);
+    } catch (error) {
+      // `agent/created` is dispatched serially: a throw here would fail the Agent's
+      // creation, and a knowledge switch is not worth a Session that never opens.
+      warn('[ecpan-cloud] the KB gate could not be applied to a new Agent', error?.code ?? error?.message);
+    }
+  });
+  listen('agent/disposed', (payload) => {
+    try {
+      gate.forget(payload?.agent);
+    } catch (error) {
+      warn('[ecpan-cloud] the KB gate could not release a disposed Agent', error?.code ?? error?.message);
+    }
+  });
+  listen('session/event', (session, event) => {
+    try {
+      gate.onSessionEvent(session, event);
+    } catch (error) {
+      warn('[ecpan-cloud] the KB gate could not follow a Session event', error?.code ?? error?.message);
+    }
+  });
+
+  // Agents that already existed when this plugin loaded: waiting for the next
+  // `agent/created` would leave every running Session unrestricted.
+  try {
+    if (isObjectLike(agentRegistry) || Array.isArray(agentRegistry)) {
+      syncExistingAgents({ gate, agents: agentRegistry });
+    }
+  } catch (error) {
+    warn('[ecpan-cloud] the KB gate could not cover the existing Agents', error?.code ?? error?.message);
+  }
+
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    for (const unsubscribe of unsubscribers.reverse()) {
+      try {
+        unsubscribe();
+      } catch {
+        // A closed Host has already dropped its event table.
+      }
+    }
+    try {
+      gate.disposeAll();
+    } catch {
+      // Disposing a gate twice is not a reason to skip closing the stores.
+    }
+    for (const disposeTool of toolDisposers.reverse()) {
+      try {
+        disposeTool();
+      } catch {
+        // ditto
+      }
+    }
+  };
+
+  return Object.freeze({
+    registered: true,
+    names: Object.freeze(names),
+    definitions,
+    gate,
+    readLatest,
+    /** Per-code mint accounting, so a missing `citationId` is never a mystery. */
+    mintStatus: () => Object.freeze({
+      minted: minted.minted,
+      skipped: Object.freeze({ ...minted.skipped }),
+    }),
+    dispose,
+  });
 }
 
 /**
@@ -235,6 +1083,35 @@ export async function installEcpanCloud(ctx, options = {}) {
       error?.code ?? 'kb-open-route-failed');
   }
 
+  // ----------------------------------------- the two tools and their gate (R12)
+  // Every knowledge capability existed before this call and none of it was
+  // reachable: `ctx.tools.register` had no caller, so the model was offered no
+  // `kb_search` / `kb_read` schema at all. This is the one place the switch, the
+  // search body, the read body and the citation mint are joined, and the disposer
+  // it returns is folded into this install's `close()` below.
+  let kbTools = null;
+  try {
+    const kbOptions = isObjectLike(options.kb) ? options.kb : {};
+    kbTools = installKbTools({
+      ctx,
+      service,
+      config,
+      env,
+      logger,
+      now,
+      projectionHandle: kbOptions.projectionHandle ?? kbProjection ?? null,
+      ...(typeof kbOptions.readLatest === 'function' ? { readLatest: kbOptions.readLatest } : {}),
+    });
+    if (kbTools.registered !== true) {
+      logger?.warn?.('[ecpan-cloud] the knowledge tools are not live', kbTools.reason);
+    }
+  } catch (error) {
+    // A tool registry that refuses these definitions must not take the cloud facade
+    // down with it: the rest of the plugin (reads, grants, the open route) still works.
+    logger?.warn?.('[ecpan-cloud] the KB tools could not be installed',
+      error?.code ?? 'kb-tools-failed');
+  }
+
   let closed = false;
   const close = async () => {
     if (closed) return;
@@ -248,10 +1125,16 @@ export async function installEcpanCloud(ctx, options = {}) {
           // releasing them here is what keeps a reload from leaving a route pointed
           // at a closed service or a projection folding a dead unit.
           try {
-            openRoute?.dispose?.();
+            // The tools go first: a schema that outlives its gate would be reachable
+            // for one step after the switch stopped being enforced.
+            kbTools?.dispose?.();
           } finally {
-            if (isObjectLike(kbProjection) && typeof kbProjection.dispose === 'function') {
-              await kbProjection.dispose();
+            try {
+              openRoute?.dispose?.();
+            } finally {
+              if (isObjectLike(kbProjection) && typeof kbProjection.dispose === 'function') {
+                await kbProjection.dispose();
+              }
             }
           }
         } finally {
@@ -302,9 +1185,12 @@ export async function installEcpanCloud(ctx, options = {}) {
     dataDir,
     remoteMounted,
     publishedService,
-    // The two registrations this install owns, exposed for inspection (and for a
-    // Host that wants to know whether the switch and the open route are live).
+    // The three registrations this install owns, exposed for inspection (and for a
+    // Host that wants to know whether the switch, the tools and the open route are
+    // live): a `kbTools.registered === false` with its `reason` is the honest
+    // "the model has no knowledge tool" reading.
     kbProjection,
+    kbTools,
     openRoute,
   });
 }

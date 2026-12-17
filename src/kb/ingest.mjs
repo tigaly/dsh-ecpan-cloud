@@ -1,0 +1,500 @@
+import { open as openFile, stat as statFile } from 'node:fs/promises';
+
+import { GROUP_DISK_LIMITS, walkGroupDisk } from '../cloud/group-disk-lister.mjs';
+import {
+  KB_EXTRACT_LIMITS,
+  KB_EXTRACT_UNSUPPORTED_KIND,
+  extractText,
+  isIndexableName,
+  toByteView,
+} from './extract.mjs';
+import { KB_PARSER_VERSION } from './index-store.mjs';
+
+/**
+ * The ingest pipeline: walk a cloud-disk group space, extract text, feed the
+ * local index.
+ *
+ * ## Why this module had to exist
+ * `src/kb/index-store.mjs` builds a real FTS5 index and `service.knowledge.search`
+ * answers from file **names** only. Between them there was nothing: the index was
+ * correct, tested, and permanently empty. Body search is not something the cloud
+ * can provide a local index for (`disk:searchIndex` compares file names), so the
+ * only way "find the document about X" can work is if something actually reads
+ * the documents and stores their text. This is that something, and it is kept
+ * separate from both ends: it takes a walker (`walkGroupDisk`), a byte reader and
+ * an index handle, so a test can run the whole pipeline against a fake disk and a
+ * real on-disk index with no Host, no account and no network.
+ *
+ * ## The walk is read-only and the read is injected
+ * `walkGroupDisk` enumerates one space within `GROUP_DISK_LIMITS` (page size,
+ * pages, depth) and reports the bounds it hit instead of shortening a list. The
+ * bytes come from an injected `readFile(item, { maxBytes })`:
+ *
+ * - return a `Buffer` / `Uint8Array` / `ArrayBuffer` / `DataView`, or
+ * - return `{ bytes }` with one of those, or
+ * - return `{ path }` pointing at a local file — `knowledge.read` hands back a
+ *   lease with `artifact.path`, and reading a 2 MiB prefix of that file is the
+ *   only way a 100 MB attachment does not have to be materialized in memory just
+ *   to be truncated.
+ *
+ * Anything else is a per-file failure with the code `KB_INGEST_READ_FAILED`, not
+ * a crash: one unreadable attachment in a five-hundred-file scan must not throw
+ * away the other four hundred and ninety-nine.
+ *
+ * ## Resume is a probe on (documentId, revision), not a re-download
+ * `index.hasDocument({ documentId, revision })` is asked **before** the bytes are
+ * read. A second ingest of an unchanged root therefore downloads nothing at all —
+ * see case 3 of `test/kb-ingest.test.mjs`, which asserts the reader is never
+ * called. The revision is the provider's identity for the bytes:
+ * `{ md5: fileMd5, version, parserVersion }` with whichever parts exist. When the
+ * lister reports neither an md5 nor a version nor a modification time, the
+ * document is still indexed but the revision is stamped with this run's clock, so
+ * it is re-read next time instead of being reported unchanged — the safe
+ * direction. A stale hit is a citation to text that no longer exists; a redundant
+ * read is only a read.
+ *
+ * **Known limit of this probe, caused by a read-only dependency.** An
+ * `index-store` revision is canonicalized from `md5`/`version` only, while the
+ * stored `parserVersion` lives in its own column and is compared on upsert, not
+ * by `hasDocument` (which takes no parser argument and exposes no getter for it).
+ * A bump of `KB_PARSER_VERSION` is therefore *invisible* to this probe: unchanged
+ * documents keep their old cut until the index is rebuilt. Rebuilding means
+ * starting from a fresh `<dataDir>/kb-index/<hash>.sqlite`; the wiring owner does
+ * that, and this module does not delete anything.
+ *
+ * ## Two water levels, one meaning
+ * `maxFiles` and `maxBytes` bound a run so an ingest can never be unbounded work
+ * or unbounded memory. Both are checked *before* the next file is read, so
+ * hitting one stops the run with `truncated: true` and a `stopReason` of
+ * `'max-files'` / `'max-bytes'`. `bytesRead` counts the bytes this run actually
+ * decoded (capped per file at the text ceiling), which is what makes the byte
+ * level a real bound rather than a property of what the provider claims. One
+ * file may overshoot the byte level — the check is "do not start another read",
+ * not a mid-read abort — and that overshoot is bounded by the 2 MiB ceiling.
+ *
+ * `maxFiles` counts documents *accounted for* (freshly indexed **and** already
+ * unchanged), not downloads: a resumed run over an unchanged corpus must be
+ * allowed to cover the same 500 documents as the first run, and coverage is what
+ * the number is for. A file that is skipped (unsupported kind) costs nothing and
+ * does not consume the document budget.
+ *
+ * ## Cancellation is not a partial success
+ * `signal` is checked before every candidate, before every read and after every
+ * await, and an abort **throws** (`signal.reason`, or an `AbortError`) — it never
+ * returns a shortened result a caller could mistake for a complete one. An
+ * ingest stopped by its own budgets is different: it *does* return, with
+ * `truncated: true`, because the caller asked for those bounds.
+ */
+
+/** The default bounds of one ingest run. */
+export const KB_INGEST_LIMITS = Object.freeze({
+  maxFiles: 500,
+  maxBytes: 256 * 1024 * 1024,
+  maxDepth: 6,
+});
+
+/** The failure vocabulary of this module. */
+export const KB_INGEST_ERROR_CODES = Object.freeze([
+  'KB_INGEST_INVALID_ARGUMENT',
+  'KB_INGEST_READ_FAILED',
+  'KB_INGEST_EXTRACT_FAILED',
+  'KB_INGEST_INDEX_FAILED',
+]);
+
+const ERROR_MESSAGES = Object.freeze({
+  KB_INGEST_INVALID_ARGUMENT: 'The ingest arguments are invalid.',
+  KB_INGEST_READ_FAILED: 'The document bytes could not be read.',
+  KB_INGEST_EXTRACT_FAILED: 'The document text could not be extracted.',
+  KB_INGEST_INDEX_FAILED: 'The extracted document could not be stored in the index.',
+});
+
+/** A failure with a stable, non-secret code; messages never carry corpus text. */
+export class KbIngestError extends Error {
+  #code;
+  #reason;
+
+  constructor(code, reason, message) {
+    if (!KB_INGEST_ERROR_CODES.includes(code)) {
+      throw new TypeError(`Unknown knowledge ingest error code: ${String(code)}`);
+    }
+    super(typeof message === 'string' && message ? message : ERROR_MESSAGES[code]);
+    this.name = 'KbIngestError';
+    this.#code = code;
+    this.#reason = typeof reason === 'string' && reason ? reason.slice(0, 64) : null;
+  }
+
+  get code() { return this.#code; }
+
+  get reason() { return this.#reason; }
+
+  toJSON() {
+    return { name: 'KbIngestError', code: this.#code, reason: this.#reason, message: ERROR_MESSAGES[this.#code] };
+  }
+}
+
+function invalidArgument(reason, message) {
+  return new KbIngestError('KB_INGEST_INVALID_ARGUMENT', reason, message);
+}
+
+/**
+ * Abort check with the same contract as `group-disk-lister.mjs` /`knowledge.mjs`:
+ * throw the caller's own reason when it has one, so a caller's `AbortController`
+ * reason survives the trip through this module.
+ *
+ * @param {AbortSignal} [signal]
+ */
+function throwIfAborted(signal) {
+  if (!signal || signal.aborted !== true) return;
+  const reason = signal.reason;
+  if (reason !== undefined && reason !== null) throw reason;
+  const error = new Error('The knowledge ingest was aborted.');
+  error.name = 'AbortError';
+  error.code = 'ABORT_ERR';
+  throw error;
+}
+
+function requireFunction(value, field) {
+  if (typeof value !== 'function') {
+    throw invalidArgument(`missing-${field}`, `${field} must be a function.`);
+  }
+}
+
+function requireIndex(index) {
+  if (index === null || typeof index !== 'object') {
+    throw invalidArgument('missing-index', 'A knowledge index handle is required.');
+  }
+  for (const method of ['upsertDocument', 'hasDocument']) {
+    if (typeof index[method] !== 'function') {
+      throw invalidArgument(`invalid-index-${method}`, `The knowledge index must expose ${method}().`);
+    }
+  }
+}
+
+/** A single-line, bounded identifier out of a provider id. */
+function identifierOf(value, field) {
+  let text;
+  if (typeof value === 'string') {
+    text = value.trim();
+  } else if (Number.isSafeInteger(value) && value >= 0) {
+    text = String(value);
+  } else {
+    text = '';
+  }
+  if (!text || text.length > 128) {
+    throw invalidArgument(`invalid-${field}`, `${field} must be a non-empty id of at most 128 characters.`);
+  }
+  return text;
+}
+
+/**
+ * Normalize the `root` argument.
+ *
+ * Both spellings a caller plausibly has are accepted: the bare space id, or a
+ * `{ groupId, startParentId }` address (a directory-scoped Grant starts at a
+ * subdirectory, exactly as `walkGroupDisk` allows). Nothing is defaulted from the
+ * signed-in account: the space id is the caller's to state.
+ *
+ * @param {string|number|{groupId?: string|number, id?: string|number,
+ *   startParentId?: string|number, dirId?: string|number}} root
+ * @returns {{groupId: string, startParentId: string|undefined}}
+ */
+function rootOf(root) {
+  if (root === null || root === undefined) {
+    throw invalidArgument('missing-root', 'A group space root is required.');
+  }
+  if (typeof root === 'string' || typeof root === 'number') {
+    return { groupId: identifierOf(root, 'root'), startParentId: undefined };
+  }
+  if (typeof root !== 'object' || Array.isArray(root)) {
+    throw invalidArgument('invalid-root', 'The root must be a group space id or an object carrying groupId.');
+  }
+  const groupId = identifierOf(root.groupId ?? root.id, 'root.groupId');
+  const startRaw = root.startParentId ?? root.dirId;
+  const startParentId = startRaw === undefined || startRaw === null
+    ? undefined
+    : identifierOf(startRaw, 'root.startParentId');
+  return { groupId, startParentId };
+}
+
+/** Merge and validate the run bounds. */
+function limitsOf(limits) {
+  const merged = { ...KB_INGEST_LIMITS, ...(limits === null || limits === undefined ? {} : limits) };
+  const { maxFiles, maxBytes, maxDepth } = merged;
+  if (!Number.isSafeInteger(maxFiles) || maxFiles < 1) {
+    throw invalidArgument('invalid-max-files', 'maxFiles must be a positive safe integer.');
+  }
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw invalidArgument('invalid-max-bytes', 'maxBytes must be a non-negative safe integer.');
+  }
+  if (!Number.isSafeInteger(maxDepth) || maxDepth < 0 || maxDepth > GROUP_DISK_LIMITS.maxDepth) {
+    throw invalidArgument(
+      'invalid-max-depth',
+      `maxDepth must be an integer between 0 and ${GROUP_DISK_LIMITS.maxDepth}.`,
+    );
+  }
+  return { maxFiles, maxBytes, maxDepth };
+}
+
+/**
+ * Build the revision of one file from whatever the lister reports.
+ *
+ * Precedence `md5` → `version` → `modifiedAt` → this run's stamp. The first three
+ * are the provider's own identity for the bytes and are stable across runs, which
+ * is what makes the resume probe work. `fileMd5` is by far the usual case (the
+ * lister normalizes it to 32 lower-case hex characters).
+ *
+ * @param {object} item
+ * @param {string} runStamp used only when the provider offers no revision at all
+ * @returns {{md5?: string, version?: string|number, parserVersion: number}}
+ */
+function revisionOf(item, runStamp) {
+  const revision = {};
+  const md5 = typeof item.fileMd5 === 'string' && item.fileMd5 !== '' ? item.fileMd5 : null;
+  if (md5 !== null) revision.md5 = md5;
+  const version = item.version ?? item.modifiedAt;
+  if (version !== undefined && version !== null && version !== '') {
+    revision.version = version;
+  }
+  if (revision.md5 === undefined && revision.version === undefined) revision.version = runStamp;
+  revision.parserVersion = KB_PARSER_VERSION;
+  return revision;
+}
+
+/**
+ * Read at most `length` bytes from the start of a local file.
+ *
+ * The read length is `min(size, ceiling + 1)`: one byte past the ceiling so the
+ * extractor can *prove* truncation instead of assuming it, and no more, so a
+ * 100 MB attachment costs a 2 MiB read.
+ *
+ * @param {string} path
+ * @returns {Promise<Buffer>}
+ */
+async function readPrefix(path) {
+  const { maxTextBytes } = KB_EXTRACT_LIMITS;
+  const info = await statFile(path);
+  const length = Math.min(info.size, maxTextBytes + 1);
+  if (length <= 0) return Buffer.alloc(0);
+  const handle = await openFile(path, 'r');
+  try {
+    const buffer = Buffer.alloc(length);
+    const result = await handle.read(buffer, 0, length, 0);
+    return result.bytesRead === length ? buffer : buffer.subarray(0, result.bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Normalize what `readFile` answered into a byte view.
+ *
+ * The accepted shapes are the ones a Node reader naturally produces plus the one
+ * the cloud service hands back (`artifact.path`). Anything else fails this file
+ * with `KB_INGEST_READ_FAILED` rather than guessing.
+ *
+ * @param {unknown} value
+ * @returns {Promise<Uint8Array>}
+ */
+async function bytesOf(value) {
+  if (value === null || value === undefined) {
+    throw new KbIngestError('KB_INGEST_READ_FAILED', 'no-bytes');
+  }
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    return toByteView(value);
+  }
+  if (typeof value === 'object') {
+    if (value.bytes !== undefined && value.bytes !== null) return bytesOf(value.bytes);
+    if (typeof value.path === 'string' && value.path !== '') return readPrefix(value.path);
+  }
+  throw new KbIngestError('KB_INGEST_READ_FAILED', 'unsupported-read-result');
+}
+
+function failureOf(item, stage, error) {
+  const code = typeof error?.code === 'string' ? error.code.slice(0, 64) : `KB_INGEST_${stage.toUpperCase()}_FAILED`;
+  const reason = typeof error?.reason === 'string' ? error.reason.slice(0, 64) : null;
+  return {
+    id: typeof item?.id === 'string' ? item.id : String(item?.id ?? ''),
+    name: typeof item?.name === 'string' ? item.name : '',
+    stage,
+    code,
+    reason,
+  };
+}
+
+/**
+ * Walk one group space and feed every text document into the local index.
+ *
+ * @param {object} options
+ * @param {string|number|object} options.root the group space (or `{ groupId, startParentId }`)
+ * @param {(body: object) => Promise<object>} options.fetchGroupList page transport
+ * @param {string|number} options.createdByUsn the **space creator's** USN
+ * @param {(item: object, context?: {maxBytes: number}) =>
+ *   (Promise<Uint8Array|ArrayBuffer|{bytes: unknown}|{path: string}>|Uint8Array|{bytes: unknown}|{path: string})} options.readFile
+ * @param {{upsertDocument: Function, hasDocument: Function}} options.index
+ *   an `openKbIndex` handle
+ * @param {(input: object) => object} [options.extract] defaults to `extractText`
+ * @param {{maxFiles?: number, maxBytes?: number, maxDepth?: number}} [options.limits]
+ * @param {AbortSignal} [options.signal]
+ * @param {() => number} [options.now] injected clock (epoch ms)
+ * @returns {Promise<{documents: number, filesSeen: number, bytesRead: number,
+ *   skipped: {unsupported: number, tooLarge: number, unchanged: number},
+ *   truncated: boolean, stopReason: string|null, failures: object[]}>}
+ */
+export async function ingestKnowledgeRoot({
+  root,
+  fetchGroupList,
+  createdByUsn,
+  readFile,
+  index,
+  extract = extractText,
+  limits = KB_INGEST_LIMITS,
+  signal,
+  now = Date.now,
+} = {}) {
+  const target = rootOf(root);
+  requireFunction(fetchGroupList, 'fetchGroupList');
+  requireFunction(readFile, 'readFile');
+  requireFunction(extract, 'extract');
+  requireIndex(index);
+  if (typeof now !== 'function') throw invalidArgument('invalid-now', 'now must be a function.');
+  const budget = limitsOf(limits);
+  throwIfAborted(signal);
+
+  const stamp = now();
+  if (!Number.isSafeInteger(stamp) || stamp < 0) {
+    throw invalidArgument('invalid-now', 'now() must return a non-negative safe integer of epoch milliseconds.');
+  }
+  // Only used for a file the provider gave no revision at all; a value that moves
+  // every run is exactly what makes such a file be re-read instead of going stale.
+  const runStamp = `unpinned-${stamp}`;
+
+  // Phase 1 — enumerate. The walker's own budgets (pages, depth, requests) bound
+  // this, and its failures are surfaced rather than swallowed.
+  const candidates = [];
+  let filesSeen = 0;
+  const walk = await walkGroupDisk({
+    fetchGroupList,
+    groupId: target.groupId,
+    createdByUsn,
+    maxDepth: budget.maxDepth,
+    signal,
+    startParentId: target.startParentId,
+    onItem(item) {
+      // Directories are the walker's business; only files become documents. This
+      // is a filter, not a decision about kind: an unreadable kind is counted as
+      // `unsupported` during phase 2, where the caller can see it.
+      if (!item || item.isDirectory === true) return;
+      filesSeen += 1;
+      candidates.push(item);
+    },
+  });
+  throwIfAborted(signal);
+
+  // Phase 2 — read, extract, store. Every failure is per file: the loop records it
+  // and continues, because "one attachment is a PDF" must not cost the rest.
+  const failures = walk.failures.map((failure) => ({
+    id: typeof failure?.parentId === 'string' ? failure.parentId : String(failure?.parentId ?? ''),
+    name: '',
+    stage: 'walk',
+    code: typeof failure?.code === 'string' ? failure.code : 'UNKNOWN',
+    reason: typeof failure?.reason === 'string' ? failure.reason : null,
+  }));
+
+  const skipped = { unsupported: 0, tooLarge: 0, unchanged: 0 };
+  let documents = 0;
+  let bytesRead = 0;
+  let truncated = walk.truncated === true;
+  let stopReason = truncated ? (walk.stopReason ?? null) : null;
+
+  for (const item of candidates) {
+    throwIfAborted(signal);
+    if (documents >= budget.maxFiles) {
+      truncated = true;
+      stopReason = stopReason ?? 'max-files';
+      break;
+    }
+    if (bytesRead >= budget.maxBytes) {
+      truncated = true;
+      stopReason = stopReason ?? 'max-bytes';
+      break;
+    }
+
+    // A kind that is not text is refused before the download: the predicate is the
+    // same one the extractor applies, so a `.pdf` is never read just to be skipped.
+    if (!isIndexableName(item.name)) {
+      skipped.unsupported += 1;
+      continue;
+    }
+
+    const revision = revisionOf(item, runStamp);
+    if (index.hasDocument({ documentId: item.id, revision }) === true) {
+      skipped.unchanged += 1;
+      documents += 1;
+      continue;
+    }
+
+    let bytes;
+    try {
+      bytes = await bytesOf(await readFile(item, { maxBytes: KB_EXTRACT_LIMITS.maxTextBytes }));
+    } catch (error) {
+      throwIfAborted(signal);
+      failures.push(failureOf(item, 'read', error));
+      continue;
+    }
+    throwIfAborted(signal);
+    // Counted as what this run decoded, capped like the extractor caps it, so the
+    // byte level measures real work rather than a provider's claim.
+    bytesRead += Math.min(bytes.byteLength, KB_EXTRACT_LIMITS.maxTextBytes);
+
+    let extracted;
+    try {
+      extracted = extract({ name: item.name, mimeType: item.mimeType, bytes });
+    } catch (error) {
+      throwIfAborted(signal);
+      failures.push(failureOf(item, 'extract', error));
+      continue;
+    }
+    if (extracted === null || typeof extracted !== 'object' || extracted.ok !== true) {
+      if (extracted?.code === KB_EXTRACT_UNSUPPORTED_KIND) {
+        skipped.unsupported += 1;
+      } else {
+        // An injected extractor may refuse a file for size instead of truncating it;
+        // the bucket exists so that refusal is visible rather than counted as "not
+        // text". With the bundled extractor this stays 0 by construction.
+        skipped.tooLarge += 1;
+      }
+      continue;
+    }
+    // `extracted.truncated` (a file whose tail was dropped at the 2 MiB ceiling) is
+    // deliberately not folded into `skipped`: the document *is* indexed and *is*
+    // searchable, so counting it as skipped would understate coverage. It stays a
+    // per-extraction flag, and a caller that needs the count passes an `extract`
+    // wrapper that records it — this result keeps exactly the documented shape.
+
+    try {
+      index.upsertDocument({
+        documentId: item.id,
+        revision,
+        title: item.name,
+        path: typeof item.path === 'string' && item.path !== '' ? item.path : '',
+        text: extracted.text,
+        parserVersion: KB_PARSER_VERSION,
+      });
+    } catch (error) {
+      throwIfAborted(signal);
+      failures.push(failureOf(item, 'index', error));
+      continue;
+    }
+    documents += 1;
+  }
+
+  return {
+    documents,
+    filesSeen,
+    bytesRead,
+    skipped,
+    truncated,
+    stopReason,
+    failures,
+  };
+}

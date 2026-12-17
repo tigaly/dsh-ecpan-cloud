@@ -40,10 +40,15 @@
 import { kbModelView, kbPresentationMeta } from './tools-impl.mjs';
 
 /**
- * The two tool names this switch owns. Frozen because it doubles as the deny
+ * The three tool names this switch owns. Frozen because it doubles as the deny
  * mask: a mask that a caller could append to would silently widen the gate.
+ *
+ * `kb_index` is a tool and not a hidden side effect on purpose: filling the index
+ * costs hundreds of provider requests, so the crawl is only ever reached when the
+ * model (or the user, via `/kb index`) asks for it — and it is gated by the same
+ * switch as the two read tools.
  */
-export const KB_TOOL_NAMES = Object.freeze(['kb_search', 'kb_read']);
+export const KB_TOOL_NAMES = Object.freeze(['kb_search', 'kb_read', 'kb_index']);
 
 /** The stable code every closed-switch refusal carries. */
 export const KB_DISABLED = 'KB_DISABLED';
@@ -177,6 +182,31 @@ const KB_READ_PARAMETERS = deepFreeze({
 });
 
 /**
+ * `kb_index` arguments.
+ *
+ * The bounds live in the descriptions, not in `minimum`/`maximum`: the same
+ * supported-keyword subset the two other schemas are limited to applies here, and
+ * the body enforces the range itself (`chunk` 1..500), which is the place that can
+ * refuse rather than silently clamp.
+ */
+const KB_INDEX_PARAMETERS = deepFreeze({
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    rootIds: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '限定在哪些已授权根内建索引；省略表示全部已授权根。',
+    },
+    chunk: {
+      type: 'integer',
+      description: '本次最多新增多少个文档；已入库的不重复下载，省略默认 120（上限 500）。',
+    },
+  },
+  required: [],
+});
+
+/**
  * The canonical output contract every definition declares.
  *
  * Deliberately permissive (`additionalProperties: true`): the hit/receipt shape
@@ -284,7 +314,7 @@ function resolveSession({ agent, exec }) {
 }
 
 /**
- * Build the two tool definitions.
+ * Build the three tool definitions.
  *
  * Each `execute` runs the three-step body order: **Agent → switch → delegate**.
  * The switch is read again here even though the gate already refused, because a
@@ -294,6 +324,10 @@ function resolveSession({ agent, exec }) {
  * @param {object} options
  * @param {(args: object, context: object) => Promise<unknown>} options.search
  * @param {(args: object, context: object) => Promise<unknown>} options.read
+ * @param {(args: object, context: object) => Promise<unknown>} options.index
+ *   the index trigger (`createKbIndex`'s body). Required for the same reason the
+ *   other two are: a declared tool with no body behind it is a schema the model can
+ *   call and nothing can serve.
  * @param {(session?: object) => string | readonly string[]} [options.describeRoots]
  * @param {(session: object) => boolean | { enabled: boolean }} options.isEnabledForSession
  *   the same probe the prompt section uses; required, because a definition
@@ -305,12 +339,14 @@ function resolveSession({ agent, exec }) {
 export function createKbToolDefinitions({
   search,
   read,
+  index,
   describeRoots,
   isEnabledForSession,
   agentResolver,
 } = {}) {
   assertFunction(search, 'search');
   assertFunction(read, 'read');
+  assertFunction(index, 'index');
   assertFunction(isEnabledForSession, 'isEnabledForSession');
   if (describeRoots !== undefined && typeof describeRoots !== 'function') {
     throw new TypeError('createKbToolDefinitions describeRoots must be a function when given');
@@ -365,6 +401,20 @@ export function createKbToolDefinitions({
       output: KB_OUTPUT,
       execute(args, exec) {
         return run('kb_read', read, args, exec);
+      },
+    }),
+    Object.freeze({
+      name: 'kb_index',
+      description: '把本会话已授权根里的资料抓成本地正文索引（显式触发、有上限、可续跑）。'
+        + '当 kb_search 返回的 bodyIndex.ok 为 false（本地索引还没建）或结果被 truncated 时，调用它把正文索引建起来；'
+        + '单次最多新增 chunk 个文档（默认 120，上限 500），未跑完时结果里的 continues 为 true，'
+        + '按 chunk 再调用几次即可继续推进同一批资料。'
+        + '它会真实下载并解析文件，比检索昂贵得多，索引已建好且结果未被截断时不要反复调用。'
+        + `${hint}`,
+      parameters: KB_INDEX_PARAMETERS,
+      output: KB_OUTPUT,
+      execute(args, exec) {
+        return run('kb_index', index, args, exec);
       },
     }),
   ]);

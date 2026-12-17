@@ -38,15 +38,44 @@ export const KB_COMMAND_NAME = 'kb';
  * switch value. Bumped independently of {@link KB_STATE_VERSION}: a stored state
  * written under another rules revision is not reinterpretable and is discarded
  * by `stateSchema.parse`, which folds the key from `init` again.
+ *
+ * **v2** exists because v1 folded *every* successful settle into a switch value
+ * (`enabled = argument === 'on'`), so a perfectly successful `/kb index` silently
+ * switched a working knowledge base **off**. Under v2 a success that is neither
+ * `on` nor `off` leaves the switch exactly where it was (see `apply`).
+ *
+ * A row written under v1 therefore cannot be trusted — it may record "off" whose
+ * cause was an index run — so `stateSchema.parse` rejects it and the kernel folds
+ * the key from `init` again. That re-fold replays the whole log of this Session,
+ * so every historical `/kb on` / `/kb off` still lands: the only thing lost is a
+ * v1 row's derived value, which is the thing known to be wrong. Forgetting a
+ * toggle would be the unsafe direction; re-deriving it from the log is not.
  */
-export const KB_RULES_VERSION = 1;
+export const KB_RULES_VERSION = 2;
 
-/** The one error text an unusable argument produces. */
-export const KB_USAGE = '用法：/kb on|off';
+/** The one usage text an unusable or unwired argument produces. */
+export const KB_USAGE = '用法：/kb on|off|index|status';
 
 const KB_ON_ARGUMENT = 'on';
+const KB_OFF_ARGUMENT = 'off';
+const KB_INDEX_ARGUMENT = 'index';
 const KB_ON_TEXT = '知识库已开启';
 const KB_OFF_TEXT = '知识库已关闭';
+
+/**
+ * What `/kb index` answers when the Host wired no index processor.
+ *
+ * A usage error would be a lie — the verb is part of the grammar — and silence
+ * would be worse: the user would believe the index was being filled. So it says
+ * the one true thing: this Host has no crawl, the index is still empty.
+ */
+const KB_INDEX_UNWIRED_TEXT = '/kb index 未接线：本 Host 没有提供知识库索引的填充能力，索引仍为空。';
+
+/** A processor that threw; only its stable code is quoted (a message may carry a path). */
+const KB_INDEX_FAILED_TEXT = '/kb index 执行失败：';
+
+/** A processor that resolved to something this switch cannot render. */
+const KB_INDEX_UNUSABLE_TEXT = '/kb index 的处理器返回了不可用的结果（既不是 success 也不是 error）。';
 
 /**
  * A refusal raised by this module.
@@ -100,9 +129,21 @@ function createState({ enabled, pending, rulesVersion, settledSeq, inheritedEven
   });
 }
 
-/** The switch value one settled argument means: only `on` turns the switch on. */
-function enabledFromArgument(argument) {
-  return typeof argument === 'string' && argument.trim().toLowerCase() === KB_ON_ARGUMENT;
+/**
+ * The switch value one settled argument decides, or `undefined` when it decides
+ * nothing.
+ *
+ * The distinction is the v1 bug in one function: v1 asked "is the argument `on`?"
+ * and answered `false` for everything else, so `/kb index` — a successful, valid
+ * command — turned the knowledge base off. Only the two verbs that *are* the
+ * switch may move it; every other success leaves the last accepted value alone,
+ * exactly like a failed settle does.
+ */
+function switchFromArgument(argument) {
+  const text = typeof argument === 'string' ? argument.trim().toLowerCase() : '';
+  if (text === KB_ON_ARGUMENT) return true;
+  if (text === KB_OFF_ARGUMENT) return false;
+  return undefined;
 }
 
 /**
@@ -162,9 +203,19 @@ function apply(state, event) {
   if (!Object.hasOwn(state.pending, commandId)) return state;
   const { [commandId]: settledArgument, ...stillPending } = state.pending;
   if (data.kind === 'success') {
+    const decided = switchFromArgument(settledArgument);
+    if (decided === undefined) {
+      // A successful settle that is neither `on` nor `off` (`/kb index`) is not a
+      // switch decision: it clears its pending run and changes **nothing** else.
+      // `settledSeq` deliberately stays on the last settle that really decided the
+      // switch, so `readKbEnabled` keeps reporting the durability of *that* settle
+      // instead of degrading an already-confirmed switch to `unconfirmed` because an
+      // unrelated command ran afterwards.
+      return createState({ ...state, pending: stillPending });
+    }
     return createState({
       ...state,
-      enabled: enabledFromArgument(settledArgument),
+      enabled: decided,
       pending: stillPending,
       settledSeq: seq,
     });

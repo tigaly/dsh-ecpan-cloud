@@ -9,6 +9,7 @@ import {
   cloudGrantTiming,
   createCloudGrantDraft,
   emptyCloudSnapshot,
+  errorCode,
   fromDateTimeLocal,
   isCloudRevisionConflict,
   normalizeCloudConfig,
@@ -390,11 +391,21 @@ function ResourceEditor({ resource, index, disabled, onChange, onRemove, removeD
  * 这个控件本身就是补的缺口：面板此前能在 Grant 里选 `group-disk` 资源，却没有任何地方
  * 授权那个空间，于是 `evaluateCloudAccess` 永远答 `GROUP_NOT_AUTHORIZED`——Grant 可以
  * 建得完全正确，一个字节也读不到。
+ *
+ * 手输之所以必须配一个「从列表选择」入口：云盘群组空间没有按名字搜索的接口（IM 群有，
+ * 因为走的是另一个通道），所以除了枚举列表没有别的办法知道那个数字。真实使用里没人
+ * 记得住 750780 这类 id，只有手输框等于这个功能不可用。手输框保留为兜底：列表读不出来
+ * （无 transport、上游拒绝）时，知道 id 的人仍然可以授权。
  */
-function SpaceIdList({ value, onChange, disabled, t }) {
+function SpaceIdList({ value, onChange, disabled, load, providerId, t }) {
   const [draft, setDraft] = useState('');
   const [note, setNote] = useState(null);
+  const [picker, setPicker] = useState(null);
+  const [picking, setPicking] = useState(false);
   const inputId = useId();
+  const alive = useRef(true);
+
+  useEffect(() => () => { alive.current = false; }, []);
 
   const add = () => {
     let id;
@@ -411,6 +422,40 @@ function SpaceIdList({ value, onChange, disabled, t }) {
     onChange([...value, id]);
     setDraft('');
     setNote(null);
+  };
+
+  const choose = (space) => {
+    let id;
+    try {
+      id = normalizeEcpanSpaceId(space?.spaceId);
+    } catch {
+      setNote({ tone: 'error', message: t('groupDisksInvalid') });
+      return;
+    }
+    if (value.includes(id)) {
+      setNote({ tone: 'warning', message: t('groupDisksDuplicate') });
+      return;
+    }
+    onChange([...value, id]);
+    setNote(null);
+  };
+
+  const openPicker = async () => {
+    setPicking(true);
+    setPicker({ phase: 'loading', items: [] });
+    setNote(null);
+    try {
+      const items = await load(providerId);
+      if (!alive.current) return;
+      setPicker({ phase: 'ready', items: Array.isArray(items) ? items : [] });
+    } catch (error) {
+      if (!alive.current) return;
+      // 只留下稳定 code：上游原文可能带账号/空间细节，而面板恢复操作并不需要它。
+      // 这里也不把它塞进 note（note 是给用户动作的反馈），失败是列表自己的状态。
+      setPicker({ phase: 'error', items: [], code: errorCode(error) || 'UNKNOWN' });
+    } finally {
+      if (alive.current) setPicking(false);
+    }
   };
 
   return h('div', null,
@@ -437,7 +482,33 @@ function SpaceIdList({ value, onChange, disabled, t }) {
         },
       }),
       h(Button, { onClick: add, disabled, 'data-testid': 'group-disk-add' }, t('groupDisksAdd'))),
-    note ? h('p', { className: 'ecpan-cloud__help', 'data-tone': note.tone, role: note.tone === 'error' ? 'alert' : undefined }, note.message) : null);
+    h('div', { className: 'ecpan-cloud__actions' },
+      h(Button, {
+        onClick: () => void openPicker(), disabled: disabled || picking,
+        'aria-busy': picking || undefined, 'data-testid': 'group-disk-pick',
+      }, t('groupDiskPickerOpen')),
+      h('span', { className: 'ecpan-cloud__help' }, t('groupDiskPickerHelp'))),
+    picker === null ? null : picker.phase === 'loading'
+      ? h('p', { className: 'ecpan-cloud__help', role: 'status', 'data-testid': 'group-disk-picker-loading' },
+        t('groupDiskPickerLoading'))
+      : picker.phase === 'error'
+        ? h('p', {
+          className: 'ecpan-cloud__help', 'data-tone': 'error', role: 'alert',
+          'data-testid': 'group-disk-picker-error',
+        }, t('groupDiskPickerFailed', { code: picker.code }))
+        : picker.items.length === 0
+          ? h('p', { className: 'ecpan-cloud__help', 'data-testid': 'group-disk-picker-empty' },
+            t('groupDiskPickerEmpty'))
+          : h('ul', { className: 'ecpan-cloud__hits', 'aria-label': t('groupDiskPickerTitle') },
+            picker.items.map((space) => h('li', { key: space.spaceId },
+              h('button', {
+                type: 'button', disabled, 'data-testid': `group-disk-option-${space.spaceId}`,
+                onClick: () => choose(space),
+              }, h('span', null, `${space.name} · `, h('code', null, space.spaceId)))))),
+    note ? h('p', {
+      className: 'ecpan-cloud__help', 'data-tone': note.tone,
+      role: note.tone === 'error' ? 'alert' : undefined, 'data-testid': 'group-disk-note',
+    }, note.message) : null);
 }
 
 function GrantEditor({ mode, grant, busy, writeDisabled, onCancel, onSave, onRefresh, t }) {
@@ -831,6 +902,26 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
     const result = await unwrapRemote(cloud.groupsResolve(providerId, ids));
     return Array.isArray(result) ? result : result?.items ?? [];
   }, [cloud, providerId]);
+  // 云盘群组空间没有名称搜索接口，只能整列表枚举；Host 已把条目收敛成
+  // `{ spaceId, name }`（见 `cloud/management.mjs` 的 `listGroupDisks`）。
+  const loadGroupDisks = useCallback(async (selected) => {
+    if (!cloud || !selected) return [];
+    // 老 Host 没有声明这个方法：读属性本身可能抛（Cordis 服务代理会拒绝未声明的嵌套
+    // 属性），所以要包起来，并给面板一个稳定 code 去显示，而不是一个 TypeError。
+    let call;
+    try {
+      call = cloud.groupDisksList;
+    } catch {
+      call = undefined;
+    }
+    if (typeof call !== 'function') {
+      throw Object.assign(new Error('groupDisksList is not exposed by this Host'), {
+        code: 'ECPAN_CLOUD_REMOTE_METHOD_MISSING',
+      });
+    }
+    const result = await unwrapRemote(call.call(cloud, selected));
+    return Array.isArray(result) ? result : [];
+  }, [cloud]);
 
   const account = snapshot.account;
   const accountName = account.displayName || account.cloudSubject;
@@ -889,6 +980,7 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
         h('p', { className: 'ecpan-cloud__help' }, t('groupDisksHelp')),
         h(SpaceIdList, {
           value: configDraft.groupDisks.authorizedSpaceIds, disabled: writeDisabled, t,
+          providerId, load: loadGroupDisks,
           onChange: (authorizedSpaceIds) => updateConfig({ groupDisks: { authorizedSpaceIds } }),
         })),
       h('p', { className: anyDomainEnabled ? 'ecpan-cloud__message' : 'ecpan-cloud__help', 'data-tone': anyDomainEnabled ? 'warning' : undefined, role: 'note' },

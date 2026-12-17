@@ -145,7 +145,8 @@ async function waitUntil(probe, message) {
   assert.fail(message());
 }
 
-test('真实 Typert/Gateway：11 个端点全部可调，管理读写到达 Host store', async (t) => {
+// 端点数量会随面板能力增长，标题不写死数字：这类计数一旦过期，测试名字就开始撒谎。
+test('真实 Typert/Gateway：全部端点可调，管理读写到达 Host store', async (t) => {
   const { host, remote } = await createRemoteHarness(t);
   assert.deepEqual(remoteMethods(host.ecpanCloud).map((marker) => marker.method), ECPAN_CLOUD_REMOTE_METHODS);
   assert.ok(remoteMethods(host.ecpanCloud).every((marker) => marker.invocation.kind === 'direct'));

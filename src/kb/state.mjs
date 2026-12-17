@@ -367,12 +367,19 @@ export async function installKbCommand({ ctx, projectionHandle, flush, index } =
    * processor that answers with neither `success` nor `error` is reported as
    * unusable rather than passed through as success. The switch itself is untouched
    * here — `apply()` decides that a successful non-`on`/`off` settle moves nothing.
+   *
+   * `argument` is the text **after** the verb, and it is handed over separately
+   * rather than by rewriting `invocation.rawInput`: the processor's contract is
+   * "the words the user typed after `index`", and a processor that had to re-split
+   * `rawInput` would have to know the verb's spelling — which is exactly how
+   * `/kb index group-disk-750780` once reached a crawl that asked for a root named
+   * `index` and answered `SCOPE_NOT_GRANTED`. An empty string means "no narrowing".
    */
-  async function runIndexVerb(invocation) {
+  async function runIndexVerb(invocation, argument) {
     if (typeof index !== 'function') return { kind: 'error', text: KB_INDEX_UNWIRED_TEXT };
     let outcome;
     try {
-      outcome = await index(invocation);
+      outcome = await index({ invocation, argument });
     } catch (error) {
       const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/u.test(error.code)
         ? error.code
@@ -385,15 +392,28 @@ export async function installKbCommand({ ctx, projectionHandle, flush, index } =
     return { kind: 'error', text: KB_INDEX_UNUSABLE_TEXT };
   }
 
+  /**
+   * The command grammar: `on` | `off` | `index [words…]`.
+   *
+   * `on`/`off` are matched against the **whole** trimmed text, so `/kb on extra` stays
+   * a usage error instead of silently switching something on (a value verb with
+   * trailing junk is a mistake, not a request). `index` is the one verb that takes
+   * arguments, so it is routed on its **first word** and everything after it is the
+   * argument — `[根]` in the description has to actually be reachable.
+   */
   const handler = (invocation) => {
-    const argument = typeof invocation?.rawInput === 'string'
-      ? invocation.rawInput.trim().toLowerCase()
-      : '';
-    if (argument === KB_ON_ARGUMENT) return { kind: 'success', text: KB_ON_TEXT };
-    if (argument === KB_OFF_ARGUMENT) return { kind: 'success', text: KB_OFF_TEXT };
-    // A promise here is fine: `commands.execute` settles on whatever the handler
-    // returns, and the projection folds `command/done` when it lands.
-    if (argument === KB_INDEX_ARGUMENT) return runIndexVerb(invocation);
+    const raw = typeof invocation?.rawInput === 'string' ? invocation.rawInput.trim() : '';
+    const whole = raw.toLowerCase();
+    if (whole === KB_ON_ARGUMENT) return { kind: 'success', text: KB_ON_TEXT };
+    if (whole === KB_OFF_ARGUMENT) return { kind: 'success', text: KB_OFF_TEXT };
+    // Split the **original** text (not the lowercased copy): a root id is an opaque
+    // provider value, and lowercasing an argument would be this module rewriting it.
+    const [verb, ...rest] = raw.split(/\s+/u);
+    if (typeof verb === 'string' && verb.toLowerCase() === KB_INDEX_ARGUMENT) {
+      // A promise here is fine: `commands.execute` settles on whatever the handler
+      // returns, and the projection folds `command/done` when it lands.
+      return runIndexVerb(invocation, rest.join(' '));
+    }
     return { kind: 'error', text: KB_USAGE };
   };
 

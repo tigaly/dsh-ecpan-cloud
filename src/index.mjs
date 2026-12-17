@@ -1550,6 +1550,69 @@ export async function ingestKnowledgeRootOnce({
 }
 
 /**
+ * The `/kb index [根…]` processor `installKbCommand` dispatches to.
+ *
+ * Exported, and separate from the install, for one reason: the human surface has to
+ * be testable against a granted space. It was not, and the gap hid two defects that
+ * a unit-level reading of the wiring could not see —
+ *
+ * 1. the verb was matched against the whole argument text, so `/kb index <根>` never
+ *    reached any processor at all and answered the usage line instead;
+ * 2. the processor re-split `rawInput`, which still began with the verb, so a bare
+ *    `/kb index` asked for a root literally named `index` and a Host that really had
+ *    a granted space answered `SCOPE_NOT_GRANTED` — a refusal that reads as "you are
+ *    not allowed" when the truth was "the command parsed itself wrong".
+ *
+ * `argument` is the text **after** the verb (`state.mjs` splits it), so an empty
+ * string means "no narrowing — every granted cloud-disk root", which is what a bare
+ * `/kb index` should do.
+ *
+ * @param {object} options
+ * @param {object} options.service the cloud facade
+ * @param {object} [options.config] plugin config
+ * @param {object} [options.env] environment fallback
+ * @param {string|null} [options.dataDir] the plugin data directory
+ * @param {() => number} [options.now] injected clock
+ * @returns {(input: {argument?: string}) => Promise<{kind: 'success'|'error', text: string}>}
+ */
+export function createKbIndexCommand({
+  ctx = null,
+  service,
+  config = null,
+  env = process.env,
+  dataDir = null,
+  now = Date.now,
+} = {}) {
+  if (!isObjectLike(service)) {
+    throw new TypeError('createKbIndexCommand requires the cloud facade');
+  }
+  return async function kbIndexCommand({ argument } = {}) {
+    const text = typeof argument === 'string' ? argument.trim() : '';
+    // Extra words narrow the crawl to those roots, exactly as `kb_index`'s `rootIds`
+    // does; nothing narrows to "all granted roots". A root the Grants do not cover is
+    // refused by `ingestGrantedRoots` rather than silently widened.
+    const rootIds = text ? text.split(/\s+/u).filter(Boolean) : undefined;
+    try {
+      const outcome = await ingestGrantedRoots({
+        ctx,
+        service,
+        config,
+        env,
+        dataDir,
+        now,
+        ...(rootIds === undefined ? {} : { rootIds }),
+        chunk: KB_INDEX_COMMAND_CHUNK,
+      });
+      return { kind: 'success', text: formatIndexSummary(outcome.results) };
+    } catch (error) {
+      // A failed crawl settles as an error, so the projection keeps the previous
+      // `/kb on|off` value instead of folding this as "the user turned it off".
+      return { kind: 'error', text: `索引失败：${errorCodeOf(error)}` };
+    }
+  };
+}
+
+/**
  * Install the service on a Cordis context.
  *
  * Exported so a real host and a test double share exactly one wiring path: there is
@@ -1695,30 +1758,10 @@ export async function installEcpanCloud(ctx, options = {}) {
         ...(typeof ctx.sessions?.flush === 'function'
           ? { flush: (session) => ctx.sessions.flush(session) }
           : {}),
-        index: async (invocation) => {
-          // `/kb index [rootId...]`: extra words narrow the crawl to those roots,
-          // exactly as `kb_index`'s `rootIds` does. An empty argument means every
-          // granted cloud-disk root.
-          const argument = typeof invocation?.rawInput === 'string' ? invocation.rawInput.trim() : '';
-          const rootIds = argument ? argument.split(/\s+/u).filter(Boolean) : undefined;
-          try {
-            const outcome = await ingestGrantedRoots({
-              ctx,
-              service,
-              config,
-              env,
-              dataDir,
-              now,
-              ...(rootIds === undefined ? {} : { rootIds }),
-              chunk: KB_INDEX_COMMAND_CHUNK,
-            });
-            return { kind: 'success', text: formatIndexSummary(outcome.results) };
-          } catch (error) {
-            // A failed crawl is an error settle, so the projection keeps the previous
-            // `/kb on|off` value instead of reading this as "the user turned it off".
-            return { kind: 'error', text: `索引失败：${errorCodeOf(error)}` };
-          }
-        },
+        // The processor is built by its own exported factory so a test can drive the
+        // human surface against a Host that really has a granted space — the shape
+        // this wiring had while both defects above were invisible.
+        index: createKbIndexCommand({ ctx, service, config, env, dataDir, now }),
       });
     } catch (error) {
       logger?.warn?.('[ecpan-cloud] the /kb command could not be registered',

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { ingestKnowledgeRootOnce, installKbTools } from '../src/index.mjs';
+import { createKbIndexCommand, ingestKnowledgeRootOnce, installKbTools } from '../src/index.mjs';
 import { KB_TOOL_NAMES } from '../src/kb/tools.mjs';
 import { removeDir, tempDir } from './helpers.mjs';
 
@@ -121,12 +121,23 @@ function createFakeHost({ enabled = true } = {}) {
  * is the local index and is never faked. `calls.read` is the count the revocation
  * assertion turns on: a refused read must not have reached the provider at all.
  */
-function createFakeService({ grant = groupDiskGrant(), metadataHits = [], artifactPath } = {}) {
+function createFakeService({ grant = groupDiskGrant(), metadataHits = [], artifactPath, groupDisk } = {}) {
   const grants = [grant];
   const calls = { search: [], read: [], account: 0 };
   return {
     calls,
     grant,
+    // The crawl resolves `groupDisk.list` through the service transport
+    // (`src/index.mjs` `ingestKnowledgeRootOnce`), so the human trigger can only be
+    // exercised end to end when this seam is present.
+    ...(groupDisk === undefined ? {} : {
+      transport: {
+        fn(name) {
+          if (name !== 'groupDisk.list') throw new Error(`unsupported transport operation: ${name}`);
+          return async ({ providerId, body }) => groupDisk({ providerId, body });
+        },
+      },
+    }),
     grants: {
       list: () => grants.slice(),
       get: (grantId) => grants.find((candidate) => candidate.grantId === grantId) ?? null,
@@ -347,4 +358,66 @@ test('冒烟二：撤权后用旧 citationId 读取被拒，且 provider 调用 
     'a documentId read must re-check the Grant too',
   );
   assert.equal(service.calls.read.length, readsBefore, 'still zero provider calls');
+});
+
+/**
+ * 冒烟三：人类触发面 `/kb index [根…]`。
+ *
+ * 这一条存在的理由是一次真实的漏测：命令的 `index` 动词曾经既不由首词路由（`/kb index
+ * <根>` 直接落到用法提示），又把**没剥动词**的原始输入交给处理器（裸 `/kb index` 于是
+ * 请求一个名叫 `index` 的根，在有授权空间的真 Host 上答 `SCOPE_NOT_GRANTED`）。两者叠加
+ * 的结果是"人跑不了、模型能跑"，而当时的接线测试用了一台**没有任何授权根**的 Host，
+ * 有 bug 和没 bug 都得到 `KB_INDEX_ROOT_UNAVAILABLE`，完全区分不开。
+ *
+ * 所以这里必须有一台**真的有授权根、真的有传输**的 Host，并且断言的是"抓取真的发生了"。
+ */
+test('冒烟三：/kb index 在真有授权空间时真的抓取，且 [根] 能收窄、写错的根被拒', async (t) => {
+  const dataDir = await tempDir('e2e-smoke-command-');
+  const artifactPath = join(dataDir, 'leased-body.txt');
+  await writeFile(artifactPath, BODY_TEXT, 'utf8');
+
+  // Two provider endpoints the crawler asks for, in the shapes the real lister parses:
+  // a space list (no `parentId`) to resolve the creator USN, and a directory page
+  // (`parentId`) that carries the one file.
+  const listings = [];
+  const groupDisk = ({ providerId, body }) => {
+    listings.push({ providerId, parentId: body?.parentId ?? null });
+    if (!body?.parentId) {
+      return {
+        code: 'S_OK',
+        var: {
+          resultList: [{ groupId: GROUP_ID, groupName: '研发空间', createdByUsn: 777 }],
+          recordCount: 1,
+          pageCount: 1,
+        },
+      };
+    }
+    return listingPage([fileItem()]);
+  };
+  const service = createFakeService({ metadataHits: [], artifactPath, groupDisk });
+  const config = { dataDir, citationSecret: SECRET, citationDownloadHosts: ['files.example.test'] };
+  const runCommand = createKbIndexCommand({ service, config, dataDir });
+  t.after(async () => {
+    await removeDir(dataDir);
+  });
+
+  // A bare `/kb index`: no narrowing at all. The load-bearing assertion is that this
+  // reaches a crawl — the old processor answered `SCOPE_NOT_GRANTED` here because it
+  // read the verb itself as a root id.
+  const bare = await runCommand({ argument: '' });
+  assert.equal(bare.kind, 'success', `a bare /kb index must crawl, got: ${bare.text}`);
+  assert.match(bare.text, new RegExp(`^${ROOT_ID}：`, 'mu'), 'the answer names the space it crawled');
+  assert.match(bare.text, /本次处理 1 个文档/u);
+  assert.ok(!bare.text.includes('还有未入库的文件'), 'one small space is one complete chunk');
+  assert.ok(listings.some((entry) => entry.parentId === DIR_ID), 'the crawler really listed the space');
+
+  // `/kb index <根>`: the `[根]` in the command description has to be reachable.
+  const narrowed = await runCommand({ argument: ROOT_ID });
+  assert.equal(narrowed.kind, 'success', `an explicit root must crawl, got: ${narrowed.text}`);
+  assert.match(narrowed.text, /本次处理 1 个文档/u);
+
+  // A root the Grants do not cover is a refusal — never a silent widening to "all".
+  const wrong = await runCommand({ argument: 'group-disk-999999' });
+  assert.equal(wrong.kind, 'error');
+  assert.match(wrong.text, /^索引失败：SCOPE_NOT_GRANTED/u);
 });

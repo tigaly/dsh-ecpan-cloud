@@ -123,8 +123,15 @@ const KB_MAX_ROOTS = 4;
  * instead of a guess: a model only ever receives a `documentId`, while the address
  * (root kind, group, folder, drive parent) is what the service needs. It is bounded
  * and FIFO because it is a cache of what this process handed out, never a store.
+ *
+ * The bound is load-bearing rather than cosmetic: a long-running Host must not grow a
+ * map from every document it ever searched. An id that was **evicted** and an id that
+ * was **never handed out** are deliberately indistinguishable to a reader — both fall
+ * through the same lookup and raise the same named `KB_READ_LATEST_UNAVAILABLE`, so a
+ * cache miss can never be mistaken for "this document does not exist" or, worse, read
+ * as an authorized read of whatever address happened to be there.
  */
-const KB_DOCUMENT_ADDRESS_LIMIT = 2_000;
+export const KB_DOCUMENT_ADDRESS_LIMIT = 2_000;
 
 /** The byte ceiling one leased artifact is read with before it is decoded. */
 const KB_ARTIFACT_MAX_BYTES = 4 * 1024 * 1024;
@@ -137,6 +144,13 @@ const KB_ARTIFACT_MAX_BYTES = 4 * 1024 * 1024;
  * this package, and pretending otherwise would feed a model binary noise —
  * `KB_READ_EMPTY` is the honest answer, exactly as `src/kb/tools-impl.mjs` documents
  * for a body that cannot be returned.
+ *
+ * **This is a user-visible capability boundary, not a bug, and the docs must say so**:
+ * clicking a PDF/Office hit still opens the file through the auth-required open route,
+ * but `kb_read` cannot return its *text* until an extraction layer exists. A reader
+ * who expects the body will otherwise read `KB_READ_EMPTY` as "the file is empty".
+ * Adding a format here without a real extractor would be the lie this comment exists
+ * to prevent; the list grows only with a parser that earns its entry.
  */
 const KB_TEXT_ARTIFACT_EXTENSIONS = Object.freeze([
   'txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'json', 'yaml', 'yml',
@@ -202,6 +216,14 @@ function knowledgeGrantOf(service, grantId) {
  * hits will claim. `group-disk` is the live plane; an IM `group-space` root
  * contributes its `groupId` for the same reason — dropping it would make every hit of
  * a granted IM space unreadable while the service happily searched it.
+ *
+ * **This is not an oversight, and the scope of the set is the point**: what the filter
+ * asks is "which `groupId`s are *authorized*", never "which spaces are `group-disk`".
+ * Reading it as the latter (the live plane only) is exactly the bug above — a granted
+ * IM group space would then have every hit dropped locally while the provider kept
+ * returning them, which reads as "no evidence" instead of "you are not allowed".
+ * A grant that authorizes a group declares it in its root; that root is the only
+ * admissible source for this set, so a name-based allowlist must never replace it.
  */
 function authorizedGroupIdsOf(grants) {
   const ids = [];

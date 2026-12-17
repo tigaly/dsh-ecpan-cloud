@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { KB_CITATION_PARSER_VERSION, installEcpanCloud, installKbTools } from '../src/index.mjs';
+import {
+  KB_CITATION_PARSER_VERSION,
+  KB_DOCUMENT_ADDRESS_LIMIT,
+  installEcpanCloud,
+  installKbTools,
+} from '../src/index.mjs';
 import { decodeCitation } from '../src/kb/citation.mjs';
 import { KB_PARSER_VERSION } from '../src/kb/index-store.mjs';
 import { KB_DISABLED, KB_TOOL_NAMES } from '../src/kb/tools.mjs';
@@ -565,5 +570,53 @@ test('readLatest on a personal-drive root states the live account and the drive 
   assert.equal(input.actor, 'user-1', 'the actor is the live cloud subject, never a config value');
   assert.equal(input.rootUsn, '8801', 'a citation-free drive read must carry the creator USN');
   assert.deepEqual(input.resource, { kind: 'drive-file', id: '5001', parentId: '517025' });
+  installed.dispose();
+});
+
+test('the address register is bounded: an evicted documentId fails with the same named refusal', async () => {
+  const workDir = await tempDir('host-wiring-bound-');
+  const artifactPath = join(workDir, 'bounded.txt');
+  await writeFile(artifactPath, '边界\n', 'utf8');
+
+  // One more hit than the register can keep, so the first one is evicted.
+  const hits = Array.from({ length: KB_DOCUMENT_ADDRESS_LIMIT + 1 }, (_unused, index) => {
+    const id = String(20_000 + index);
+    return providerHit({ appFileId: id, fileId: id, fileName: `文件-${id}.md` });
+  });
+  const service = createFakeService({
+    hits,
+    read: async () => ({
+      data: {
+        metadata: { fileName: '边界.md', version: 1, fileMd5: 'd41d8cd98f00b204e9800998ecf8427e' },
+        artifact: { path: artifactPath, bytes: 8 },
+      },
+    }),
+  });
+  const ctx = createFakeHost({ enabled: true });
+  const installed = installKbTools({
+    ctx,
+    service,
+    config: { citationSecret: SECRET },
+    env: {},
+    projectionHandle: ctx.projection,
+  });
+  const search = ctx.tools.registered.get('kb_search');
+  const found = await search.execute({ query: '文件' }, execWith(EXEC.agent));
+  assert.equal(found.hits.length, 6, 'the result is still cut to `limit`; only the register is bounded slack');
+
+  const read = ctx.tools.registered.get('kb_read');
+  const evicted = hits[0].appFileId;
+  await assert.rejects(
+    () => read.execute({ documentId: evicted, mode: 'latest' }, execWith(EXEC.agent)),
+    (error) => {
+      // Evicted and never-handled-out must be one answer, or a cache miss would read
+      // as "the document is gone" (or worse, resolve to a stale address).
+      assert.equal(error.code, KB_READ_LATEST_UNAVAILABLE);
+      return true;
+    },
+  );
+  const kept = hits.at(-1).appFileId;
+  const result = await read.execute({ documentId: kept, mode: 'latest' }, execWith(EXEC.agent));
+  assert.equal(result.documentId, kept, 'the newest addresses are still resolvable');
   installed.dispose();
 });

@@ -8,10 +8,12 @@
 
 | 项目 | 值 | 证据 |
 |---|---|---|
-| 仓库 HEAD | `bc4d72e` | `git log --oneline -1` |
-| 版本 | `0.2.3` | `package.json` |
-| 全量测试 | **433/433 通过** | `npm test` |
-| profile 已装版本 | **0.2.3** | `D:\DSH_HOME\profiles\desktop\node_modules\@tigaly\dsh-ecpan-cloud\package.json` |
+| 仓库 HEAD | `89f9b82` | `git log --oneline -1` |
+| 版本 | `0.2.4` | `package.json` |
+| 全量测试 | **434/434 通过** | `npm test` |
+| profile 已装版本 | **0.2.4** | `D:\DSH_HOME\profiles\desktop\node_modules\@tigaly\dsh-ecpan-cloud\package.json` |
+| `/kb` 命令 | **可用**：`command/run {"name":"kb","args":" on"}` → `command/done success「知识库已开启」` | 会话日志 `session-b61d546e…` seq 2112-2113 |
+| 三个工具 | **已在本会话可见**：`kb_search` / `kb_read` / `kb_index` | Host 工具目录（`cordis_inspect Tool.listTools`） |
 | 插件行状态 | `include:ecpan-cloud` → `enabled: true` / `fiberPhase: active` | 插件管理器 |
 | 安装副作用 | 无：`dsh-whale-pod` 的 `node_modules/zod` 在本轮 `pnpm install` 后仍在 | 目录存在性检查 |
 | 云空间客户端 | 在跑，CDP `127.0.0.1:9222` 可访问（`/json/version` 200） | 本机探测 |
@@ -34,9 +36,15 @@
 | 4 | 索引**不存 `dirId`**：即使记住地址，云盘读取在子目录里必然 `RESOURCE_NOT_FOUND` | `documents.dirId` 存 walker 报的 `parentId`；`KB_INDEX_VERSION` 1→2 |
 | 5 | 抓取**无法续跑**：`maxFiles` 把 unchanged 也计数（覆盖率口径），固定限额让第 501 个之后的文件永远进不去 | `ingest({chunk})` 以 `progress().documents` 为基线前进，逐轮单调推进 |
 | 6 | `/kb index <根>` **不可达**：命令只匹配整段文本恰好等于 `index`；且处理器收到没剥动词的输入，裸 `/kb index` 会请求一个名叫 `index` 的根，在真有授权空间的 Host 上答 `SCOPE_NOT_GRANTED`（读起来像"你没权限"） | 按首词路由；处理器收 `{invocation, argument}`，`argument` 是动词之后的文字 |
+| 7 | **服务解析读不到**：插件声明 `inject = []`，真实 Host 里 `ctx.tools` / `ctx.commands` / `agent.ctx.tools` **不是可读属性**。于是 `installKbTools` 回 `tools-unavailable`（`kb_search`/`kb_read` **从未注册**）、`installKbCommand` 在 `ctx.commands.register` 上抛（**`/kb` 从来不是命令**）、门禁读不到注册表（开关关掉时工具不会隐藏） | 统一 `serviceOf(ctx, name)`：先试属性、失败走 `ctx.get(name)`；`installKbCommand` 增加 `commands` 显式入参；门禁 `toolsFor` 同样回退。测试新增 `lookupOnly` 模式固化这个真实形状 |
 
 第 6 条是合并前由独立 worker 复核抓到的，属于**接线层**缺陷；它同时暴露了一个测试盲区：
 原来的接线测试用一台**没有任何授权根**的 Host，有 bug 和没 bug 都返回 `KB_INDEX_ROOT_UNAVAILABLE`。
+
+第 7 条是**最根本的一条**，比旧文档里所有条目都靠前：它让"知识库能力"在真实 Host 里连入口都不存在。
+它同样解释了一个长期误判——"工具在不在"在测试里永远是绿的，因为测试替身把服务挂成了普通属性。
+实机佐证：`/kb on` 之前**没有任何 `command/run` 事件**（命令不存在）；修完后再打一次，日志立刻出现 `command/run{name:kb}`，
+且 `kb_search` / `kb_read` / `kb_index` 三个工具出现在会话里。
 
 ## 3. 索引触发面（不再有静默爬取）
 
@@ -84,14 +92,17 @@ node -e "const s=require('node:fs').readFileSync('lib/index.js','utf8');for(cons
 
 | 项 | 状态 |
 |---|---|
-| 插件能加载、`0.2.3` 生效 | ✅ 插件行 `active`，装的是新构建 |
-| `/kb on` 后三个工具出现在会话 | ⬜ 未验证（本会话 `/kb` 开关默认关闭，工具被门禁挡住是**预期**行为；需要一次 `/kb on`） |
-| 面板能建 `group-disk` 类型 Grant（groupId 750780） | ⬜ 未验证 |
-| `kb_search` 命中文件名 / `kb_read` 读文本 | ⬜ 未验证（需要 Grant + 上面两项配置） |
-| `kb_index` / `/kb index` 真实抓取 | ⬜ 未验证（同上；抓取还依赖 `citationDownloadHosts`） |
+| 插件能加载、`0.2.4` 生效 | ✅ 插件行 `active`，装的是新构建 |
+| `/kb on` 后三个工具出现在会话 | ✅ 已验：`/kb on` 产生 `command/run`+`command/done`，工具目录里有三个 `kb_*` |
+| 面板能建 `group-disk` 类型 Grant（groupId 750780） | ⬜ 未验证（需要官方连接器在线，当前在别处处理） |
+| `kb_search` 命中文件名 / `kb_read` 读文本 | ⬜ 未验证（需要 Grant + `citationDownloadHosts`） |
+| `kb_index` / `/kb index` 真实抓取 | ⬜ 未验证（同上） |
 
 当前云配置：provider `bot-08e196aa97c5`（`enabled:false`）、群白名单为空、**没有 grants 文件**。
 所以上面的"未验证"不是代码问题，是**授权与配置还没建**。
+
+> **外部依赖（2026-12-17 晚）**：官方连接器 `im-connector-ecpan` 目前显示离线，正在由别的会话处理。
+> 云端实时调用（account/grant/knowledge）都依赖它，所以本轮的"真实抓取/读取"只能等它恢复后再验。
 
 ## 7. 仍然存在的缺口（不是本轮能顺手修掉的）
 
@@ -108,10 +119,31 @@ node -e "const s=require('node:fs').readFileSync('lib/index.js','utf8');for(cons
 6. **未做**：真实云端的 `knowledge.read` 下载、真实群目录列举、面板点选 Grant ——
    没有一条在本轮真机上跑过，所有"能用"的结论目前都停在 fake-provider 的接缝上。
 
-## 8. 下一步（按顺序）
+## 8. 待办（2026-12-17 收尾时的真实状态）
 
-1. 在 profile 上配 `citationSecret`（随便一个 ≥32 字符的随机串）+ 实测出签名下载主机后配 `citationDownloadHosts`；
-2. 面板里启用 provider → 授权群 `750780` → 建并启用 `group-disk` Grant；
-3. 一次 `/kb on`，确认 `kb_search` / `kb_read` / `kb_index` 出现在会话里；
-4. 真实空间跑一次 `/kb index`（或 `kb_index`），看回执是否与目录里实际文件数一致；
-5. 用正文词 `kb_search` → `kb_read` 读正文，确认 citation 卡片可点（需要第 1 步的 `citationSecret`）。
+### 已完成
+- [x] `citationSecret` 已写进 `D:\DSH_HOME\profiles\desktop\cordis.patch.yml` 的 `ecpan-cloud` 行
+      （48 字符随机串，原文件备份 `cordis.patch.yml.bak-20261217-pre-kbcfg`）。
+- [x] 0.2.4 打包、装进 profile、插件行重载为 `active`。
+- [x] `/kb on` 实跑成功，三个工具在会话里可见。
+
+### 被外部依赖挡住（**先等官方连接器恢复**）
+- [ ] **面板启用 provider**（`bot-08e196aa97c5`）——需要连接器在线才能解析账号；
+- [ ] **授权群 `750780`**（`authorizedGroupIds`，空列表＝拒绝全部）；
+- [ ] **建并启用 `group-disk` Grant**（`groupId 750780`、`dirId` 留空＝空间根）。
+
+> 这三步都在云端实时校验账号（`cloud/management.mjs` 的 `currentAccount`），连接器离线时做不了，
+> 也不该用改 JSON 的方式绕过：那会跳过登录态校验。
+
+### 待补的一个值
+- [ ] `citationDownloadHosts`：云空间签名下载的**精确主机名**（禁止通配）。
+      缺失时 `kb_read` 与 `kb_index` 会在发请求前被 `INVALID_ARGUMENT` 拒。
+      获取方式：客户端里下载任一文件看地址域名，或用一次真实下载抓包确认。**不要猜。**
+
+### 连接器恢复后要跑的验收（顺序）
+1. `/kb on`（本会话已开，重连后重打一次即可）；
+2. `kb_index`（或 `/kb index`）→ 回执的 `filesSeen` 应与该空间实际文件数一致，`continues` 反映是否还有下一片；
+3. 用**只在正文里出现**的词 `kb_search` → 命中应标 `source: body`；再看 `bodyIndex.ok` 是否为 `true`
+   （为 `false` 说明索引没建成，`code` 会写明原因）；
+4. `kb_read({documentId, mode:"latest"})` → 正文能读回；撤掉 Grant 后再用旧 `citationId` 读 → 必须被拒且 provider 0 调用；
+5. 命中卡片应能点开（依赖 `citationSecret` 已配 + 下载白名单已配）。

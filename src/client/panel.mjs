@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { translator } from './locales.mjs';
+import { SourcesPanel } from './sources-panel.mjs';
 import {
   CLOUD_DOMAIN_OPTIONS,
   CLOUD_SCOPE_OPTIONS,
@@ -802,6 +803,44 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
     return applySnapshot(value, selected);
   }, [cloud, providerId, applySnapshot]);
 
+  /**
+   * 「一并开启」：由 SourcesPanel 触发，只把 `enabled` 与 `domains.knowledge` 打开。
+   *
+   * 写入的是**合并后的完整配置**：`settingsSet` 是整份替换，任何一个漏掉的字段都会
+   * 静默关掉用户其它开关（`groupDisks` 尤其危险——它是来源自己写进白名单的空间）。
+   * 因此以当前草稿为底，而不是只发两个字段。
+   */
+  const turnOnKnowledge = useCallback(async () => {
+    if (!cloud || !providerId) {
+      throw Object.assign(new Error('ecpanCloud is not mounted'), { code: 'ECPAN_CLOUD_REMOTE_METHOD_MISSING' });
+    }
+    setBusy('knowledge-on');
+    setFailure(null);
+    setConfigFeedback(null);
+    setConfirmConfig(false);
+    try {
+      const merged = normalizeCloudConfig({
+        ...configDraft,
+        enabled: true,
+        domains: { ...configDraft.domains, knowledge: true },
+      }, providerId);
+      const value = await unwrapRemote(cloud.settingsSet(providerId, merged));
+      applySnapshot(value, providerId);
+    } finally {
+      if (mounted.current) setBusy(null);
+    }
+  }, [cloud, providerId, configDraft, applySnapshot]);
+
+  // 来源增删会改 Host 上的空间白名单；不刷新快照，下一次保存配置表单就会用旧草稿
+  // 把那项新授权覆盖掉（`settingsSet` 是整份替换）。
+  const syncAfterSourcesChange = useCallback(async () => {
+    try {
+      await refreshSnapshot(providerId);
+    } catch {
+      // 快照刷新失败不改变来源操作的结果，也不该把错误抛给来源面板。
+    }
+  }, [refreshSnapshot, providerId]);
+
   const writeDisabled = !snapshot.account.ready || busy !== null || phase !== 'ready';
   const configDirty = JSON.stringify(configDraft) !== savedConfigKey;
   const enabling = configDraft.enabled && !snapshot.config.enabled
@@ -995,6 +1034,17 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
       h('div', { className: 'ecpan-cloud__actions' }, h(Button, {
         type: 'submit', kind: 'primary', disabled: writeDisabled || !configDirty || confirmConfig, 'data-testid': 'config-save',
       }, busy === 'settings' ? t('saving') : t('saveConfig')))) : null,
+    // 用户面的「知识库来源」：Grant 是它的后台实现，所以这一屏只出现空间名字与
+    // 生效状态（见 sources-panel.mjs 顶部注释）。
+    phase === 'ready' && providerId ? h(SourcesPanel, {
+      key: providerId,
+      remote: cloud,
+      providerId,
+      config: configDraft,
+      t,
+      onTurnOnKnowledge: turnOnKnowledge,
+      onSourcesChanged: syncAfterSourcesChange,
+    }) : null,
     phase === 'ready' && providerId ? h('section', { className: 'ecpan-cloud__section', 'aria-labelledby': 'ecpan-cloud-grants' },
       h('div', { className: 'ecpan-cloud__heading' }, h('div', null,
         h('h4', { className: 'ecpan-cloud__subtitle', id: 'ecpan-cloud-grants' }, t('grantTitle')),

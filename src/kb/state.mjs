@@ -1,0 +1,384 @@
+/**
+ * The session-scoped knowledge switch: `/kb on` and `/kb off` as a *projection*
+ * of the Session log, never as runtime state a command handler mutates.
+ *
+ * Four kernel facts shape this module. They were read from the running
+ * 0.3.0-rc.2 install (`@deepseek-ai/dsh-session`, `-projection`, `-session-data`,
+ * `-commands`, `-session-store`), not from memory:
+ *
+ * - `ctx.commands.register()` writes `command/run` *before* the handler runs and
+ *   `command/done` *after* it settles. `command/done` carries no command name, so
+ *   a settle is paired with its run by `commandId` alone.
+ * - `ProjectionDefinition.apply(state, event)` receives no Session, no header and
+ *   no `inheritedEventCount`; only `init(header, inheritedEventCount)` does. The
+ *   fork cut therefore has to live *inside* the state: a checkpoint is decoded
+ *   through `stateSchema.parse()` and folding continues from that row, so a fork
+ *   whose checkpoint sits at the start of its inherited prefix would otherwise
+ *   re-fold its parent's `/kb on` and inherit a switch the child never set.
+ * - `stateSchema` is invoked as `.parse(value)` (never as a bare validator
+ *   function), so it is a small zero-dependency object with a `parse` method
+ *   rather than a zod schema — this package must not grow a runtime dependency.
+ * - The per-key state cell advances on a **prepended** `session/event` listener
+ *   owned by `ctx.sessionData`, while a plugin's own `session/event` listener is
+ *   registered later and therefore observes an already-folded projection. That
+ *   ordering is what lets the durability witness below trust `state.settledSeq`.
+ */
+
+/** Persisted-state schema version of the projection unit (not a rules revision). */
+export const KB_STATE_VERSION = 1;
+
+/** The projection key. Host-only: it is not merged into `SessionProjectionMap`. */
+export const KB_PROJECTION_KEY = 'kb.enabled';
+
+/** The slash-command name, without the leading slash. */
+export const KB_COMMAND_NAME = 'kb';
+
+/**
+ * Revision of the command grammar and of the rules that turn an argument into a
+ * switch value. Bumped independently of {@link KB_STATE_VERSION}: a stored state
+ * written under another rules revision is not reinterpretable and is discarded
+ * by `stateSchema.parse`, which folds the key from `init` again.
+ */
+export const KB_RULES_VERSION = 1;
+
+/** The one error text an unusable argument produces. */
+export const KB_USAGE = '用法：/kb on|off';
+
+const KB_ON_ARGUMENT = 'on';
+const KB_ON_TEXT = '知识库已开启';
+const KB_OFF_TEXT = '知识库已关闭';
+
+/**
+ * A refusal raised by this module.
+ *
+ * `code` is stable and safe to log; the message explains the contract that was
+ * violated. Nothing here is secret, so no redaction step is needed.
+ */
+export class KbStateError extends Error {
+  #code;
+
+  constructor(code, message) {
+    super(message);
+    this.name = 'KbStateError';
+    this.#code = code;
+  }
+
+  get code() { return this.#code; }
+}
+
+function invalidState(message) {
+  return new KbStateError('kb-state-invalid', message);
+}
+
+function countOrThrow(value, field) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw invalidState(`${field} must be a non-negative safe integer.`);
+  }
+  return value;
+}
+
+function settledSeqOrThrow(value) {
+  if (value === -1) return -1;
+  return countOrThrow(value, 'settledSeq');
+}
+
+/**
+ * Build the one state shape this unit folds.
+ *
+ * `{ enabled, pending, rulesVersion }` is the documented shape; `settledSeq` and
+ * `inheritedEventCount` are the two fields the kernel's own signature forces
+ * (see the module comment). Everything is a plain JSON value so a checkpoint row
+ * round-trips losslessly.
+ */
+function createState({ enabled, pending, rulesVersion, settledSeq, inheritedEventCount }) {
+  return Object.freeze({
+    enabled: enabled === true,
+    pending: Object.freeze({ ...pending }),
+    rulesVersion,
+    settledSeq,
+    inheritedEventCount,
+  });
+}
+
+/** The switch value one settled argument means: only `on` turns the switch on. */
+function enabledFromArgument(argument) {
+  return typeof argument === 'string' && argument.trim().toLowerCase() === KB_ON_ARGUMENT;
+}
+
+/**
+ * Initial state for one Session.
+ *
+ * @param {object} header - the Session header, the projection's only identity witness.
+ * @param {number} inheritedEventCount - exact fork-inherited log prefix length.
+ */
+function init(header, inheritedEventCount) {
+  if (!header || typeof header !== 'object') {
+    throw invalidState('init requires a Session header.');
+  }
+  return createState({
+    enabled: false,
+    pending: {},
+    rulesVersion: KB_RULES_VERSION,
+    settledSeq: -1,
+    inheritedEventCount: countOrThrow(inheritedEventCount, 'inheritedEventCount'),
+  });
+}
+
+/**
+ * Pure transition: previous state + one committed event → next state.
+ *
+ * Every event this unit does not own returns the *same reference*, which is the
+ * kernel's contract for "nothing happened" (an unchanged reference produces zero
+ * downstream work).
+ */
+function apply(state, event) {
+  if (!state || typeof state !== 'object') {
+    throw invalidState('apply requires a state produced by init().');
+  }
+  const type = event?.type;
+  if (type !== 'command/run' && type !== 'command/done') return state;
+  const seq = event.seq;
+  // A hand-fed event without a usable position cannot be placed against the fork
+  // cut, so it is ignored instead of guessed at.
+  if (!Number.isSafeInteger(seq)) return state;
+  // The inherited prefix belongs to the fork parent: a parent's `/kb on` must not
+  // switch a child on, and a parent's dangling run must not occupy the child's
+  // pending table.
+  if (seq < state.inheritedEventCount) return state;
+  const data = event.data ?? {};
+  const commandId = data.commandId;
+  if (typeof commandId !== 'string' || !commandId) return state;
+
+  if (type === 'command/run') {
+    if (data.name !== KB_COMMAND_NAME) return state;
+    // `args` is the exact text after the command name, separator whitespace
+    // included; `recordInput: false` definitions omit it entirely.
+    const args = typeof data.args === 'string' ? data.args : '';
+    return createState({ ...state, pending: { ...state.pending, [commandId]: args } });
+  }
+
+  // A settle whose run this unit never recorded (a `/kb` run inside the
+  // inherited prefix, a different command, a replayed settle) is not ours.
+  if (!Object.hasOwn(state.pending, commandId)) return state;
+  const { [commandId]: settledArgument, ...stillPending } = state.pending;
+  if (data.kind === 'success') {
+    return createState({
+      ...state,
+      enabled: enabledFromArgument(settledArgument),
+      pending: stillPending,
+      settledSeq: seq,
+    });
+  }
+  // A failed settle — a rejected argument, a thrown handler, an aborted call —
+  // keeps the last accepted value: `/kb maybe` must not turn the switch off.
+  return createState({ ...state, pending: stillPending });
+}
+
+/**
+ * Validate one stored state row before it seeds a fold.
+ *
+ * The kernel calls exactly `parse`; a throw discards the row and the key folds
+ * from `init` again, so being strict here loses nothing but a stale toggle.
+ */
+const stateSchema = Object.freeze({
+  parse(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw invalidState('A KB state row must be an object.');
+    }
+    if (value.rulesVersion !== KB_RULES_VERSION) {
+      throw invalidState(`A KB state row must carry rulesVersion ${KB_RULES_VERSION}.`);
+    }
+    if (typeof value.enabled !== 'boolean') {
+      throw invalidState('A KB state row must carry a boolean enabled.');
+    }
+    const pending = value.pending;
+    if (!pending || typeof pending !== 'object' || Array.isArray(pending)) {
+      throw invalidState('A KB state row must carry a pending object.');
+    }
+    const normalizedPending = {};
+    for (const [commandId, args] of Object.entries(pending)) {
+      if (typeof args !== 'string') {
+        throw invalidState('Every pending entry must map a commandId to its argument text.');
+      }
+      // `defineProperty` rather than `entry[id] = args`, so a hostile `__proto__`
+      // key from a tampered row stays an own key instead of reaching the setter.
+      Object.defineProperty(normalizedPending, commandId, {
+        value: args,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return createState({
+      enabled: value.enabled,
+      pending: normalizedPending,
+      rulesVersion: KB_RULES_VERSION,
+      settledSeq: settledSeqOrThrow(value.settledSeq),
+      inheritedEventCount: countOrThrow(value.inheritedEventCount, 'inheritedEventCount'),
+    });
+  },
+});
+
+/** The read-side shape a consumer renders; no pending arguments leak out. */
+function view(state) {
+  if (!state || typeof state !== 'object') {
+    return Object.freeze({ enabled: false, rulesVersion: KB_RULES_VERSION, pending: false });
+  }
+  return Object.freeze({
+    enabled: state.enabled === true,
+    rulesVersion: state.rulesVersion,
+    pending: Object.keys(state.pending ?? {}).length > 0,
+  });
+}
+
+/**
+ * Build the projection unit to hand to `ctx.sessionProjections.register()`.
+ *
+ * The definition matches `ProjectionDefinition` (host-only form: no `wire`, no
+ * `viewSchema`), plus the `view` helper this package's own read faces use.
+ *
+ * It takes no injection: everything the fold needs arrives through `init`'s two
+ * arguments and through the events themselves.
+ */
+export function createKbProjection() {
+  return Object.freeze({
+    key: KB_PROJECTION_KEY,
+    stateVersion: KB_STATE_VERSION,
+    stateSchema,
+    init,
+    apply,
+    view,
+  });
+}
+
+/**
+ * Per-Session durability witness: the highest `command/done` seq a caller-owned
+ * `flush()` confirmed. A WeakMap keeps no Session alive and adds nothing to the
+ * projection state, which must stay a pure fold of the log.
+ */
+const confirmedThrough = new WeakMap();
+
+async function confirmDurability({ session, seq, flush }) {
+  try {
+    // `ctx.sessions.flush(session)` resolves `false` when **no durability listener
+    // participated** at all (a failed listener makes flush *throw*, it does not
+    // resolve false — dsh-session/src/store.ts:62-75). Both outcomes are treated as
+    // "not confirmed" here, which is the conservative branch: the switch keeps its
+    // last confirmed watermark instead of claiming durability it cannot prove.
+    if (await flush(session) === false) return;
+  } catch {
+    // A rejecting flush is an unconfirmed one; the switch keeps its last
+    // confirmed watermark and stays `unconfirmed`.
+    return;
+  }
+  const previous = confirmedThrough.get(session);
+  if (previous === undefined || seq > previous) confirmedThrough.set(session, seq);
+}
+
+/**
+ * Register the `/kb` command and, when a `flush` probe is given, the durability
+ * witness that confirms a settled toggle.
+ *
+ * The handler only classifies its argument. It never writes the projection,
+ * never flushes and never touches runtime state: the switch is whatever the log
+ * says it is, which is what makes it survive a resume and stay consistent
+ * between the UI and the tools.
+ *
+ * @param {object} options
+ * @param {object} options.ctx - the host context providing `commands` (and `on`).
+ * @param {{ stateOf: (session: object) => object }} options.projectionHandle - the registered unit.
+ * @param {(session: object) => Promise<boolean>} [options.flush] - `ctx.sessions.flush`.
+ * @returns {Promise<{ dispose: () => void }>} one disposer for both registrations.
+ */
+export async function installKbCommand({ ctx, projectionHandle, flush } = {}) {
+  if (!ctx || typeof ctx.commands?.register !== 'function') {
+    throw new TypeError('installKbCommand requires a Cordis-like context with commands.register()');
+  }
+  if (!projectionHandle || typeof projectionHandle.stateOf !== 'function') {
+    throw new TypeError('installKbCommand requires the registered KB projection handle');
+  }
+  if (flush !== undefined && typeof flush !== 'function') {
+    throw new TypeError('installKbCommand flush must be a function when given');
+  }
+
+  const handler = (invocation) => {
+    const argument = typeof invocation?.rawInput === 'string'
+      ? invocation.rawInput.trim().toLowerCase()
+      : '';
+    if (argument === KB_ON_ARGUMENT) return { kind: 'success', text: KB_ON_TEXT };
+    if (argument === 'off') return { kind: 'success', text: KB_OFF_TEXT };
+    return { kind: 'error', text: KB_USAGE };
+  };
+
+  const disposeCommand = ctx.commands.register(Object.freeze({
+    name: KB_COMMAND_NAME,
+    definitionId: 'ecpan-cloud.kb',
+    description: '开关本会话的知识库检索（/kb on | /kb off）',
+    input: Object.freeze({ hint: 'on|off' }),
+    handler,
+  }));
+
+  let disposeFeed = () => undefined;
+  if (typeof flush === 'function' && typeof ctx.on === 'function') {
+    const feed = ctx.on('session/event', (session, event) => {
+      if (event?.type !== 'command/done' || event?.data?.kind !== 'success') return;
+      let state;
+      try {
+        state = projectionHandle.stateOf(session);
+      } catch {
+        // A Session this unit never projected cannot be confirmed here.
+        return;
+      }
+      // Only the settle that actually moved the switch is worth a flush; the
+      // state cell already folded this event (prepended listener), so the seq
+      // comparison is decisive.
+      if (!state || state.settledSeq !== event.seq) return;
+      void confirmDurability({ session, seq: event.seq, flush });
+    }, { global: true });
+    if (typeof feed === 'function') disposeFeed = feed;
+  }
+
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      disposeFeed();
+    } finally {
+      disposeCommand();
+    }
+  };
+  return Object.freeze({ dispose });
+}
+
+/**
+ * Read the switch and how durable that reading is.
+ *
+ * @param {object} options
+ * @param {object} options.session - the Session whose log decides the answer.
+ * @param {{ stateOf: (session: object) => object }} options.projectionHandle - the registered unit.
+ * @returns {{ enabled: boolean, durability: 'confirmed' | 'unconfirmed', pending: boolean }}
+ *   `confirmed` means the settle that produced `enabled` was drained by a
+ *   successful `flush()`; `pending` means a run exists whose settle never landed.
+ */
+export function readKbEnabled({ session, projectionHandle } = {}) {
+  if (!session || typeof session !== 'object') {
+    throw new TypeError('readKbEnabled requires a Session');
+  }
+  if (!projectionHandle || typeof projectionHandle.stateOf !== 'function') {
+    throw new TypeError('readKbEnabled requires the registered KB projection handle');
+  }
+  const state = projectionHandle.stateOf(session);
+  if (!state || typeof state !== 'object' || typeof state.enabled !== 'boolean') {
+    throw new KbStateError('kb-state-unreadable', 'The projection handle returned no KB state for this Session.');
+  }
+  const confirmed = confirmedThrough.get(session);
+  const durable = state.settledSeq >= 0
+    && confirmed !== undefined
+    && confirmed >= state.settledSeq;
+  return Object.freeze({
+    enabled: state.enabled,
+    durability: durable ? 'confirmed' : 'unconfirmed',
+    pending: Object.keys(state.pending ?? {}).length > 0,
+  });
+}

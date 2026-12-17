@@ -1,0 +1,27 @@
+{
+  "name": "@ecpan/cloud-adapter-ecpan",
+  "version": "0.1.0",
+  "description": "Host-independent CDP, cloud-space, collaboration, and WPS adapters for Ecpan",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@ecpan/cloud-contract": "0.1.0",
+    "@ecpan/cloud-core": "0.1.0"
+  },
+  "license": "MIT",
+  "private": true
+}

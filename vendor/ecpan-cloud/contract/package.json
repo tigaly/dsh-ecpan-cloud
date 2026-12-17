@@ -1,0 +1,22 @@
+{
+  "name": "@ecpan/cloud-contract",
+  "version": "0.1.0",
+  "description": "Host-independent contracts for Ecpan cloud services",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT"
+}

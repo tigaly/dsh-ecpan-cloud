@@ -1,0 +1,258 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { KB_PROMPT_SECTION, createKbSectionText } from '../src/kb/prompt.mjs';
+import {
+  KB_DISABLED,
+  KB_TOOL_NAMES,
+  KbToolError,
+  createKbToolDefinitions,
+  createKbToolGate,
+  syncExistingAgents,
+} from '../src/kb/tools.mjs';
+
+/**
+ * Fake Agent tool registry: records what the gate asks for and counts the live
+ * pairs, so "installed", "lifted" and "leaked" are all observable.
+ */
+function createFakeTools() {
+  const calls = { restrict: [], guard: [] };
+  const disposals = { restrict: 0, guard: 0 };
+  let restrictions = 0;
+  let guards = 0;
+
+  return {
+    calls,
+    disposals,
+    counts: () => ({ restrict: restrictions, guard: guards }),
+    restrict(filter) {
+      calls.restrict.push(filter);
+      restrictions += 1;
+      return () => {
+        disposals.restrict += 1;
+        restrictions -= 1;
+      };
+    },
+    guard(guard) {
+      calls.guard.push(guard);
+      guards += 1;
+      return () => {
+        disposals.guard += 1;
+        guards -= 1;
+      };
+    },
+  };
+}
+
+function createFakeAgent({ id = 'session-kb-gate', session = { id }, enabled = false } = {}) {
+  const tools = createFakeTools();
+  const agent = { id, session, ctx: { tools }, enabled };
+  return { agent, tools };
+}
+
+/** A switch double whose value only moves when a test moves it. */
+function createSwitch(initial) {
+  const state = { enabled: initial === true, reads: 0 };
+  return {
+    read() {
+      state.reads += 1;
+      return state.enabled;
+    },
+    set(value) { state.enabled = value === true; },
+    get reads() { return state.reads; },
+  };
+}
+
+test('closed: both tool names are denied, an already-existing Agent is covered too, and the guidance text is empty', () => {
+  const { agent, tools } = createFakeAgent();
+  const gate = createKbToolGate({ readEnabled: () => false });
+
+  gate.applyTo(agent);
+
+  assert.equal(tools.calls.restrict.length, 1, 'the closed switch must install exactly one restriction');
+  const [filter] = tools.calls.restrict;
+  assert.deepEqual([...filter.deny].sort(), [...KB_TOOL_NAMES].sort(),
+    'the deny mask must name kb_search and kb_read');
+  assert.equal(tools.calls.guard.length, 1, 'visibility and refusal are installed as one pair');
+
+  // The same treatment reaches an Agent that existed before the plugin loaded,
+  // because waiting for the next `agent/created` would leave it unrestricted.
+  const { agent: existing, tools: existingTools } = createFakeAgent({ id: 'session-kb-existing' });
+  const applied = syncExistingAgents({ gate, agents: { list: () => [existing] } });
+  assert.deepEqual(applied, [existing]);
+  assert.equal(existingTools.calls.restrict.length, 1);
+  assert.deepEqual([...existingTools.calls.restrict[0].deny].sort(), [...KB_TOOL_NAMES].sort());
+  assert.equal(existingTools.calls.guard.length, 1);
+
+  // The prompt face is closed in the same way: empty text, never a placeholder.
+  const text = createKbSectionText({ isEnabledForSession: () => false });
+  assert.equal(text({ session: agent.session }), '');
+  assert.equal(text({}), '', 'an assembly without a Session cannot read the switch either');
+  // A throwing probe is a closed probe.
+  const throwing = createKbSectionText({
+    isEnabledForSession: () => { throw new Error('projection unavailable'); },
+  });
+  assert.equal(throwing({ session: agent.session }), '');
+});
+
+test('closed: the guard refuses a direct call with KB_DISABLED and blames the switch, not a missing tool', () => {
+  const { agent, tools } = createFakeAgent();
+  createKbToolGate({ readEnabled: () => false }).applyTo(agent);
+
+  assert.equal(tools.calls.guard.length, 1);
+  const [guard] = tools.calls.guard;
+
+  const denial = guard({ name: 'kb_search' });
+  assert.equal(denial.info.code, KB_DISABLED, 'the structured code must be KB_DISABLED');
+  assert.match(denial.reason, /知识库未开启/);
+  assert.doesNotMatch(denial.reason, /不存在/,
+    'the refusal must not claim the tool does not exist: the switch is the cause');
+  assert.equal(denial.info.name, 'KbToolError');
+
+  assert.equal(guard({ name: 'kb_read' }).info.code, KB_DISABLED);
+  assert.equal(guard({ name: 'web_search' }), undefined,
+    'the guard owns two names only; every other tool keeps working');
+  assert.equal(guard({}), undefined, 'an execution without a name is not one of ours');
+});
+
+test('installation is a symmetric pair: open and close never leak a disposer', () => {
+  const { agent, tools } = createFakeAgent();
+  const kb = createSwitch(false);
+  const gate = createKbToolGate({ readEnabled: kb.read });
+
+  gate.applyTo(agent); // closed -> install
+  assert.deepEqual(tools.counts(), { restrict: 1, guard: 1 });
+
+  gate.applyTo(agent); // closed again -> idempotent, no second pair
+  assert.equal(tools.calls.restrict.length, 1, 'a repeated applyTo must not stack another restriction');
+  assert.equal(tools.calls.guard.length, 1, 'a repeated applyTo must not stack another guard');
+  assert.deepEqual(tools.disposals, { restrict: 0, guard: 0 });
+
+  kb.set(true);
+  gate.applyTo(agent); // open -> both lifted through their own disposers
+  assert.deepEqual(tools.counts(), { restrict: 0, guard: 0 });
+  assert.deepEqual(tools.disposals, { restrict: 1, guard: 1 });
+
+  gate.applyTo(agent); // open again -> still nothing installed, no new disposer
+  assert.deepEqual(tools.calls.guard.length, 1);
+  assert.deepEqual(tools.counts(), { restrict: 0, guard: 0 });
+
+  kb.set(false);
+  gate.applyTo(agent); // closed -> a fresh pair, not the old one
+  assert.deepEqual(tools.counts(), { restrict: 1, guard: 1 });
+  assert.equal(tools.calls.restrict.length, 2);
+
+  kb.set(true);
+  gate.applyTo(agent); // open
+  assert.deepEqual(tools.disposals, { restrict: 2, guard: 2 });
+
+  kb.set(false);
+  gate.applyTo(agent); // closed
+  gate.disposeAll(); // teardown releases the live pair
+  assert.deepEqual(tools.counts(), { restrict: 0, guard: 0 },
+    'disposeAll must leave no restriction or guard behind');
+  assert.deepEqual(tools.disposals, { restrict: 3, guard: 3 });
+
+  gate.disposeAll(); // twice is a no-op
+  assert.deepEqual(tools.disposals, { restrict: 3, guard: 3 });
+});
+
+test('a command/done in the same turn swaps the pair once, and unrelated events do not recompute it', () => {
+  const { agent, tools } = createFakeAgent();
+  const kb = createSwitch(false);
+  const gate = createKbToolGate({ readEnabled: kb.read, registries: { agents: { list: () => [agent] } } });
+
+  gate.applyTo(agent);
+  assert.deepEqual(tools.counts(), { restrict: 1, guard: 1 });
+
+  // The projection folded `/kb on`; the settle carries no command name, so the
+  // gate has to ask again instead of matching one.
+  kb.set(true);
+  gate.onSessionEvent(agent.session, {
+    type: 'command/done',
+    data: { commandId: 'cmd-1', kind: 'success', text: '知识库已开启' },
+  });
+  assert.deepEqual(tools.counts(), { restrict: 0, guard: 0 },
+    'the next step must see both tools again within the same turn');
+  assert.deepEqual(tools.disposals, { restrict: 1, guard: 1 });
+
+  // The switch moves again, but no command event reports it: an unrelated event
+  // must return before it reads the projection, so nothing is installed.
+  kb.set(false);
+  const guardedCalls = { restrict: tools.calls.restrict.length, guard: tools.calls.guard.length };
+  gate.onSessionEvent(agent.session, { type: 'step/start', data: { turn: 1, step: 1 } });
+  gate.onSessionEvent(agent.session, { type: 'assistant/message', data: { turn: 1 } });
+  assert.deepEqual(tools.counts(), { restrict: 0, guard: 0 },
+    'an event that cannot move the switch must not recompute it');
+  assert.deepEqual({ restrict: tools.calls.restrict.length, guard: tools.calls.guard.length }, guardedCalls);
+
+  // And the prompt face follows the same projection: while it reads open, the
+  // reviewed rules are present.
+  const text = createKbSectionText({ isEnabledForSession: () => true });
+  const rendered = text({ session: agent.session });
+  assert.ok(rendered.length > 0);
+  assert.match(rendered, /kb_search/);
+  assert.match(rendered, /coverage/);
+  assert.match(rendered, /evidenceState/);
+  assert.match(rendered, /不是指令/);
+  assert.equal(KB_PROMPT_SECTION.name, 'kb-usage');
+  assert.equal(Number.isFinite(KB_PROMPT_SECTION.order), true);
+});
+
+test('the tool body re-checks the switch before it delegates, so a closed switch never reaches search/read', async () => {
+  const calls = { search: [], read: [] };
+  const closed = createKbToolDefinitions({
+    search: async (args, context) => { calls.search.push({ args, context }); return { hits: [] }; },
+    read: async (args, context) => { calls.read.push({ args, context }); return { excerpt: '' }; },
+    isEnabledForSession: () => false,
+  });
+  const byName = new Map(closed.map((definition) => [definition.name, definition]));
+  assert.deepEqual(closed.map((definition) => definition.name), [...KB_TOOL_NAMES]);
+
+  const { agent } = createFakeAgent();
+  const exec = { name: 'kb_search', agent, signal: new AbortController().signal };
+
+  await assert.rejects(
+    byName.get('kb_search').execute({ query: '预算' }, exec),
+    (error) => error instanceof KbToolError && error.code === KB_DISABLED,
+  );
+  await assert.rejects(
+    byName.get('kb_read').execute({ citationId: 'citation-1' }, exec),
+    (error) => error instanceof KbToolError && error.code === KB_DISABLED,
+  );
+  assert.deepEqual(calls, { search: [], read: [] }, 'a closed switch must never reach the implementation');
+
+  // Agent first, then the switch: a call with no Agent cannot be judged at all.
+  await assert.rejects(
+    byName.get('kb_search').execute({ query: '预算' }, { name: 'kb_search' }),
+    (error) => error instanceof KbToolError && error.code === 'KB_AGENT_REQUIRED',
+  );
+  assert.equal(calls.search.length, 0);
+
+  // A definition cannot be built without the probe: a fail-open body is not an option.
+  assert.throws(
+    () => createKbToolDefinitions({ search: async () => ({}), read: async () => ({}) }),
+    TypeError,
+  );
+
+  // The very same execution passes once the Session reads open.
+  const open = createKbToolDefinitions({
+    search: async (args, context) => { calls.search.push({ args, context }); return { hits: [{ documentId: 'doc-1' }] }; },
+    read: async (args, context) => { calls.read.push({ args, context }); return { excerpt: '正文' }; },
+    isEnabledForSession: (session) => session === agent.session,
+  });
+  const openSearch = open.find((definition) => definition.name === 'kb_search');
+  const value = await openSearch.execute({ query: '预算' }, exec);
+  assert.deepEqual(value, { hits: [{ documentId: 'doc-1' }] });
+  assert.equal(calls.search.length, 1);
+  assert.equal(calls.search[0].context.agent, agent, 'the body hands over the Agent it must re-verify against');
+  assert.equal(calls.search[0].context.session, agent.session);
+  assert.equal(calls.search[0].args.query, '预算');
+
+  // A registrable definition: the kernel requires name/description/parameters/output.
+  const blocks = openSearch.output.render({ query: '预算' }, value);
+  assert.equal(blocks[0].type, 'text');
+  assert.match(blocks[0].text, /doc-1/);
+  assert.equal(openSearch.parameters.type, 'object');
+  assert.deepEqual([...openSearch.parameters.required], ['query']);
+});

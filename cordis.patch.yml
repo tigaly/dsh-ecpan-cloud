@@ -1,0 +1,6 @@
+# Only registers this plugin. It deliberately does not touch the official
+# `im-connector` row: cloud content is an account-layer consumer of the single
+# connection published as `ctx.ecpanClient`, never a second connection owner.
+- insert:
+    - id: ecpan-cloud
+      name: '@tigaly/dsh-ecpan-cloud'

@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import { readFile, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+/**
+ * `npm run check` third stage: the manifest and the produced bundle.
+ *
+ * These are the properties a DSH host or a reviewer will otherwise have to rediscover
+ * by loading the package: the compatibility gate, the exports, the patch row, the
+ * absence of a second IM channel owner, the inlined cloud-only pool, and the
+ * absence of machine-specific absolute paths.
+ */
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const manifest = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'));
+
+assert.equal(manifest.name, '@tigaly/dsh-ecpan-cloud');
+assert.equal(manifest.private, false);
+assert.equal(manifest.version, '0.2.0');
+assert.equal(manifest.type, 'module');
+  assert.equal(manifest.main, './lib/index.js');
+  assert.equal(manifest.exports?.['.'], './lib/index.js');
+  assert.equal(manifest.exports?.['./client'], './lib/client.js');
+  assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml');
+  assert.equal(manifest.dsh?.client?.platform, 'web');
+  for (const injection of [
+    '@deepseek-ai/dsh-api-remotes', '@deepseek-ai/dsh-client-locale',
+    '@deepseek-ai/dsh-client-ui-layout', '@deepseek-ai/dsh-client-ui-plugin-manager',
+  ]) assert.ok(manifest.dsh.client.inject.includes(injection), `missing Client injection ${injection}`);
+assert.ok(manifest.files.includes('lib'), 'files must include lib');
+assert.ok(manifest.files.includes('vendor'), 'files must include vendored provenance');
+assert.ok(manifest.files.includes('cordis.patch.yml'), 'files must include cordis.patch.yml');
+
+// `engines.dsh` is the compatibility gate DSH applies at load time. The desktop
+// runtime is on 0.3.0-rc.2 and the official IM bundle pins its peers exactly, so a
+// lower range makes the whole stack go pending (MIGRATION.md §8 item 8).
+assert.equal(manifest.engines?.node, '>=22.19');
+assert.equal(manifest.engines?.dsh, '^0.3.0-rc.2');
+  assert.equal(manifest.peerDependencies?.['@deepseek-ai/cordis'], '~4.2.0');
+  assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-typert-protocol'], '0.3.0-rc.2');
+  assert.equal(manifest.peerDependenciesMeta?.['@deepseek-ai/dsh-typert-protocol']?.optional, true);
+  assert.equal(manifest.dependencies, undefined, 'this package must stay dependency-free at runtime');
+
+const buildScript = await readFile(resolve(root, 'scripts/build.mjs'), 'utf8');
+  assert.ok(buildScript.includes("'@deepseek-ai/cordis'"), 'the cordis peer must be external in build.mjs');
+  assert.ok(buildScript.includes("'@deepseek-ai/dsh-typert-protocol'"), 'the optional Remote peer must be external');
+
+const patch = await readFile(resolve(root, 'cordis.patch.yml'), 'utf8');
+assert.match(patch, /id:\s*ecpan-cloud\s*$/m);
+assert.match(patch, /name:\s*['"]?@tigaly\/dsh-ecpan-cloud['"]?\s*$/m);
+// The plugin inserts its own row and must not disable or patch the official
+// im-connector row: it is a consumer of that row's `ctx.ecpanClient`. Comments are
+// stripped first, because they are allowed to explain that decision.
+const patchBody = patch.split(/\r?\n/u).filter((line) => !line.trimStart().startsWith('#')).join('\n');
+assert.doesNotMatch(patchBody, /disabled:\s*true/);
+assert.doesNotMatch(patchBody, /im-connector/u);
+
+const lib = resolve(root, 'lib/index.js');
+const bundle = await readFile(lib, 'utf8');
+assert.ok(bundle.length > 0, 'empty bundle');
+const roots = new Set([root, await realpath(root)]);
+for (const sourceRoot of roots) {
+  for (const separator of ['\\', '/']) {
+    const absolute = sourceRoot.split(/[\\/]/).join(separator);
+    assert.ok(!bundle.includes(absolute), `bundle contains a source absolute path: ${absolute}`);
+  }
+}
+assert.ok(!bundle.includes('file:///'), 'bundle contains a file URL');
+assert.ok(!/(?:\/\/|\/\*+|\*)\s*(?:TODO\b|PLACEHOLDER\b|Not implemented\b)/iu.test(bundle),
+  'bundle contains an unfinished implementation comment');
+for (const match of bundle.matchAll(/(?:from\s*|import\s*)["'](@deepseek-ai\/[^"']+)["']/gu)) {
+  assert.ok(Object.hasOwn(manifest.peerDependencies, match[1]), `bundle has a non-peer DeepSeek import: ${match[1]}`);
+}
+
+// The official connector remains the only EcpanChannel/message-binding owner.
+for (const forbidden of ['addBinding(', 'new EcpanChannel', 'createEcpanChannel',
+  'chrome-remote-interface']) {
+  assert.ok(!bundle.includes(forbidden), `bundle must not contain ${forbidden}`);
+}
+for (const required of ['CdpTargetPool', 'portalCookieAccountResolver', '127.0.0.1:9222']) {
+  assert.ok(bundle.includes(required), `vendored cloud transport is missing ${required}`);
+}
+assert.doesNotMatch(bundle, /(?:from\s*|import\s*)["']@ecpan\//u,
+  'vendored @ecpan packages must be inlined, not left as runtime imports');
+
+const exported = await import(pathToFileURL(lib).href);
+assert.equal(exported.name, 'ecpan-cloud');
+assert.deepEqual(exported.inject, ['ecpanClient']);
+assert.equal(typeof exported.apply, 'function');
+assert.equal(typeof exported.installEcpanCloud, 'function');
+  assert.equal(typeof exported.createEcpanCloudService, 'function');
+  assert.equal(typeof exported.createEcpanCloudManagement, 'function');
+  assert.equal(typeof exported.provideEcpanCloudRemote, 'function');
+  assert.ok(exported.ECPAN_CLOUD_REMOTE_METHODS.includes('settingsGet'));
+  assert.ok(exported.ECPAN_CLOUD_REMOTE_METHODS.includes('grantsRevoke'));
+assert.equal(typeof exported.createEcpanCloudTransportProvider, 'function');
+assert.equal(typeof exported.EcpanCloudTransportProvider, 'function');
+assert.equal(typeof exported.TRANSPORT_OPERATIONS['wps.readWord'], 'object');
+assert.equal(exported.CONTRACT_VERSION, 1);
+  assert.ok(isAbsolute(lib) && !relative(root, lib).startsWith('..'));
+
+const client = await readFile(resolve(root, 'lib/client.js'), 'utf8');
+assert.ok(client.includes('window.__ModuleLoader__.load'), 'Client must use the DSH module loader');
+assert.ok(client.includes(manifest.name), 'Client module id must equal the real package name');
+assert.ok(client.includes('plugins.bundle.config'), 'panel must register on the plugin detail keyed slot');
+assert.ok(!/node:(?:fs|path|crypto|os)/u.test(client), 'Client bundle must stay browser-safe');
+for (const specifier of ['react', 'zod']) {
+  assert.ok(client.includes(`require("${specifier}")`) || client.includes(`require('${specifier}')`),
+    `Client must leave ${specifier} to the Web shell module table`);
+}
+for (const unknownToken of [
+  'label-tertiary', 'border-l3', 'state-business-primary', 'state-warning-primary',
+  'interactive-bg-hover', 'dsw-focus-ring',
+]) assert.ok(!client.includes(unknownToken), `Client uses a token absent from DSH 0.3.0-rc.2: ${unknownToken}`);
+assert.ok(!client.includes('@deepseek-ai/dsh-client-ui-primitives'),
+  'Client must inherit Host theme and must not import Harness Client implementation packages');
+
+process.stdout.write('manifest, patch, Host/Client artifacts and exports are valid\n');

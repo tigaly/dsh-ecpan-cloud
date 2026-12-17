@@ -1,0 +1,583 @@
+/**
+ * Knowledge-base tool visibility, refusal and delegation.
+ *
+ * The switch itself lives in the Session log (`./state.mjs`). This module is the
+ * three layers that make a closed switch mean *closed*, and the only file that
+ * knows how a `kb_*` call reaches its implementation:
+ *
+ * 1. **Visibility** — `agent.ctx.tools.restrict({ deny })` masks the inherited
+ *    registrations, so a *new* model step is offered no `kb_*` schema at all.
+ * 2. **Refusal** — `agent.ctx.tools.guard(...)` is the monotonic, synchronous
+ *    denial point after `tools/pre-execute`, so a call declared in an earlier
+ *    step of the same turn cannot slip through the gap between the two.
+ * 3. **Re-check** — the tool body asks again before it delegates. This is the
+ *    only layer that also covers a program (PTC) call and a call that arrives
+ *    with no Agent at all, and it is the layer that keeps a stale restriction
+ *    from ever reading as permission.
+ *
+ * Kernel facts shaping the code (read from the running 0.3.0-rc.2 install):
+ *
+ * - `restrict()` must be called on a **scoped** context (`agent.ctx`); an
+ *   unscoped call throws, and `deny` accepts a name nothing registers yet
+ *   (`dsh-tools/src/index.ts:273-295`) — which is exactly this tool's situation
+ *   before its definition is registered.
+ * - `restrict()` and `guard()` both return the exact disposer
+ *   (`index.ts:295`, `:583`), so the pair is lifted by disposing it, never by
+ *   "installing nothing".
+ * - `command/done` carries no command name (`docs/knowledge-base/DESIGN.md:320-322`),
+ *   so a settle is matched by recomputing the projection, never by a name.
+ * - The live `Agent` exposes `session` and an Agent-scoped `ctx`
+ *   (`dsh-agent/src/runtime-types.ts:190-203`), which is why an Agent — not a
+ *   Session — is what a gate entry is keyed by.
+ *
+ * Everything is injected: no cordis context, no clock, no filesystem, so the
+ * whole file is exercised with fakes.
+ */
+
+/**
+ * The two tool names this switch owns. Frozen because it doubles as the deny
+ * mask: a mask that a caller could append to would silently widen the gate.
+ */
+export const KB_TOOL_NAMES = Object.freeze(['kb_search', 'kb_read']);
+
+/** The stable code every closed-switch refusal carries. */
+export const KB_DISABLED = 'KB_DISABLED';
+
+/** Codes {@link KbToolError} may carry. */
+export const KB_TOOL_ERROR_CODES = Object.freeze([
+  KB_DISABLED,
+  'KB_AGENT_REQUIRED',
+  'KB_SESSION_REQUIRED',
+]);
+
+const ERROR_MESSAGES = Object.freeze({
+  [KB_DISABLED]: '本会话知识库未开启',
+  KB_AGENT_REQUIRED: 'The call carries no Agent, so the per-Session knowledge switch cannot be read.',
+  KB_SESSION_REQUIRED: 'The Agent exposes no Session, so the knowledge switch cannot be read.',
+});
+
+/**
+ * A refusal raised by this module.
+ *
+ * `code` is stable and safe to log; the message is fixed per code and never
+ * interpolates document text, so nothing here can leak a file name into a log.
+ */
+export class KbToolError extends Error {
+  #code;
+
+  constructor(code, message) {
+    if (!KB_TOOL_ERROR_CODES.includes(code)) {
+      throw new TypeError(`Unknown KB tool error code: ${String(code)}`);
+    }
+    super(typeof message === 'string' && message ? message : ERROR_MESSAGES[code]);
+    this.name = 'KbToolError';
+    this.#code = code;
+  }
+
+  get code() { return this.#code; }
+
+  toJSON() {
+    return { name: 'KbToolError', code: this.#code, message: ERROR_MESSAGES[this.#code] };
+  }
+}
+
+/**
+ * The one refusal text a closed switch produces.
+ *
+ * It names the switch, never the registry: the historical bug this replaces
+ * told users the tool "does not exist" when the real cause was that the
+ * knowledge base was not switched on for the Session.
+ */
+function disabledReason(toolName) {
+  return `知识库未开启：本会话的 /kb 开关处于关闭状态，${toolName} 不可用（需要时请先执行 /kb on）。`;
+}
+
+/** A projection read may be a boolean or the record `readKbEnabled` returns. */
+function enabledFrom(value) {
+  if (value === true) return true;
+  return value !== null && typeof value === 'object' && value.enabled === true;
+}
+
+function deepFreeze(value) {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const child of Object.values(value)) deepFreeze(child);
+  return value;
+}
+
+function assertFunction(value, field) {
+  if (typeof value !== 'function') {
+    throw new TypeError(`createKbToolDefinitions requires ${field} to be a function`);
+  }
+}
+
+function isObjectLike(value) {
+  return value !== null && typeof value === 'object';
+}
+
+/* -------------------------------------------------------------------------- */
+/* Layer 3: the definitions                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * `kb_search` arguments. Keywords are limited to the subset
+ * `assertSupportedJsonSchema` accepts — adding `minimum`/`format` here would
+ * make the definition fail registration in the real host.
+ */
+const KB_SEARCH_PARAMETERS = deepFreeze({
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    query: {
+      type: 'string',
+      description: '要检索的内容：文件名、标题、正文关键词或空间名。',
+    },
+    rootIds: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '限定在哪些已授权根内检索；省略表示全部已授权根。',
+    },
+    limit: { type: 'integer', description: '返回命中数，默认 6。' },
+    maxDepth: { type: 'integer', description: '目录递归深度上限，默认 6。' },
+    maxItemsPerRoot: { type: 'integer', description: '每个根的扫描条目上限，默认 2000。' },
+    strictFreshness: {
+      type: 'boolean',
+      description: '为 true 时直接剔除 evidenceState 为 stale 的命中；默认保留并标注。',
+    },
+  },
+  required: ['query'],
+});
+
+const KB_READ_PARAMETERS = deepFreeze({
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    citationId: {
+      type: 'string',
+      description: 'kb_search 命中里的 citationId；与 documentId 至少给一个，优先用它。',
+    },
+    documentId: {
+      type: 'string',
+      description: '稳定文档 id；只有显式 mode:"latest" 时才可用，不能用来服务旧引用。',
+    },
+    mode: {
+      type: 'string',
+      enum: ['latest'],
+      description: '仅当用 documentId 重新定位最新版本时传；旧引用一律按 REVISION_CHANGED 拒绝。',
+    },
+    maxChars: { type: 'integer', description: '正文返回上限，默认 40000，硬顶 120000。' },
+  },
+  required: [],
+});
+
+/**
+ * The canonical output contract every definition declares.
+ *
+ * Deliberately permissive (`additionalProperties: true`): the hit/receipt shape
+ * belongs to the search and read implementations, and a strict schema here
+ * would either reject their fields or force this file to own their contract.
+ * `render` is the only thing a body cannot own, because the kernel requires it
+ * on the definition.
+ */
+const KB_OUTPUT = Object.freeze({
+  schema: deepFreeze({ type: 'object', additionalProperties: true }),
+  render(_args, value) {
+    let text;
+    try {
+      text = JSON.stringify(value, null, 2);
+    } catch {
+      text = undefined;
+    }
+    return [{ type: 'text', text: typeof text === 'string' ? text : String(value) }];
+  },
+});
+
+/**
+ * Best-effort root hint for the search description.
+ *
+ * Called with no arguments exactly once, at definition time: a probe that needs
+ * a Session throws and simply contributes nothing, which keeps the description
+ * static (the kernel projects it per registration) instead of lying about a
+ * per-Session root list.
+ */
+function rootsHint(describeRoots) {
+  if (typeof describeRoots !== 'function') return '';
+  let described;
+  try {
+    described = describeRoots();
+  } catch {
+    return '';
+  }
+  const candidates = Array.isArray(described) ? described : [described];
+  const roots = [];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const text = candidate.trim();
+    if (text && !roots.includes(text)) roots.push(text);
+  }
+  return roots.length > 0 ? ` 当前可检索根：${roots.join('；')}。` : '';
+}
+
+/**
+ * Resolve the Agent a call runs for.
+ *
+ * The body needs the Agent before anything else: the switch is per Session and
+ * a native root lets a call arrive with no Agent at all, so "no Agent" is a
+ * refusal, never an implicit allow.
+ */
+function resolveAgent({ exec, agentResolver }) {
+  if (isObjectLike(exec?.agent)) return exec.agent;
+  if (typeof agentResolver === 'function') {
+    const resolved = agentResolver(exec);
+    if (isObjectLike(resolved)) return resolved;
+  }
+  throw new KbToolError('KB_AGENT_REQUIRED');
+}
+
+function resolveSession({ agent, exec }) {
+  if (isObjectLike(agent?.session)) return agent.session;
+  if (isObjectLike(exec?.session)) return exec.session;
+  throw new KbToolError('KB_SESSION_REQUIRED');
+}
+
+/**
+ * Build the two tool definitions.
+ *
+ * Each `execute` runs the three-step body order: **Agent → switch → delegate**.
+ * The switch is read again here even though the gate already refused, because a
+ * tool body is also reachable from a program call and from a call dispatched
+ * against a declaration captured before the switch moved.
+ *
+ * @param {object} options
+ * @param {(args: object, context: object) => Promise<unknown>} options.search
+ * @param {(args: object, context: object) => Promise<unknown>} options.read
+ * @param {(session?: object) => string | readonly string[]} [options.describeRoots]
+ * @param {(session: object) => boolean | { enabled: boolean }} options.isEnabledForSession
+ *   the same probe the prompt section uses; required, because a definition
+ *   without it would be a fail-open body.
+ * @param {(exec: object) => object | undefined} [options.agentResolver]
+ *   fallback for a call whose `exec.agent` is absent (for example a test double).
+ * @returns {readonly object[]} one definition per name in {@link KB_TOOL_NAMES}.
+ */
+export function createKbToolDefinitions({
+  search,
+  read,
+  describeRoots,
+  isEnabledForSession,
+  agentResolver,
+} = {}) {
+  assertFunction(search, 'search');
+  assertFunction(read, 'read');
+  assertFunction(isEnabledForSession, 'isEnabledForSession');
+  if (describeRoots !== undefined && typeof describeRoots !== 'function') {
+    throw new TypeError('createKbToolDefinitions describeRoots must be a function when given');
+  }
+  if (agentResolver !== undefined && typeof agentResolver !== 'function') {
+    throw new TypeError('createKbToolDefinitions agentResolver must be a function when given');
+  }
+
+  /**
+   * One accepted call: resolve the Agent, re-read the switch, then delegate.
+   * The context handed to the implementation is frozen so a body cannot rewrite
+   * the identity it was admitted under.
+   */
+  async function run(toolName, handler, args, exec) {
+    const agent = resolveAgent({ exec, agentResolver });
+    const session = resolveSession({ agent, exec });
+    let enabled = false;
+    try {
+      enabled = enabledFrom(isEnabledForSession(session));
+    } catch {
+      // An unreadable switch is a closed switch: refusing is recoverable, a
+      // wrong read is a disclosure.
+      enabled = false;
+    }
+    if (!enabled) {
+      throw new KbToolError(KB_DISABLED, disabledReason(toolName));
+    }
+    const context = Object.freeze({ agent, session, exec, describeRoots });
+    return await handler(args ?? {}, context);
+  }
+
+  const hint = rootsHint(describeRoots);
+
+  return Object.freeze([
+    Object.freeze({
+      name: 'kb_search',
+      description: '在本会话授权范围内的群组空间/云盘群组空间里检索内部资料，命中带 citationId；'
+        + '结果里的 coverage 描述实际扫描覆盖度，evidenceState 描述摘录新鲜度。'
+        + `${hint}`,
+      parameters: KB_SEARCH_PARAMETERS,
+      output: KB_OUTPUT,
+      execute(args, exec) {
+        return run('kb_search', search, args, exec);
+      },
+    }),
+    Object.freeze({
+      name: 'kb_read',
+      description: '按 citationId 取回检索命中的正文（服务旧引用），或用 documentId + mode:"latest" 重新定位最新版本；'
+        + '调用前会重新校验授权、祖先链与 revision。',
+      parameters: KB_READ_PARAMETERS,
+      output: KB_OUTPUT,
+      execute(args, exec) {
+        return run('kb_read', read, args, exec);
+      },
+    }),
+  ]);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Layers 1 + 2: visibility and refusal                                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The monotonic guard installed while the switch is closed.
+ *
+ * Synchronous and stateless: it cannot consult the projection (guards are
+ * synchronous by contract), and it must not need to — the pair that installs it
+ * is only present while the switch reads closed, and every event that can move
+ * the switch replaces the pair.
+ *
+ * It only refuses the names it owns, so an Agent whose knowledge base is off
+ * keeps every other tool.
+ */
+function kbToolGuard(execution) {
+  const name = execution?.name;
+  if (typeof name !== 'string' || !KB_TOOL_NAMES.includes(name)) return undefined;
+  return Object.freeze({
+    reason: disabledReason(name),
+    info: Object.freeze({ name: 'KbToolError', code: KB_DISABLED }),
+  });
+}
+
+/**
+ * Build the per-Agent gate.
+ *
+ * @param {object} options
+ * @param {(session: object) => boolean | { enabled: boolean }} options.readEnabled
+ *   the projection read; a throw reads as closed.
+ * @param {{ tools?: object, agents?: { list: () => object[] } }} [options.registries]
+ *   fallbacks for a context that is not an Agent scope (tests, or a host that
+ *   publishes the same services elsewhere); used only when `agent.ctx.tools` is
+ *   absent.
+ * @returns {{
+ *   applyTo(agent: object): void,
+ *   forget(agent: object): void,
+ *   disposeAll(): void,
+ *   onSessionEvent(session: object, event: object): void,
+ * }}
+ */
+export function createKbToolGate({ readEnabled, registries } = {}) {
+  if (typeof readEnabled !== 'function') {
+    throw new TypeError('createKbToolGate requires readEnabled(session); the switch is read from the Session projection, never cached here');
+  }
+  if (registries !== undefined && !isObjectLike(registries)) {
+    throw new TypeError('createKbToolGate registries must be an object when given');
+  }
+  const fallbackTools = registries?.tools;
+  const agentRegistry = registries?.agents;
+
+  /**
+   * One entry per Agent: the shape it currently wears plus the exact disposers
+   * that produce it. Keyed by the Agent object so a repeated `applyTo` can be
+   * made a no-op without ever stacking a second restriction, and so `forget()`
+   * releases the pair of an Agent that is going away.
+   */
+  const entries = new Map();
+
+  function toolsFor(agent) {
+    const tools = agent?.ctx?.tools ?? fallbackTools;
+    if (!tools || typeof tools.restrict !== 'function' || typeof tools.guard !== 'function') {
+      throw new TypeError('createKbToolGate needs an Agent whose ctx.tools provides restrict() and guard()');
+    }
+    return tools;
+  }
+
+  function sessionOf(agent) {
+    try {
+      return agent?.session;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The switch as this Agent's Session currently reports it; a throw is closed. */
+  function enabledFor(agent) {
+    const session = sessionOf(agent);
+    if (!isObjectLike(session)) return false;
+    try {
+      return enabledFrom(readEnabled(session));
+    } catch {
+      return false;
+    }
+  }
+
+  function releaseDisposers(disposers) {
+    let failure;
+    for (let index = disposers.length - 1; index >= 0; index -= 1) {
+      try {
+        disposers[index]();
+      } catch (error) {
+        if (failure === undefined) failure = error;
+      }
+    }
+    if (failure !== undefined) throw failure;
+  }
+
+  function install(entry, tools) {
+    const disposers = [];
+    try {
+      const disposeRestrict = tools.restrict({ deny: [...KB_TOOL_NAMES] });
+      if (typeof disposeRestrict !== 'function') {
+        throw new TypeError('tools.restrict() must return a disposer');
+      }
+      disposers.push(disposeRestrict);
+      const disposeGuard = tools.guard(kbToolGuard);
+      if (typeof disposeGuard !== 'function') {
+        throw new TypeError('tools.guard() must return a disposer');
+      }
+      disposers.push(disposeGuard);
+    } catch (error) {
+      // A half-installed pair is worse than none: undo whatever landed, then
+      // report the failure that actually happened.
+      try {
+        releaseDisposers(disposers);
+      } catch {
+        // The install failure is the one worth reporting.
+      }
+      throw error;
+    }
+    entry.installed = true;
+    entry.disposers = disposers;
+  }
+
+  function release(entry) {
+    const disposers = entry.disposers;
+    entry.installed = false;
+    entry.disposers = [];
+    releaseDisposers(disposers);
+  }
+
+  /**
+   * Put one Agent in the shape its switch asks for.
+   *
+   * The early return is the idempotency rule: while the wanted shape equals the
+   * shape already worn, nothing is installed and no disposer is created, so a
+   * repeated `applyTo` cannot leak. Changing shape always goes through the pair:
+   * closing installs restrict *and* guard together, opening disposes both.
+   */
+  function applyTo(agent) {
+    if (!isObjectLike(agent)) throw new TypeError('applyTo requires an Agent');
+    const tools = toolsFor(agent);
+    const denial = enabledFor(agent) !== true;
+    let entry = entries.get(agent);
+    if (entry === undefined) {
+      entry = { installed: false, disposers: [] };
+      entries.set(agent, entry);
+    }
+    if (entry.installed === denial) return;
+    release(entry);
+    if (denial) install(entry, tools);
+  }
+
+  /** Release one Agent's pair and stop tracking it (`agent/disposed`). */
+  function forget(agent) {
+    const entry = entries.get(agent);
+    if (entry === undefined) return;
+    entries.delete(agent);
+    release(entry);
+  }
+
+  /** Release every tracked pair; safe to call twice, and on a fresh gate. */
+  function disposeAll() {
+    const tracked = [...entries.values()];
+    entries.clear();
+    let failure;
+    for (const entry of tracked) {
+      try {
+        release(entry);
+      } catch (error) {
+        if (failure === undefined) failure = error;
+      }
+    }
+    if (failure !== undefined) throw failure;
+  }
+
+  function sameSession(agent, session) {
+    const own = sessionOf(agent);
+    if (own === session) return true;
+    const id = session?.id;
+    if (id === undefined || id === null) return false;
+    return own?.id === id || agent?.id === id;
+  }
+
+  /**
+   * Every Agent the gate should look at for one Session: the tracked ones, plus
+   * `ctx.agents.list()` when the host publishes it — the latter catches an Agent
+   * whose creation notice this gate never saw.
+   */
+  function agentsOf(session) {
+    const found = [];
+    for (const agent of entries.keys()) {
+      if (sameSession(agent, session)) found.push(agent);
+    }
+    const list = typeof agentRegistry?.list === 'function' ? agentRegistry.list() : undefined;
+    if (Array.isArray(list)) {
+      for (const agent of list) {
+        if (!isObjectLike(agent) || found.includes(agent)) continue;
+        if (sameSession(agent, session)) found.push(agent);
+      }
+    }
+    return found;
+  }
+
+  /**
+   * React to a committed Session event.
+   *
+   * Only `command/run` and `command/done` can move the switch, and `command/done`
+   * carries no command name, so the pair is handled by recomputation instead of
+   * by name. Everything else returns before touching state: an unrelated event
+   * must cost one property check, not a projection read.
+   *
+   * The method itself never writes a switch value — it only asks `readEnabled`
+   * again and lets `applyTo` compare that value with the shape already worn.
+   */
+  function onSessionEvent(session, event) {
+    const type = event?.type;
+    if (type !== 'command/run' && type !== 'command/done') return;
+    if (!isObjectLike(session)) return;
+    for (const agent of agentsOf(session)) applyTo(agent);
+  }
+
+  return Object.freeze({ applyTo, forget, disposeAll, onSessionEvent });
+}
+
+/**
+ * Apply the gate to every Agent that already exists when the plugin loads.
+ *
+ * `ctx.agents.list()` can return Agents created before this plugin's
+ * `agent/created` listener was installed, and waiting for the next creation
+ * would leave those Sessions unrestricted.
+ *
+ * @param {object} options
+ * @param {{ applyTo: (agent: object) => void }} options.gate
+ * @param {{ list: () => object[] } | readonly object[]} options.agents
+ *   the `ctx.agents` service, or an already-listed array.
+ * @returns {readonly object[]} the Agents the gate was applied to.
+ */
+export function syncExistingAgents({ gate, agents } = {}) {
+  if (!gate || typeof gate.applyTo !== 'function') {
+    throw new TypeError('syncExistingAgents requires a gate with applyTo()');
+  }
+  const listed = typeof agents?.list === 'function' ? agents.list() : agents;
+  if (!Array.isArray(listed)) {
+    throw new TypeError('syncExistingAgents requires ctx.agents.list() or an Agent array');
+  }
+  const applied = [];
+  for (const agent of listed) {
+    if (!isObjectLike(agent)) continue;
+    gate.applyTo(agent);
+    applied.push(agent);
+  }
+  return Object.freeze(applied);
+}

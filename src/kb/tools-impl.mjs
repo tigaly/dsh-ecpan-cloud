@@ -1,0 +1,821 @@
+/**
+ * The business half of `kb_search` / `kb_read`.
+ *
+ * `./tools.mjs` owns *whether* a call may run — visibility, refusal, the re-check
+ * in the body — and takes the two bodies as injected functions. This file is the
+ * thing it delegates to, so it owns the two questions a tool body actually
+ * answers: **which hits may a model see**, and **may this citation still be read**.
+ *
+ * Every collaborator is injected (`searchKnowledge`, `readIndex`,
+ * `authorizedGroupIds`, `decode`, `verdict`, `readKnowledge`, the clock). That is
+ * partly so this file can be exercised without a Host and partly because the call
+ * sites live in modules that are being rewritten in parallel: a body that reached
+ * for a module global would make two files change together.
+ *
+ * Two measured facts shape the search side:
+ *
+ * 1. **The provider does not scope a search.** `docs/knowledge-base/p0-search-endpoint.md`
+ *    §3-Q3 measured `disk:searchIndex` returning the *same* 16 hits for
+ *    `parentId:-2`, `parentId:"750780"` and `parentId:"517025"`, and the hits
+ *    belonged to four different group spaces. `parentId` is an ignored parameter,
+ *    not a range filter (DESIGN §7.1/§10 item 2; the summary line is
+ *    `parentIdHonored = "ignored"`). Delegating scope to the request would
+ *    therefore hand a model the file names of spaces it was never granted.
+ * 2. **A dropped hit is not a hint.** An out-of-scope entry is removed *here*: not
+ *    in the list, not counted in the hit count, not reflected in coverage, and its
+ *    `fileName` never becomes a string in the conversation. "Tell the model not to
+ *    look" is not a policy — by then the name is already in its context.
+ *
+ * The read side is the other half of the same argument: a citation token proves
+ * *authorship*, not *currentness* (DESIGN §7.2), so `kb_read` re-verifies
+ * (`decode` → `parserVersion` → `verdict`) before a byte of the body is fetched.
+ */
+
+/* -------------------------------------------------------------------------- */
+/* Vocabulary                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/** No hit may reach the model as an empty success; this is the named outcome. */
+export const KB_NO_EVIDENCE = 'NO_EVIDENCE';
+
+/**
+ * A citation whose `revision.parserVersion` is absent is refused, not repaired.
+ *
+ * DESIGN §7.4 step 1: `parserVersion` is optional at mint time (so a token can be
+ * produced before the index knows which parser built the body) but **required** at
+ * consume time. Accepting a token without it would make "forgot to carry the
+ * parser version" indistinguishable from "same parser as before", and a parser
+ * upgrade (a repaired PDF text layer is the canonical example) would then silently
+ * reuse old evidence.
+ */
+export const CITATION_MISSING_PARSER_VERSION = 'CITATION_MISSING_PARSER_VERSION';
+
+const KB_INVALID_ARGUMENT = 'KB_INVALID_ARGUMENT';
+const KB_SCOPE_UNAVAILABLE = 'KB_SCOPE_UNAVAILABLE';
+const KB_UPSTREAM_INVALID = 'KB_UPSTREAM_INVALID';
+const KB_READ_EMPTY = 'KB_READ_EMPTY';
+
+/** The codes this file raises itself. Passthrough codes are listed below. */
+export const KB_IMPL_ERROR_CODES = Object.freeze([
+  KB_NO_EVIDENCE,
+  CITATION_MISSING_PARSER_VERSION,
+  KB_INVALID_ARGUMENT,
+  KB_SCOPE_UNAVAILABLE,
+  KB_UPSTREAM_INVALID,
+  KB_READ_EMPTY,
+]);
+
+/** DESIGN §7.3/§9: three states, and `true` is never the default. */
+export const KB_COVERAGE_VALUES = Object.freeze([true, false, 'unknown']);
+
+/** `limit` follows the tool schema: default 6 (DESIGN §7.3). */
+export const KB_SEARCH_LIMIT_DEFAULT = 6;
+export const KB_SEARCH_LIMIT_MAX = 50;
+
+/** DESIGN §8: 摘录 ≤ 4KB, `kb_read` ≤ `maxChars` (default 40KB, hard top 120KB). */
+export const KB_EXCERPT_MAX_CHARS = 4_096;
+export const KB_READ_DEFAULT_MAX_CHARS = 40_000;
+export const KB_READ_MAX_CHARS = 120_000;
+
+/** Same bound `index-store.mjs` uses, so a query accepted here is indexable. */
+const KB_QUERY_MAX_CHARS = 1_024;
+
+const CITATION_ID_MAX_CHARS = 8_192;
+const IDENTIFIER_MAX_CHARS = 512;
+const PATH_MAX_CHARS = 1_024;
+const TITLE_MAX_CHARS = 512;
+const ROOTS_MAX = 20;
+const LINK_MAX_CHARS = 4_096;
+
+/** No token, title or path may smuggle a header break or a log line break. */
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/u;
+
+/** A stable code: upper snake case, short enough to log. */
+const STABLE_CODE = /^[A-Z][A-Z0-9_]{1,63}$/u;
+
+/**
+ * Root ids the provider can be asked to list, and the two forms that name a group.
+ * `knowledgeRootId()` is the producer (`knowledge.mjs:30-41`), so parsing it back
+ * is reading a format this repository defines, not guessing at a provider field.
+ */
+const GROUP_DISK_ROOT = /^group-disk-([0-9]{1,32})(?:-[0-9A-Za-z]{1,128})?$/u;
+const IM_GROUP_ROOT = /^group-([0-9]{1,32})(?:-[0-9A-Za-z]{1,128})?$/u;
+
+/**
+ * Kinds that are scoped by a group. A hit that claims one of these but carries no
+ * resolvable group id cannot be proven authorized, so it is dropped rather than
+ * assumed to be in scope (see `scopeIdsAllow`).
+ */
+const GROUP_SCOPED_KINDS = Object.freeze([
+  'group',
+  'group-file',
+  'group-file-dir',
+  'group-space',
+  'group-disk',
+  'group-disk-file',
+]);
+
+const ERROR_MESSAGES = Object.freeze({
+  [KB_NO_EVIDENCE]: '在已授权范围内没有找到可引用的内容（这是"本次未命中"，不是"不存在"）。',
+  [CITATION_MISSING_PARSER_VERSION]:
+    '引用缺少 revision.parserVersion：解析器版本不明的旧引用一律拒绝（fail-closed）。',
+  [KB_INVALID_ARGUMENT]: 'kb 工具参数不合法。',
+  [KB_SCOPE_UNAVAILABLE]: '授权空间白名单读取失败，检索拒绝执行。',
+  [KB_UPSTREAM_INVALID]: '检索/读取依赖返回了不可用的结果形状。',
+  [KB_READ_EMPTY]: '该引用没有可返回的正文。',
+});
+
+/* -------------------------------------------------------------------------- */
+/* Errors                                                                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A refusal raised by a tool body.
+ *
+ * `code` is stable and safe to log, and `details` carries only values this module
+ * produced (a coverage object, a count) — never a file name, a signed address or a
+ * token, so an error that is rendered, logged or audited cannot disclose a
+ * document. `reason` is a short fixed diagnostic for the Host, the same
+ * convention `decodeCitation` uses.
+ *
+ * The constructor checks the **shape** of a code, not membership in
+ * {@link KB_IMPL_ERROR_CODES}: decode failures (`CITATION_MALFORMED`,
+ * `CITATION_EXPIRED`, …) and verdict failures (`SCOPE_NOT_GRANTED`,
+ * `GRANT_ACCOUNT_CHANGED`) belong to `citation.mjs` and the verifier. Re-vetting
+ * somebody else's vocabulary here would turn their stable code into a `TypeError`
+ * at the worst possible moment, which is why only this file's own codes are listed.
+ */
+export class KbToolImplError extends Error {
+  #code;
+
+  #reason;
+
+  #details;
+
+  constructor(code, reason, details) {
+    if (typeof code !== 'string' || !STABLE_CODE.test(code)) {
+      throw new TypeError(`Unknown kb tool impl error code: ${String(code)}`);
+    }
+    super(ERROR_MESSAGES[code] ?? code);
+    this.name = 'KbToolImplError';
+    this.#code = code;
+    this.#reason = typeof reason === 'string' && reason ? reason : undefined;
+    this.#details = isObjectLike(details) ? Object.freeze({ ...details }) : undefined;
+  }
+
+  get code() { return this.#code; }
+
+  get reason() { return this.#reason; }
+
+  get details() { return this.#details; }
+
+  toJSON() {
+    return {
+      name: 'KbToolImplError',
+      code: this.#code,
+      ...(this.#reason === undefined ? {} : { reason: this.#reason }),
+      ...(this.#details === undefined ? {} : { details: this.#details }),
+      message: ERROR_MESSAGES[this.#code] ?? this.#code,
+    };
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Small shared helpers                                                        */
+/* -------------------------------------------------------------------------- */
+
+function isObjectLike(value) {
+  return value !== null && typeof value === 'object';
+}
+
+function deepFreeze(value) {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const child of Object.values(value)) deepFreeze(child);
+  return value;
+}
+
+function assertFunction(value, field) {
+  if (typeof value !== 'function') {
+    throw new TypeError(`kb tool impl requires ${field} to be a function`);
+  }
+}
+
+/** A one-line bounded string, or `undefined`. Never a coerced `[object Object]`. */
+function textOf(value, max = IDENTIFIER_MAX_CHARS) {
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim();
+  if (!text || text.length > max) return undefined;
+  if (CONTROL_CHARACTER.test(text)) return undefined;
+  return text;
+}
+
+/** A cloud id may arrive as a number (the provider does it) or as a string. */
+function idOf(value, max = IDENTIFIER_MAX_CHARS) {
+  if (Number.isSafeInteger(value) && value >= 0) return String(value);
+  return textOf(value, max);
+}
+
+/** The stable code of anything thrown, without trusting its shape. */
+function codeOf(error, fallback = KB_UPSTREAM_INVALID) {
+  const code = error?.code;
+  if (typeof code === 'string' && STABLE_CODE.test(code)) return code;
+  return fallback;
+}
+
+function noEvidence(details) {
+  return new KbToolImplError(KB_NO_EVIDENCE, 'no-authorized-hit', details);
+}
+
+/* -------------------------------------------------------------------------- */
+/* kb_search                                                                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Normalize one group id for comparison: the provider, the Grant and the config
+ * disagree about the `g` prefix and about number-vs-string, so both sides of the
+ * allowlist comparison go through this function. Only the documented `g` form is
+ * stripped (`config.mjs` does the same); everything else stays opaque.
+ */
+function normalizeGroupId(value) {
+  let text;
+  if (Number.isSafeInteger(value) && value >= 0) text = String(value);
+  else if (typeof value === 'string') text = value.trim();
+  else return undefined;
+  if (!text || text.length > 128 || CONTROL_CHARACTER.test(text)) return undefined;
+  if (/^[gG][0-9]{1,64}$/u.test(text)) text = text.slice(1);
+  return text;
+}
+
+/** A space id recoverable from a root id this repository minted, if any. */
+function groupIdFromRootId(rootId) {
+  if (typeof rootId !== 'string') return undefined;
+  const disk = GROUP_DISK_ROOT.exec(rootId);
+  if (disk) return disk[1];
+  const im = IM_GROUP_ROOT.exec(rootId);
+  if (im) return im[1];
+  return undefined;
+}
+
+function isGroupScoped(kind, rootId) {
+  if (typeof kind === 'string' && GROUP_SCOPED_KINDS.includes(kind)) return true;
+  if (typeof rootId !== 'string') return false;
+  return rootId.startsWith('group-');
+}
+
+/**
+ * Every group id this hit *claims*, whether it says so or only implies it
+ * through the root it came from.
+ *
+ * All of them must be authorized. A hit that names an authorized group in one
+ * field and an unauthorized one in another is contradictory, and a contradiction
+ * is not evidence: dropping it costs a hit, keeping it costs a disclosure.
+ */
+function scopeIdsOf(raw, rootId) {
+  const ids = new Set();
+  const add = (value) => {
+    const id = normalizeGroupId(value);
+    if (id !== undefined) ids.add(id);
+  };
+  add(raw?.groupId);
+  add(raw?.resource?.groupId);
+  add(groupIdFromRootId(rootId));
+  add(groupIdFromRootId(raw?.resource?.rootId));
+  return ids;
+}
+
+/**
+ * Is this hit inside the granted scope?
+ *
+ * Fail-closed twice: an explicitly named but ungranted group drops the hit, and a
+ * group-scoped hit whose group cannot be determined at all drops too ("we could
+ * not check it" must never read as "it matched" — the same rule
+ * `citationMatches` follows).
+ */
+function scopeIdsAllow(scopeIds, scope, groupScoped) {
+  for (const id of scopeIds) {
+    if (!scope.has(id)) return false;
+  }
+  if (scopeIds.size === 0 && groupScoped) return false;
+  return true;
+}
+
+/** Read the allowlist. An unreadable allowlist is a refusal, never "allow all". */
+function readScope(authorizedGroupIds) {
+  let listed;
+  try {
+    listed = authorizedGroupIds();
+  } catch (error) {
+    throw new KbToolImplError(KB_SCOPE_UNAVAILABLE, 'allowlist-threw', { cause: codeOf(error) });
+  }
+  if (!Array.isArray(listed)) {
+    throw new KbToolImplError(KB_SCOPE_UNAVAILABLE, 'allowlist-not-an-array');
+  }
+  const scope = new Set();
+  for (const entry of listed) {
+    const id = normalizeGroupId(entry);
+    if (id !== undefined) scope.add(id);
+  }
+  return scope;
+}
+
+function queryOf(value) {
+  if (typeof value !== 'string') throw new KbToolImplError(KB_INVALID_ARGUMENT, 'query-not-a-string');
+  const text = value.trim();
+  if (!text) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'query-empty');
+  if (text.length > KB_QUERY_MAX_CHARS) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'query-too-long');
+  if (CONTROL_CHARACTER.test(value)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'query-control-character');
+  return text;
+}
+
+function rootIdsOf(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'rootIds-not-an-array');
+  const ids = [];
+  for (const entry of value) {
+    const id = textOf(entry);
+    if (id === undefined) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'rootIds-entry-not-a-root-id');
+    if (!ids.includes(id)) ids.push(id);
+  }
+  // An explicitly empty list means "no constraint": the roots a call may reach are
+  // decided by the Grant inside the caller, never by this argument.
+  return ids.length > 0 ? Object.freeze(ids) : undefined;
+}
+
+function limitOf(value) {
+  if (value === undefined || value === null) return KB_SEARCH_LIMIT_DEFAULT;
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new KbToolImplError(KB_INVALID_ARGUMENT, 'limit-not-a-positive-integer');
+  }
+  return Math.min(value, KB_SEARCH_LIMIT_MAX);
+}
+
+/**
+ * The two scan controls the tool schema declares (`./tools.mjs:141-142`).
+ *
+ * They describe how far the *metadata* pass may walk, so this body does not
+ * implement them — it validates them and forwards them, because silently ignoring
+ * a documented parameter would make the published schema a lie (`maxDepth: 1`
+ * would then behave like `maxDepth: 6`). The pass that owns the walk also owns the
+ * clamp; inventing a second ceiling here would be two policies for one knob.
+ */
+function scanControlsOf(args) {
+  const controls = {};
+  for (const field of ['maxDepth', 'maxItemsPerRoot']) {
+    const value = args[field];
+    if (value === undefined || value === null) continue;
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new KbToolImplError(KB_INVALID_ARGUMENT, `${field}-not-a-positive-integer`);
+    }
+    controls[field] = value;
+  }
+  return controls;
+}
+
+/**
+ * `strictFreshness` is the one search control this body *can* honour, because it is
+ * a filter over its own result set (DESIGN §7.4: "或按参数 strictFreshness:true 直接剔除").
+ *
+ * Strict means **proven fresh**, not "not known to be stale": a hit without an
+ * `evidenceState` (a local-index hit, which is a mirror of the last walk) has no
+ * freshness proof and is dropped too. The default keeps it and lets the label speak,
+ * which is the reviewed behaviour ("摘录仍然返回但禁止作为当前答案的证据").
+ */
+function strictFreshnessOf(value) {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== 'boolean') {
+    throw new KbToolImplError(KB_INVALID_ARGUMENT, 'strictFreshness-not-a-boolean');
+  }
+  return value;
+}
+
+/**
+ * Build the model-visible hit from an untrusted one.
+ *
+ * Deliberately an **allowlist**: `{ documentId, citationId, rootId, kind, groupId,
+ * dirId, diskType, title, path, resource, fileSize, fileMd5, version, modifiedAt,
+ * evidenceState, bodyIndexed, excerpt, score, source }` and nothing else. DESIGN
+ * §10 item 2 keeps `rootUsn`/`creatorUsn`, `groupToken`, signed addresses and local
+ * absolute paths out of a result; a spread of the provider object would put each of
+ * them one field away from the prompt.
+ *
+ * @returns {object|null} `null` when the hit has no stable identity — an uncitable
+ *   hit cannot be handed to a model, because `kb_read` would have nothing to take.
+ */
+function normalizeHit(raw) {
+  if (!isObjectLike(raw)) return null;
+  const documentId = idOf(raw.documentId) ?? idOf(raw.resource?.id) ?? idOf(raw.appFileId) ?? idOf(raw.fileId);
+  if (documentId === undefined) return null;
+
+  const rootId = idOf(raw.rootId) ?? idOf(raw.resource?.rootId);
+  const kind = idOf(raw.kind) ?? idOf(raw.resource?.kind);
+  const scopeIds = scopeIdsOf(raw, rootId);
+  const hit = { documentId };
+
+  const title = textOf(raw.title, TITLE_MAX_CHARS) ?? textOf(raw.fileName, TITLE_MAX_CHARS) ?? textOf(raw.name, TITLE_MAX_CHARS);
+  if (title !== undefined) hit.title = title;
+  const path = textOf(raw.path, PATH_MAX_CHARS) ?? textOf(raw.parentPath, PATH_MAX_CHARS);
+  if (path !== undefined) hit.path = path;
+  const citationId = textOf(raw.citationId, CITATION_ID_MAX_CHARS);
+  if (citationId !== undefined) hit.citationId = citationId;
+  if (rootId !== undefined) hit.rootId = rootId;
+  if (kind !== undefined) hit.kind = kind;
+  const dirId = idOf(raw.dirId) ?? idOf(raw.resource?.dirId);
+  if (dirId !== undefined) hit.dirId = dirId;
+  // Prefer the id the provider stated over one inferred from the root id; both are
+  // authorized here, because `scopeIdsAllow` already required that of all of them.
+  const groupId = normalizeGroupId(raw.groupId) ?? normalizeGroupId(raw.resource?.groupId) ?? [...scopeIds][0];
+  if (groupId !== undefined) hit.groupId = groupId;
+  if (Number.isSafeInteger(raw.diskType) && raw.diskType >= 0) hit.diskType = raw.diskType;
+
+  if (kind !== undefined) {
+    const resource = { kind, id: idOf(raw.resource?.id) ?? idOf(raw.appFileId) ?? idOf(raw.fileId) ?? documentId };
+    if (groupId !== undefined) resource.groupId = groupId;
+    if (dirId !== undefined) resource.dirId = dirId;
+    if (Number.isSafeInteger(raw.diskType) && raw.diskType >= 0) resource.diskType = raw.diskType;
+    hit.resource = resource;
+  }
+
+  if (Number.isSafeInteger(raw.fileSize) && raw.fileSize >= 0) hit.fileSize = raw.fileSize;
+  const md5 = textOf(raw.fileMd5, 128);
+  if (md5 !== undefined) hit.fileMd5 = md5;
+  if (Number.isSafeInteger(raw.version) && raw.version >= 0) hit.version = raw.version;
+  else {
+    const version = textOf(raw.version, 128);
+    if (version !== undefined) hit.version = version;
+  }
+  if (Number.isSafeInteger(raw.modifiedAt) && raw.modifiedAt >= 0) hit.modifiedAt = raw.modifiedAt;
+  if (raw.evidenceState === 'fresh' || raw.evidenceState === 'stale') hit.evidenceState = raw.evidenceState;
+  if (typeof raw.bodyIndexed === 'boolean') hit.bodyIndexed = raw.bodyIndexed;
+  const excerpt = typeof raw.excerpt === 'string' ? raw.excerpt : typeof raw.snippet === 'string' ? raw.snippet : undefined;
+  if (excerpt !== undefined) hit.excerpt = excerpt.length > KB_EXCERPT_MAX_CHARS ? excerpt.slice(0, KB_EXCERPT_MAX_CHARS) : excerpt;
+  hit.score = Number.isFinite(raw.score) ? raw.score : 0;
+
+  return { hit, scopeIds, groupScoped: isGroupScoped(kind, rootId) };
+}
+
+/**
+ * Fold a second hit for the same document into the first.
+ *
+ * The two passes produce incomparable scores (BM25 over the local index vs. the
+ * provider's own ordering), so this file never re-ranks across sources — it keeps
+ * the first-seen position, takes the **higher** score, and lets the later hit fill
+ * in fields the earlier one did not have. Metadata arrives first on purpose: it is
+ * the pass that carries `citationId` and `evidenceState`, which a body hit cannot.
+ */
+function mergeHit(existing, incoming) {
+  if (incoming.score > existing.score) existing.score = incoming.score;
+  for (const [key, value] of Object.entries(incoming)) {
+    if (existing[key] === undefined) existing[key] = value;
+  }
+}
+
+/**
+ * Root ids from the metadata pass, bounded, de-duplicated, and **scoped**.
+ *
+ * A root id names a space (`group-disk-<groupId>`), so an unauthorized space must
+ * not get to name itself in a result either: it is the same disclosure as a file
+ * name, one level up. Roots this file cannot parse are kept only when they are not
+ * group-scoped, which is the same fail-closed rule the hits follow.
+ */
+function rootsOf(raw, scope) {
+  if (!Array.isArray(raw)) return undefined;
+  const roots = [];
+  for (const entry of raw) {
+    const value = typeof entry === 'string' ? entry : entry?.rootId;
+    const rootId = textOf(value, 256);
+    if (rootId === undefined || roots.includes(rootId)) continue;
+    const groupId = groupIdFromRootId(rootId);
+    if (groupId === undefined) {
+      if (rootId.startsWith('group-')) continue; // unprovable scope is not authorized scope
+    } else if (!scope.has(groupId)) continue;
+    roots.push(rootId);
+    if (roots.length >= ROOTS_MAX) break;
+  }
+  return roots.length > 0 ? Object.freeze(roots) : undefined;
+}
+
+/**
+ * Coverage of the answer as a whole.
+ *
+ * `true` is only ever *repeated*, never invented, and it has two vetoes:
+ *
+ * 1. **A group root was covered.** The group-space endpoints have no completeness
+ *    cursor (`recordCount`/`pageCount` describe one folder's page), so a fully
+ *    walked space is still `'unknown'` — the verdict `scanGroupDiskRoot` already
+ *    reaches internally (DESIGN §9: "群空间遍历完 → coverage.complete='unknown'").
+ *    This is a guard, not a re-derivation: a caller that optimistically upgraded
+ *    the value cannot make this file agree with it.
+ * 2. **The body pass failed.** Losing the local index narrows recall; claiming
+ *    complete while a corpus was never consulted would be the same lie in the
+ *    other direction.
+ */
+function coverageOf(rawCoverage, roots, bodyIndex) {
+  const source = isObjectLike(rawCoverage) ? rawCoverage : {};
+  let complete = source.complete;
+  if (!KB_COVERAGE_VALUES.includes(complete)) complete = 'unknown';
+  if (complete === true) {
+    const coveredGroupRoot = Array.isArray(roots)
+      && roots.some((rootId) => typeof rootId === 'string' && rootId.startsWith('group-'));
+    if (coveredGroupRoot || bodyIndex?.ok !== true) complete = 'unknown';
+  }
+  const coverage = { complete };
+  if (Number.isSafeInteger(source.scannedCount) && source.scannedCount >= 0) {
+    coverage.scannedCount = source.scannedCount;
+  }
+  return coverage;
+}
+
+/**
+ * Build `kb_search`.
+ *
+ * @param {object} options
+ * @param {(input: {query: string, rootIds?: string[], limit: number, maxDepth?: number, maxItemsPerRoot?: number}) => Promise<object>} options.searchKnowledge
+ *   the metadata pass (a thin wrapper over `knowledge.search`); must resolve to
+ *   `{ hits, coverage, roots }`. The scan controls are forwarded, not applied: the
+ *   pass that owns the walk owns the clamp.
+ * @param {(input: {rootIds?: string[], query: string, limit: number}) => Promise<object[]>} options.readIndex
+ *   the local full-text pass (`index-store.mjs` `search`); resolves to
+ *   `[{ documentId, revision, title, path, score }]`.
+ * @param {() => string[]} options.authorizedGroupIds
+ *   the *current* grant whitelist. Read on every call, never cached: revoking a
+ *   space must take effect on the next search, not on the next restart.
+ * @param {() => number} [options.now]
+ * @returns {(args: object) => Promise<object>}
+ *   Accepts `{ query, rootIds?, limit?, maxDepth?, maxItemsPerRoot?, strictFreshness? }`
+ *   — exactly the parameters `./tools.mjs` publishes for `kb_search`.
+ * @throws {@link KbToolImplError} `NO_EVIDENCE` when nothing survives filtering.
+ */
+export function createKbSearch({ searchKnowledge, readIndex, authorizedGroupIds, now = Date.now } = {}) {
+  assertFunction(searchKnowledge, 'searchKnowledge');
+  assertFunction(readIndex, 'readIndex');
+  assertFunction(authorizedGroupIds, 'authorizedGroupIds');
+  assertFunction(now, 'now');
+
+  return async function kbSearch(args = {}) {
+    if (!isObjectLike(args)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'arguments-not-an-object');
+    const query = queryOf(args.query);
+    const rootIds = rootIdsOf(args.rootIds);
+    const limit = limitOf(args.limit);
+    const scanControls = scanControlsOf(args);
+    const strictFreshness = strictFreshnessOf(args.strictFreshness);
+    // Read before the first request: a search that cannot judge its own results
+    // must not make them in the first place.
+    const scope = readScope(authorizedGroupIds);
+
+    const metadata = await searchKnowledge({ query, rootIds, limit, ...scanControls });
+    if (!isObjectLike(metadata) || !Array.isArray(metadata.hits)) {
+      throw new KbToolImplError(KB_UPSTREAM_INVALID, 'search-knowledge-envelope');
+    }
+
+    /** @type {Map<string, object>} insertion order == result order */
+    const byDocumentId = new Map();
+
+    function admit(raw, source) {
+      const normalized = normalizeHit(raw);
+      if (normalized === null) return;
+      if (!scopeIdsAllow(normalized.scopeIds, scope, normalized.groupScoped)) return;
+      // Dropped before it can be counted, merged or ranked: "not proven fresh" and
+      // "stale" are the same answer to `strictFreshness: true`.
+      if (strictFreshness && normalized.hit.evidenceState !== 'fresh') return;
+      normalized.hit.source = source;
+      const existing = byDocumentId.get(normalized.hit.documentId);
+      if (existing === undefined) {
+        byDocumentId.set(normalized.hit.documentId, normalized.hit);
+        return;
+      }
+      mergeHit(existing, normalized.hit);
+      if (existing.source !== source) existing.source = 'metadata';
+    }
+
+    for (const raw of metadata.hits) admit(raw, 'metadata');
+
+    let bodyIndex;
+    try {
+      const bodyHits = await readIndex({ rootIds, query, limit });
+      if (!Array.isArray(bodyHits)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'read-index-return');
+      for (const raw of bodyHits) admit(raw, 'body');
+      bodyIndex = Object.freeze({ ok: true, hits: bodyHits.length });
+    } catch (error) {
+      // The index is an accelerator over a mirror, not the source of truth: losing
+      // it narrows recall, so the answer is still served and the loss is reported.
+      // `coverageOf` downgrades completeness for exactly this case.
+      bodyIndex = Object.freeze({ ok: false, code: codeOf(error) });
+    }
+
+    const roots = rootsOf(metadata.roots, scope);
+    const coverage = coverageOf(metadata.coverage, roots, bodyIndex);
+    const matched = [...byDocumentId.values()];
+    // Cut *after* filtering: an unauthorized or duplicated hit must not consume one
+    // of the slots the caller asked for.
+    const hits = matched.slice(0, limit);
+    const truncated = matched.length > hits.length;
+
+    if (hits.length === 0) {
+      throw noEvidence({ coverage, scannedCount: coverage.scannedCount ?? null });
+    }
+
+    return deepFreeze({
+      query,
+      limit,
+      rootIds,
+      observedAt: now(),
+      hits,
+      truncated,
+      coverage,
+      roots,
+      bodyIndex,
+    });
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* kb_read                                                                     */
+/* -------------------------------------------------------------------------- */
+
+/** A stable link, or nothing — a signed address must never leave this file. */
+const SIGNED_PARAMETER = /(?:^|[?&])(?:sign|signature|sig|se|sv|sp|sk|token|auth|authorization|expires|expiry|credential|sas|policy|q-signature|q-ak|q-sign-time|q-key-time|ossaccesskeyid|x-cos-signature|x-cos-security-token|x-amz-[a-z-]+)=/iu;
+const OBJECT_STORAGE_HOST = /(?:^|\.)(?:myqcloud\.com|aliyuncs\.com|amazonaws\.com|core\.windows\.net|storage\.googleapis\.com)$/iu;
+const OBJECT_STORAGE_LABEL = /^(?:cos|oss|obs|s3)(?:[-.][a-z0-9-]+)*$/iu;
+const LINK_BASE_ORIGIN = 'http://localhost';
+
+/**
+ * Screen a link before it becomes a field of a result.
+ *
+ * DESIGN §7.5/§10 item 2: the only address a session may hold is the
+ * auth-required `citationId` route; a cloud download address is a short-lived
+ * signed URL and must never reach a prompt, a log or a response. The caller hands
+ * a stable link in, so this is defence in depth rather than the primary control —
+ * a hostile or careless collaborator cannot turn `kb_read` into a URL leak.
+ *
+ * @returns {{url: string}|{linkWithheld: string}}
+ */
+function stableLinkOf(value) {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== 'string') return { linkWithheld: 'not-a-link' };
+  const link = value.trim();
+  if (!link) return { linkWithheld: 'not-a-link' };
+  if (link.length > LINK_MAX_CHARS || CONTROL_CHARACTER.test(link)) return { linkWithheld: 'not-a-link' };
+  let parsed;
+  try {
+    // A relative path is a legitimate (and preferred) stable link form.
+    parsed = new URL(link, LINK_BASE_ORIGIN);
+  } catch {
+    return { linkWithheld: 'not-a-link' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { linkWithheld: 'not-a-link' };
+  if (SIGNED_PARAMETER.test(parsed.search)) return { linkWithheld: 'signed-url' };
+  const host = parsed.hostname.toLowerCase();
+  if (OBJECT_STORAGE_HOST.test(host)) return { linkWithheld: 'signed-url' };
+  if (OBJECT_STORAGE_LABEL.test(host.split('.')[0] ?? '')) return { linkWithheld: 'signed-url' };
+  return { url: link };
+}
+
+function citationIdOf(value) {
+  if (typeof value !== 'string') throw new KbToolImplError(KB_INVALID_ARGUMENT, 'citationId-not-a-string');
+  const text = value.trim();
+  if (!text) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'citationId-empty');
+  if (text.length > CITATION_ID_MAX_CHARS) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'citationId-too-long');
+  if (text !== value) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'citationId-surrounding-whitespace');
+  if (CONTROL_CHARACTER.test(text)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'citationId-control-character');
+  return text;
+}
+
+function maxCharsOf(value) {
+  if (value === undefined || value === null) return KB_READ_DEFAULT_MAX_CHARS;
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new KbToolImplError(KB_INVALID_ARGUMENT, 'maxChars-not-a-positive-integer');
+  }
+  // A hard top, not an error: DESIGN §8 fixes the ceiling, and a caller asking for
+  // more is asking for a bound this plugin will not break.
+  return Math.min(value, KB_READ_MAX_CHARS);
+}
+
+/** The citation's revision, allowlisted — the same three fields minter accepts. */
+function revisionOf(payloadRevision, fresh) {
+  const source = isObjectLike(fresh) ? fresh : payloadRevision;
+  if (!isObjectLike(source)) return undefined;
+  const revision = {};
+  const md5 = textOf(source.md5, 128);
+  if (md5 !== undefined) revision.md5 = md5;
+  if (Number.isSafeInteger(source.version) && source.version >= 0) revision.version = source.version;
+  else {
+    const version = textOf(source.version, 128);
+    if (version !== undefined) revision.version = version;
+  }
+  if (Number.isSafeInteger(source.parserVersion) && source.parserVersion >= 0) {
+    revision.parserVersion = source.parserVersion;
+  }
+  return Object.keys(revision).length > 0 ? revision : undefined;
+}
+
+/**
+ * Build `kb_read`.
+ *
+ * Order is the contract, and it is **cheap-and-local before remote**:
+ *
+ * 1. `decode` — format, then signature, then expiry (owned by `citation.mjs`). Its
+ *    code is passed through untouched, so a caller never learns *why* a token
+ *    failed beyond the stable code it already owns.
+ * 2. `parserVersion` — required here even though minting makes it optional
+ *    (DESIGN §7.4 step 1). Missing → `CITATION_MISSING_PARSER_VERSION`.
+ * 3. `verdict` — the authorization re-check (grant, account epoch, root ancestry).
+ *    Its code is passed through (`SCOPE_NOT_GRANTED`, `GRANT_ACCOUNT_CHANGED`, …).
+ * 4. `readKnowledge` — and only now, so a citation this file already knows it must
+ *    refuse never causes a download, a decryption, or a provider call.
+ *
+ * Step 2 cannot leak anything an attacker does not already hold: the token verified
+ * in step 1, so it is one of ours, and the caller is the party that presented it.
+ *
+ * @param {object} options
+ * @param {(input: {citationId: string, payload: object, documentId: string, revision: object}) => Promise<object>} options.readKnowledge
+ *   the body fetch; resolves to `{ text, title, path, revision, url }`.
+ * @param {(input: {token: string, now: () => number, secret?: string}) => object} options.decode
+ *   `decodeCitation` itself, or a wrapper that supplies the secret. Called with an
+ *   object (never a bare string) and with the **clock function**, because
+ *   `decodeCitation` takes `now` as a function — "expired" is decided against the
+ *   time the decode runs, not against a timestamp captured earlier.
+ * @param {(input: {payload: object, now: number}) => Promise<object>} options.verdict
+ *   the authorization re-check; resolves to `{ ok: true }` or `{ ok: false, code }`.
+ * @param {() => number} [options.now]
+ * @param {string} [options.secret] the citation secret, forwarded to `decode` when
+ *   `decode` is the raw `decodeCitation`; omit when `decode` is already bound.
+ * @returns {(args: object) => Promise<object>}
+ */
+export function createKbRead({
+  readKnowledge, decode, verdict, now = Date.now, secret,
+} = {}) {
+  assertFunction(readKnowledge, 'readKnowledge');
+  assertFunction(decode, 'decode');
+  assertFunction(verdict, 'verdict');
+  assertFunction(now, 'now');
+  if (secret !== undefined && typeof secret !== 'string') {
+    throw new TypeError('kb tool impl requires secret to be a string when given');
+  }
+
+  return async function kbRead(args = {}) {
+    if (!isObjectLike(args)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'arguments-not-an-object');
+    const citationId = citationIdOf(args.citationId);
+    const maxChars = maxCharsOf(args.maxChars);
+
+    // 1. decode — format → signature → expiry, in that order, inside citation.mjs.
+    //    The clock itself is forwarded: `decodeCitation` validates it (`clockOf`),
+    //    so a bad clock fails loudly there instead of silently clamping a TTL here.
+    const decoded = await decode({ token: citationId, now, ...(secret === undefined ? {} : { secret }) });
+    if (!isObjectLike(decoded)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'decode-return');
+    if (decoded.ok !== true) {
+      throw new KbToolImplError(codeOf(decoded, 'CITATION_MALFORMED'), textOf(decoded.reason, 128));
+    }
+    const payload = decoded.payload;
+    if (!isObjectLike(payload)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'decode-payload');
+
+    // 2. fail-closed on the parser version — before any authorization call, before
+    //    any fetch. A token that cannot say which parser produced its body is not
+    //    evidence about the current text.
+    const parserVersion = payload.revision?.parserVersion;
+    if (!Number.isSafeInteger(parserVersion) || parserVersion < 0) {
+      throw new KbToolImplError(CITATION_MISSING_PARSER_VERSION, 'revision-parser-version-missing');
+    }
+
+    // 3. the authorization re-check, on every call (DESIGN §10 item 3).
+    const checked = await verdict({ payload, now: now() });
+    if (!isObjectLike(checked)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'verdict-return');
+    if (checked.ok !== true) {
+      throw new KbToolImplError(codeOf(checked, 'SCOPE_NOT_GRANTED'), textOf(checked.reason, 128));
+    }
+
+    // 4. only now may anything be fetched.
+    const body = await readKnowledge({
+      citationId,
+      payload,
+      documentId: payload.documentId,
+      revision: payload.revision,
+    });
+    if (!isObjectLike(body)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'read-knowledge-return');
+
+    const text = typeof body.text === 'string' ? body.text : '';
+    if (text.length === 0) throw new KbToolImplError(KB_READ_EMPTY, 'body-without-text');
+
+    const truncated = text.length > maxChars;
+    const result = {
+      citationId,
+      documentId: payload.documentId,
+      observedAt: now(),
+      // The full length is reported so a truncated answer is legible as truncated
+      // rather than as a short document (DESIGN §8).
+      textLength: text.length,
+      maxChars,
+      truncated,
+      text: truncated ? text.slice(0, maxChars) : text,
+      ...stableLinkOf(body.url),
+    };
+    const title = textOf(body.title, TITLE_MAX_CHARS);
+    if (title !== undefined) result.title = title;
+    const path = textOf(body.path, PATH_MAX_CHARS);
+    if (path !== undefined) result.path = path;
+    const revision = revisionOf(payload.revision, body.revision);
+    if (revision !== undefined) result.revision = revision;
+
+    return deepFreeze(result);
+  };
+}

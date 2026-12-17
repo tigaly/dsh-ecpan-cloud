@@ -1,0 +1,296 @@
+import { knowledgeRootsFromGrant } from './cloud/knowledge.mjs';
+import { createEcpanCloudManagement } from './cloud/management.mjs';
+import { ERROR_CODE_VALUES } from './contract/index.mjs';
+import { readKbEnabled } from './kb/state.mjs';
+
+const REMOTE_METHOD_DESCRIPTOR = '@deepseek-ai/dsh-typert-protocol/remote-methods';
+
+/** Browser-callable methods. All other cloud methods stay Host-only. */
+export const ECPAN_CLOUD_REMOTE_METHODS = Object.freeze([
+  'status',
+  'kbStatus',
+  'account',
+  'settingsGet',
+  'settingsSet',
+  'grantsList',
+  'grantsCreate',
+  'grantsUpdate',
+  'grantsRevoke',
+  'grantsConfirm',
+  'groupsSearch',
+  'groupsResolve',
+]);
+
+function marker() {
+  return Object.freeze({
+    version: 1,
+    methods: Object.freeze(ECPAN_CLOUD_REMOTE_METHODS.map((method) => Object.freeze({
+      method,
+      invocation: Object.freeze({ kind: 'direct' }),
+    }))),
+  });
+}
+
+/**
+ * The one degraded reading of the knowledge switch.
+ *
+ * Returned instead of throwing whenever the switch cannot be read at all — no
+ * registered projection, no Session behind the Agent, or an unreadable state
+ * row. The pill (`../client/kb-toggle.mjs`) already renders exactly this as
+ * "unknown + disabled", so a caller that cannot be told the truth is told
+ * "unknown" and keeps a working UI. Throwing would turn one unready Session into
+ * a blank panel, and would push the browser to invent a switch position it never
+ * observed, which is the failure mode this whole design exists to prevent.
+ */
+const KB_STATUS_UNREADY = Object.freeze({
+  enabled: false,
+  durability: 'unconfirmed',
+  pending: false,
+  roots: 0,
+  unready: true,
+});
+
+function isObjectLike(value) {
+  return value !== null && typeof value === 'object';
+}
+
+/**
+ * Resolve the projection handle from its configured source.
+ *
+ * `options.kb.projectionHandle` is either the handle returned by
+ * `ctx.sessionProjections.register()` or a zero-argument getter. The getter
+ * exists because the projection is registered by the `/kb` installer, which this
+ * package's install does not own yet: the Remote is constructed first, so a
+ * caller that registers the projection later hands over a getter and the call
+ * site reads it lazily. A getter that throws, or that has not seen the
+ * registration yet, is the same "no handle" answer as never being given one.
+ */
+function projectionHandleOf(source) {
+  try {
+    const value = typeof source === 'function' ? source() : source;
+    return isObjectLike(value) && typeof value.stateOf === 'function' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The Session whose log decides the switch value.
+ *
+ * The first branch is the only one the wire ever reaches: a Host parameter
+ * literally named `agent` is a Typert *lookup* parameter (the kernel registers
+ * `ctx.typert.lookups` key `agent`, parameter `agent`, wire `agentId`, resolved
+ * by `ctx.agents.get(sessionId)`), so the Gateway hands the method a live Agent
+ * and `agent.session` is its Session. Reading it is guarded because a released
+ * Agent throws from that accessor.
+ *
+ * The second branch serves an in-process caller that names an Agent by id (or
+ * hands over the Session itself); it is a lookup only, never a second authority:
+ * the value still comes from the Agent that registry owns.
+ */
+function sessionOf(agent, agentResolver) {
+  try {
+    if (isObjectLike(agent?.session)) return agent.session;
+  } catch {
+    // A disposed Agent cannot be read; fall through to the id lookup.
+  }
+  if (typeof agentResolver !== 'function') return undefined;
+  try {
+    const id = typeof agent === 'string' ? agent : agent?.id;
+    if (typeof id !== 'string' || id === '') return undefined;
+    const resolved = agentResolver(id);
+    return isObjectLike(resolved?.session) ? resolved.session : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * How many knowledge roots the Grants currently authorize.
+ *
+ * Best effort by contract: `roots` is decoration on the pill, so an unreadable
+ * or half-loaded Grant store degrades to `0` instead of failing a read that the
+ * switch itself can still answer. Only enabled Grants carrying `knowledge.read`
+ * count, and the same root appearing in two Grants is one root.
+ */
+function countAuthorizedRoots(grants) {
+  try {
+    const listed = typeof grants?.list === 'function' ? grants.list() : grants;
+    if (!Array.isArray(listed)) return 0;
+    const roots = new Set();
+    for (const grant of listed) {
+      if (!isObjectLike(grant) || grant.enabled === false) continue;
+      for (const root of knowledgeRootsFromGrant(grant)) roots.add(root.rootId);
+    }
+    return roots.size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Build the read face behind the `kbStatus` Remote method.
+ *
+ * Everything is injected and synchronous: no Cordis context, no clock, no
+ * filesystem, so the four branches (on, off, pending, unready) are exercised
+ * with fakes. The switch value itself is never cached here — `readKbEnabled` is
+ * the only authority, which keeps the pill and the `kb_*` tool gate reading the
+ * same Session projection.
+ *
+ * @param {object} options
+ * @param {object|(() => object)} [options.projectionHandle] the registered unit,
+ *   or a getter for a Host that registers it after this Remote is constructed.
+ * @param {{ list?: () => object[] }} [options.grants] the Grant facade
+ *   (`service.grants`); its `list()` feeds `roots`.
+ * @param {(agentId: string) => object|undefined} [options.agentResolver]
+ *   optional id → Agent lookup for an in-process caller.
+ * @returns {(agent: object|string) => Readonly<object>} the total read: it never
+ *   throws, and answers {@link KB_STATUS_UNREADY} when the switch is unreadable.
+ */
+export function createKbStatusReader({ projectionHandle, grants, agentResolver } = {}) {
+  return function readKbStatus(agent) {
+    const handle = projectionHandleOf(projectionHandle);
+    if (handle === undefined) return KB_STATUS_UNREADY;
+    const session = sessionOf(agent, agentResolver);
+    if (session === undefined) return KB_STATUS_UNREADY;
+    let status;
+    try {
+      status = readKbEnabled({ session, projectionHandle: handle });
+    } catch {
+      // A Session this unit never projected, or a corrupted fold: "unknown" is
+      // the only honest reading, and it must not become an RPC failure.
+      return KB_STATUS_UNREADY;
+    }
+    return Object.freeze({
+      enabled: status.enabled === true,
+      durability: status.durability === 'confirmed' ? 'confirmed' : 'unconfirmed',
+      pending: status.pending === true,
+      roots: countAuthorizedRoots(grants),
+    });
+  };
+}
+
+/**
+ * Publish the complete Host service, with a small management surface marked for
+ * Remote. If the optional protocol peer is absent the caller publishes the plain
+ * service instead, so all non-UI cloud consumers continue to work.
+ */
+export async function provideEcpanCloudRemote(ctx, service, options = {}) {
+  const { RemoteError, TypertRemoteService } = await import('@deepseek-ai/dsh-typert-protocol');
+  if (typeof TypertRemoteService !== 'function') return null;
+
+  const kb = options.kb && typeof options.kb === 'object' ? options.kb : {};
+  // `ctx.agents.get(sessionId)` is the kernel registry that owns live Agents. It
+  // is read lazily, by name and without `inject`, so a Host that never loads that
+  // service still answers every other Remote method; a host that cannot answer is
+  // the same "no Agent" branch as an unknown id.
+  const resolveAgentById = (agentId) => {
+    try {
+      return typeof ctx.get === 'function' ? ctx.get('agents')?.get?.(agentId) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const readKbStatus = createKbStatusReader({
+    projectionHandle: kb.projectionHandle,
+    grants: service?.grants,
+    agentResolver: resolveAgentById,
+  });
+
+  class EcpanCloudController extends TypertRemoteService {
+    constructor(host, facade) {
+      super(host, 'ecpanCloud');
+      this.facade = facade;
+      this.management = createEcpanCloudManagement(facade);
+      // Preserve every existing Host consumer. Only the listed prototype methods
+      // carry Remote markers; the facades below are not browser-callable merely
+      // because they are properties of this service.
+      this.contractVersion = facade.contractVersion;
+      this.drive = facade.drive;
+      this.groups = facade.groups;
+      this.knowledge = facade.knowledge;
+      this.contacts = facade.contacts;
+      this.collaboration = facade.collaboration;
+      this.wps = facade.wps;
+      this.artifacts = facade.artifacts;
+      this.settings = facade.settings;
+      this.grants = facade.grants;
+      this._internals = facade._internals;
+    }
+
+    describe() { return this.facade.describe(); }
+    capabilities(call) { return this.facade.capabilities(call); }
+    capabilityReport() { return this.facade.capabilityReport(); }
+    close() { return this.facade.close(); }
+
+    translateError(error, remote) {
+      if (!remote || error?.isDSHRemoteError === true || !ERROR_CODE_VALUES.includes(error?.code)) return error;
+      // Connection preserves RemoteError but folds an ordinary CloudError into
+      // gateway/internal. Convert only in the Gateway-derived invocation so the
+      // original Host API keeps throwing its original CloudError class.
+      return new RemoteError(error.code, error.message, {
+        ...(error.reason === undefined ? {} : { reason: error.reason }),
+        ...(error.providerCode === undefined ? {} : { providerCode: error.providerCode }),
+      }, { cause: error });
+    }
+
+    invoke(operation) {
+      const remote = this.ctx.invocation !== undefined;
+      try {
+        const result = operation();
+        if (result !== null && typeof result === 'object' && typeof result.then === 'function') {
+          return Promise.resolve(result).catch((error) => { throw this.translateError(error, remote); });
+        }
+        return result;
+      } catch (error) {
+        throw this.translateError(error, remote);
+      }
+    }
+
+    status() { return this.invoke(() => this.management.status()); }
+
+    /**
+     * The `/kb` switch of one Session, as the pill renders it.
+     *
+     * The parameter name is the wire contract: the Gateway derives a source-mode
+     * descriptor from this signature, matches `agent` against the kernel's
+     * `agent` lookup, and resolves the wire field `agentId` to a live Agent
+     * before the call arrives. `roots` is the best-effort Grant count, and an
+     * unreadable switch is `unready` rather than a thrown error.
+     */
+    kbStatus(agent) { return this.invoke(() => readKbStatus(agent)); }
+
+    account(providerId) {
+      // Preserve the original Host call `account({})` for a single connected
+      // provider. Browser calls use the explicit string declared by Remote.
+      if (providerId === undefined || (providerId && typeof providerId === 'object' && providerId.providerId === undefined)) {
+        return this.invoke(() => this.facade.account(providerId ?? {}));
+      }
+      const selected = typeof providerId === 'string' ? providerId : providerId?.providerId;
+      return this.invoke(() => this.management.account(selected));
+    }
+    settingsGet(providerId) { return this.invoke(() => this.management.settingsGet(providerId)); }
+    settingsSet(providerId, config) { return this.invoke(() => this.management.settingsSet(providerId, config)); }
+    grantsList(providerId) { return this.invoke(() => this.management.grantsList(providerId)); }
+    grantsCreate(providerId, draft) { return this.invoke(() => this.management.grantsCreate(providerId, draft)); }
+    grantsUpdate(providerId, grantId, patch, expectedRevision) {
+      return this.invoke(() => this.management.grantsUpdate(providerId, grantId, patch, expectedRevision));
+    }
+    grantsRevoke(providerId, grantId, expectedRevision) {
+      return this.invoke(() => this.management.grantsRevoke(providerId, grantId, expectedRevision));
+    }
+    grantsConfirm(providerId, grantId, expectedRevision, allowProviderMapping) {
+      return this.invoke(() => this.management.grantsConfirm(providerId, grantId, expectedRevision, allowProviderMapping));
+    }
+    groupsSearch(providerId, keyword) { return this.invoke(() => this.management.groupsSearch(providerId, keyword)); }
+    groupsResolve(providerId, groupIds) { return this.invoke(() => this.management.groupsResolve(providerId, groupIds)); }
+  }
+
+  Object.defineProperty(EcpanCloudController.prototype, REMOTE_METHOD_DESCRIPTOR, {
+    configurable: true,
+    value: marker(),
+  });
+  return new EcpanCloudController(ctx, service);
+}
+
+export { createEcpanCloudManagement } from './cloud/management.mjs';

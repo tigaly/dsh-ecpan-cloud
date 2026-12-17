@@ -1,0 +1,238 @@
+import { z } from 'zod';
+import { createTypertRemoteInfo } from '@deepseek-ai/dsh-typert-protocol/remote-info';
+
+export const ECPAN_CLOUD_REMOTE_PACKAGE = '@tigaly/dsh-ecpan-cloud';
+export const ECPAN_CLOUD_NAMESPACE = 'ecpanCloud';
+
+const PROVIDER = () => z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:@-]+$/u);
+const GRANT_ID = () => z.string().min(1).max(512);
+const REVISION = () => z.number().int().nonnegative().optional();
+const RESOURCE = () => z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('drive-root'), parentId: z.string(), recursive: z.boolean() }),
+  z.object({ kind: z.literal('group-space'), groupId: z.string(), dirId: z.string() }),
+  // `group-disk` is a cloud-disk group space and is mirrored from the Host contract
+  // field for field (`src/cloud/grants.mjs`): 1–32 digit space id, optional
+  // `dirId` (absent = space root, never `''`), and `diskType` as the literal 2 —
+  // not `z.number()`, because 1 is the personal drive and a widened codec is exactly
+  // how a Grant for one data plane would start reading as a Grant for another.
+  z.object({
+    kind: z.literal('group-disk'),
+    groupId: z.string().regex(/^[0-9]{1,32}$/u),
+    dirId: z.string().min(1).optional(),
+    diskType: z.literal(2),
+  }),
+  z.object({ kind: z.literal('conversation'), conversationId: z.string() }),
+  z.object({ kind: z.literal('delivery-target'), targetId: z.string() }),
+]);
+const CONFIG = () => z.object({
+  providerId: z.string().optional(),
+  enabled: z.boolean(),
+  domains: z.object({
+    drive: z.boolean(), groups: z.boolean(), collaboration: z.boolean(), knowledge: z.boolean(),
+  }),
+  personal: z.object({ mode: z.literal('directOnly') }),
+  groups: z.object({ authorizedGroupIds: z.array(z.string()) }),
+});
+const GRANT = () => z.object({
+  grantId: z.string(), callerId: z.string(), providerId: z.string(), botId: z.string(),
+  cloudSubject: z.string().nullable(), accountEpoch: z.number().int().positive(),
+  scopes: z.array(z.string()), resources: z.array(RESOURCE()), revision: z.number().int().nonnegative(),
+  expiresAt: z.string().nullable(), notBefore: z.string().nullable(), enabled: z.boolean(),
+  migrationState: z.string().nullable(),
+});
+const ACCOUNT_ERROR = () => z.object({ code: z.string(), reason: z.string().nullable() }).nullable();
+const ACCOUNT = () => z.object({
+  providerId: z.string(), botId: z.string(), cloudSubject: z.string().nullable(),
+  displayName: z.string().nullable(), mobile: z.string().nullable(),
+  accountEpoch: z.number().int().positive().nullable(), accountGeneration: z.number().int().positive().nullable(),
+  connectionGeneration: z.number().int().nonnegative().nullable().optional(),
+  ready: z.boolean(), error: ACCOUNT_ERROR(),
+});
+const SNAPSHOT = () => z.object({
+  providerId: z.string(), config: CONFIG(), grants: z.array(GRANT()), account: ACCOUNT(),
+});
+const STATUS = () => z.object({
+  contractVersion: z.number(), available: z.boolean(), reason: z.string().nullable().optional(),
+  connection: z.object({
+    count: z.number(), ready: z.number(),
+    bots: z.array(z.object({
+      providerId: z.string(), ready: z.boolean(), connectionState: z.string().nullable(),
+    })),
+  }),
+  transport: z.object({ available: z.boolean() }),
+  providers: z.array(z.object({ providerId: z.string(), connected: z.boolean(), ready: z.boolean() })),
+}).passthrough();
+const GRANT_DRAFT = () => z.object({
+  callerId: z.string(), scopes: z.array(z.string()), resources: z.array(RESOURCE()),
+  expiresAt: z.string().nullable().optional(), expiry: z.string().nullable().optional(),
+  notBefore: z.string().nullable().optional(), enabled: z.boolean().optional(),
+}).strict();
+const GRANT_PATCH = () => z.object({
+  scopes: z.array(z.string()).optional(), resources: z.array(RESOURCE()).optional(),
+  expiresAt: z.string().nullable().optional(), expiry: z.string().nullable().optional(),
+  notBefore: z.string().nullable().optional(), enabled: z.boolean().optional(),
+}).strict();
+const GROUP = () => z.object({
+  userId: z.string(), groupId: z.string(), kind: z.literal('group'),
+  name: z.string().nullable(), memberCount: z.number().int().nullable(),
+  label: z.string(), base: z.string(), deptName: z.string().nullable(),
+});
+const GROUP_SEARCH = () => z.object({ items: z.array(GROUP()), hasMore: z.boolean() });
+const CONFIRM_RESULT = () => z.object({
+  grant: GRANT(),
+  providerMapping: z.object({ from: z.string(), to: z.string() }).nullable(),
+});
+
+// The wire field of the kernel's `agent` lookup is `agentId`, and its value is a
+// Session id (`@deepseek-ai/dsh-agent#Agent`, wire
+// `@deepseek-ai/dsh-session/types#SessionId`). It stays a bounded non-empty
+// string here: the Host resolves it, and a Client that guessed at the id's shape
+// would refuse a Session the Host would have accepted.
+const AGENT_ID = () => z.string().min(1).max(512);
+// `unready` is only present on the degraded reading (no projection handle, no
+// Session, unreadable state). It is not a failure: the pill renders it as
+// "unknown + disabled" instead of inventing a switch position.
+const KB_STATUS = () => z.object({
+  enabled: z.boolean(),
+  durability: z.enum(['confirmed', 'unconfirmed']),
+  pending: z.boolean(),
+  roots: z.number().int().nonnegative(),
+  unready: z.boolean().optional(),
+});
+
+function codec(create, { jsonSchema, jsonSchemaError, description } = {}) {
+  return {
+    mode: 'strict',
+    typeSymbol: `${ECPAN_CLOUD_REMOTE_PACKAGE}#remote`,
+    create,
+    ...(description === undefined ? {} : { description }),
+    ...(jsonSchema === undefined ? {} : { jsonSchema }),
+    ...(jsonSchemaError === undefined ? {} : { jsonSchemaError }),
+  };
+}
+
+function parameter(name, description, create, projection = {}) {
+  return { name, description, source: 'json', codec: codec(create, projection), strictCodec: codec(create, projection) };
+}
+
+/**
+ * A parameter the Host resolves through a Typert lookup instead of taking the
+ * value as JSON.
+ *
+ * `kbStatus(agent)` is such a method: the Host signature names the parameter
+ * `agent`, the kernel lookup `agent` carries it on the wire field `agentId`, and
+ * the Gateway turns that identity into a live Agent before the Host method runs.
+ * Declaring `wire: 'agentId'` here is what makes the browser call and the Host
+ * descriptor agree; a parameter named only `agent` would be rejected as an
+ * unexpected argument.
+ */
+function lookupParameter(name, wire, lookup, description, create, projection = {}) {
+  return {
+    name,
+    wire,
+    source: 'lookup',
+    lookup,
+    description,
+    codec: codec(create, projection),
+    strictCodec: codec(create, projection),
+  };
+}
+
+const schemaLimit = 'typert tool schema: structured cloud administration payloads are validated by their Remote codecs and again by the Host';
+const methods = {
+  status: {
+    description: '连接、传输与可管理 provider 的只读状态。',
+    parameters: [], result: STATUS,
+  },
+  kbStatus: {
+    description: '读取某会话的知识库开关（/kb）状态：是否开启、持久化是否确认、是否有切换在途，以及已授权知识根数。',
+    parameters: [lookupParameter('agent', 'agentId', 'agent', '目标会话的 Agent 标识（Session id）。', AGENT_ID)],
+    result: KB_STATUS,
+  },
+  account: {
+    description: '当前已连接的账号与登录代际。',
+    parameters: [parameter('providerId', '精确的 provider 标识。', PROVIDER, { jsonSchema: { type: 'string' } })],
+    result: ACCOUNT,
+  },
+  settingsGet: {
+    description: '读取指定 provider 的内容配置、账号状态与全部可审阅 Grant。',
+    parameters: [parameter('providerId', '精确的 provider 标识。', PROVIDER, { jsonSchema: { type: 'string' } })],
+    result: SNAPSHOT,
+  },
+  settingsSet: {
+    description: '在账号就绪后保存完整内容配置，返回最新快照。',
+    parameters: [
+      parameter('providerId', '精确的 provider 标识。', PROVIDER),
+      parameter('config', '完整云内容配置。', CONFIG),
+    ], result: SNAPSHOT,
+  },
+  grantsList: {
+    description: '读取 Grant 列表与当前账号快照。',
+    parameters: [parameter('providerId', '精确的 provider 标识。', PROVIDER)], result: SNAPSHOT,
+  },
+  grantsCreate: {
+    description: '创建默认停用的精确 Grant，身份只取当前连接。',
+    parameters: [
+      parameter('providerId', '精确的 provider 标识。', PROVIDER),
+      parameter('draft', 'Grant 草稿；不能携带身份字段。', GRANT_DRAFT),
+    ], result: GRANT,
+  },
+  grantsUpdate: {
+    description: '按白名单和 expectedRevision 更新 Grant。',
+    parameters: [
+      parameter('providerId', '精确的 provider 标识。', PROVIDER),
+      parameter('grantId', 'Grant 标识。', GRANT_ID),
+      parameter('patch', '只允许 scopes/resources/time/enabled。', GRANT_PATCH),
+      parameter('expectedRevision', '乐观并发修改次数。', REVISION),
+    ], result: GRANT,
+  },
+  grantsRevoke: {
+    description: '停用并撤权；账号离线时也允许。',
+    parameters: [
+      parameter('providerId', 'Grant 自身绑定的 provider。', PROVIDER),
+      parameter('grantId', 'Grant 标识。', GRANT_ID),
+      parameter('expectedRevision', '乐观并发修改次数。', REVISION),
+    ], result: GRANT,
+  },
+  grantsConfirm: {
+    description: '把旧 Grant 显式确认到当前账号；跨 provider 必须单独 opt-in。',
+    parameters: [
+      parameter('providerId', '当前 provider 标识。', PROVIDER),
+      parameter('grantId', 'Grant 标识。', GRANT_ID),
+      parameter('expectedRevision', '乐观并发修改次数。', REVISION),
+      parameter('allowProviderMapping', '是否显式允许旧 Grant 的 provider 映射。', () => z.boolean().optional()),
+    ], result: CONFIRM_RESULT,
+  },
+  groupsSearch: {
+    description: '通过当前共享 channel 搜索授权群。',
+    parameters: [
+      parameter('providerId', '当前 provider 标识。', PROVIDER),
+      parameter('keyword', '群名关键字。', () => z.string().min(1).max(200)),
+    ], result: GROUP_SEARCH,
+  },
+  groupsResolve: {
+    description: '解析已保存授权群的显示名。',
+    parameters: [
+      parameter('providerId', '当前 provider 标识。', PROVIDER),
+      parameter('groupIds', '最多 60 个精确群 ID。', () => z.array(z.string()).max(60)),
+    ], result: () => z.array(GROUP()),
+  },
+};
+
+const contributions = {};
+for (const [method, definition] of Object.entries(methods)) {
+  contributions[`${ECPAN_CLOUD_NAMESPACE}/${method}`] = {
+    service: ECPAN_CLOUD_NAMESPACE,
+    description: definition.description,
+    invocation: { kind: 'direct' },
+    parameters: definition.parameters,
+    result: codec(definition.result, { jsonSchemaError: schemaLimit }),
+  };
+}
+
+export const TYPERT_REMOTE = createTypertRemoteInfo({
+  package: ECPAN_CLOUD_REMOTE_PACKAGE,
+  methods: contributions,
+}, z);
+
+export default TYPERT_REMOTE;

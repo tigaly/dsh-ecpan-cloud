@@ -1,0 +1,35 @@
+{
+  "name": "@ecpan/cloud-core",
+  "version": "0.1.0",
+  "description": "Authorization, audit, idempotency, and secure-download primitives for ecpan cloud adapters",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./grant": "./src/grant.js",
+    "./context": "./src/context.js",
+    "./coverage": "./src/coverage.js",
+    "./disambiguation": "./src/disambiguation.js",
+    "./factories": "./src/factories.js",
+    "./audit": "./src/audit.js",
+    "./quota": "./src/quota.js",
+    "./idempotency": "./src/idempotency.js",
+    "./download": "./src/download.js",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@ecpan/cloud-contract": "0.1.0"
+  },
+  "license": "MIT",
+  "private": true
+}

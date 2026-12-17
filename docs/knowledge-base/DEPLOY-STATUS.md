@@ -23,3 +23,35 @@
 ## 已知缺口（不影响部署验证）
 - **R15**：`readIndex` 无生产供料 ⇒ 正文检索尚未接通，`kb_search` 只能按文件名/元数据命中
 - R10 `drive.info/parents` 仍把 actor 透传给 provider；R14 `MODEL_HIDDEN_FIELDS` 是黑名单应改白名单
+
+## 部署前置条件（2026-12-17 实测，必须写在最前面）
+
+**`kb_search` / `kb_read` 要真正能用，需要 `ecpanClient` 服务在位。** 现状与依赖链：
+
+```
+im                  ← 被更高优先层覆盖（agent preset），enable 后 application: "overridden"
+ └─ im-connector-safe   pending (waiting for: im)
+     └─ im-connector-ecpan  pending (waiting for: imConnector)
+         └─ ecpanClient     ← 本插件需要它
+```
+
+上游两个失败点（**不是本插件代码问题**）：
+- `im-core`：`TypeError: pathToRegexp is not a function`（声明依赖 `path-to-regexp ^8.3.0` + `path-to-regexp-typed ^8.0.0`，实际解析到不兼容的形状）
+- `im-markdown`：`pending (waiting for service: satori)`
+
+**本插件的降级契约（0.2.3 起）**：
+- 插件**总能加载**（`inject = []`），面板/药丸/卡片照常；
+- `kb_search`/`kb_read` **照常注册**，调用时返回具名 `ecpan-cloud-transport-unavailable`，
+  而不是让工具凭空消失——排查时能看到"缺什么"，而不是 `UNKNOWN_TOOL`；
+- 索引与检索逻辑照常，只是没有数据源。
+
+**结论**：要端到端可用，必须先修好 IM 链的依赖（属 DSH profile 侧），
+本插件不负责也不应该在代码里绕过它。
+
+## 两个必须知道的残余（来自独立复核）
+
+1. **模型可见字段是白名单，且是维护点**：`MODEL_VISIBLE_FIELDS`（`src/kb/tools-impl.mjs`）之外的字段
+   **默认不进模型文本**。将来新增合法答案字段时，**必须显式加进白名单**，否则会静默不显示。
+   方向是刻意选的（宁可少给模型看），但新人必须知道这一点。
+2. **`maxBytes` 是"读之前"的闸门**：可能超出预算最多 2 MiB（实测 1200 字节 vs 限额 900）。
+   需要硬上限的调用方要自行二次校验。

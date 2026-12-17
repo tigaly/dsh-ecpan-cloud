@@ -38,9 +38,15 @@ import {
 } from './cloud/transport-provider.mjs';
 import { TransportRegistry } from './cloud/transport.mjs';
 import { provideEcpanCloudRemote } from './remote.mjs';
+import { createKbProjection } from './kb/state.mjs';
+import { registerKbOpenRoute } from './kb/open-route.mjs';
 
 export const name = 'ecpan-cloud';
 export const inject = ['ecpanClient'];
+
+function isObjectLike(value) {
+  return value !== null && typeof value === 'object';
+}
 
 function readConfig(config) {
   const source = config && typeof config === 'object' ? config : {};
@@ -48,6 +54,19 @@ function readConfig(config) {
     dataDir: typeof source.dataDir === 'string' && source.dataDir.trim() ? source.dataDir.trim() : null,
     verifyIdentity: source.verifyIdentity !== false,
     watchConnection: source.watchConnection !== false,
+    // The citation key and the download allowlist are deployment facts, not
+    // defaults: the service mints and verifies citation tokens with the key
+    // (`cloud/service.mjs:402-408`), and a download may only reach a host this
+    // deployment names. Both are read here so one config feeds both wiring points.
+    citationSecret: typeof source.citationSecret === 'string' && source.citationSecret.length > 0
+      ? source.citationSecret : null,
+    citationDownloadHosts: Array.isArray(source.citationDownloadHosts)
+      ? Object.freeze(source.citationDownloadHosts
+        .filter((host) => typeof host === 'string' && host.trim())
+        .map((host) => host.trim()))
+      : null,
+    citationMaxBytes: Number.isSafeInteger(source.citationMaxBytes) && source.citationMaxBytes > 0
+      ? source.citationMaxBytes : null,
   };
 }
 
@@ -123,11 +142,60 @@ export async function installEcpanCloud(ctx, options = {}) {
     logger,
     verifyIdentity: config.verifyIdentity,
     env,
+    // One key, two consumers: the service mints/verifies citation tokens with it and
+    // the open route verifies the same tokens with it. Passing the configured value
+    // here (rather than relying on the env fallback alone) is what keeps a deployment
+    // that sets `citationSecret` in its plugin config from minting tokens no route can
+    // verify. `null` still means "no key", and both sides then fail closed.
+    citationSecret: config.citationSecret ?? undefined,
   });
   // Make the first management status complete (including offline stored
   // providers). A damaged store still remains in the rejected `ready` promise and
   // fails subsequent calls; it must not reject plugin activation itself.
   await ready.catch(() => undefined);
+
+  // ------------------------------------------------ the `/kb` switch (R1)
+  // `kbStatus` and the `kb_*` tools must read the *same* Session fold, and that fold
+  // only exists once a projection unit is registered. Until now `createKbProjection`
+  // had no production caller, so the Remote answered `unready: true` forever and the
+  // client pill could never leave "unknown" — the switch was dead in a real Host.
+  //
+  // Registration is optional on purpose: a Host without `sessionProjections` (a CLI
+  // context, a unit test) still loads, and `kbStatus` then answers the documented
+  // degraded reading instead of throwing. `register()` returns an awaitable handle
+  // (`{ stateOf, readerFor, dispose }`), never a bare object, so it is awaited.
+  let kbProjection = null;
+  try {
+    // The injected property first (that form carries the calling fiber), then the
+    // uninjected service lookup: `ecpan-cloud` injects only `ecpanClient`, so in a
+    // real Host the property read is the one that may fail and the lookup is what
+    // still finds the registry. Both reads are guarded separately for that reason.
+    let projections;
+    try {
+      projections = ctx.sessionProjections;
+    } catch {
+      // Not injected on this context; fall through to the lookup.
+    }
+    if (!isObjectLike(projections) && typeof ctx.get === 'function') {
+      projections = ctx.get('sessionProjections');
+    }
+    if (isObjectLike(projections) && typeof projections.register === 'function') {
+      const registration = projections.register(createKbProjection());
+      const handle = typeof registration?.then === 'function' ? await registration : registration;
+      if (isObjectLike(handle) && typeof handle.stateOf === 'function') {
+        kbProjection = handle;
+      } else if (isObjectLike(handle) && typeof handle.dispose === 'function') {
+        // Something registered but is not the handle this package reads: release it
+        // rather than leak a unit nobody can use.
+        await handle.dispose();
+      }
+    }
+  } catch (error) {
+    // A projection that cannot register must not take cloud reads down with it; the
+    // switch reports itself unready and every other domain keeps working.
+    logger?.warn?.('[ecpan-cloud] the KB projection could not be registered; kbStatus will report unready',
+      error?.code ?? 'kb-projection-failed');
+  }
 
   let unwatch = () => undefined;
   if (config.watchConnection) {
@@ -143,6 +211,30 @@ export async function installEcpanCloud(ctx, options = {}) {
     }
   }
 
+  // ------------------------------------------- the one open route (R3)
+  // `kb/open.mjs` owns every security decision; this call is what makes the route
+  // reachable at all. It fails closed: no citation key, no route. A Host without a
+  // WebServer is not an error either — the rest of the plugin must still load.
+  let openRoute = null;
+  try {
+    openRoute = registerKbOpenRoute({
+      ctx,
+      service,
+      config,
+      env,
+      logger,
+      secret: config.citationSecret ?? undefined,
+      download: {
+        allowedHosts: config.citationDownloadHosts ?? undefined,
+        maxBytes: config.citationMaxBytes ?? undefined,
+      },
+      now,
+    });
+  } catch (error) {
+    logger?.warn?.('[ecpan-cloud] the KB open route could not be registered',
+      error?.code ?? 'kb-open-route-failed');
+  }
+
   let closed = false;
   const close = async () => {
     if (closed) return;
@@ -151,7 +243,20 @@ export async function installEcpanCloud(ctx, options = {}) {
       unwatch();
     } finally {
       try {
-        await service.close();
+        try {
+          // The route and the projection are this install's own registrations:
+          // releasing them here is what keeps a reload from leaving a route pointed
+          // at a closed service or a projection folding a dead unit.
+          try {
+            openRoute?.dispose?.();
+          } finally {
+            if (isObjectLike(kbProjection) && typeof kbProjection.dispose === 'function') {
+              await kbProjection.dispose();
+            }
+          }
+        } finally {
+          await service.close();
+        }
       } finally {
         await transportProvider.close?.();
       }
@@ -166,9 +271,14 @@ export async function installEcpanCloud(ctx, options = {}) {
   let remoteMounted = false;
   if (options.remote !== false) {
     try {
-      // Pure pass-through: the Remote owns the read, this install owns nothing
-      // about the projection's lifecycle (see `createKbStatusReader`).
-      const controller = await provideEcpanCloudRemote(ctx, service, { kb: options.kb });
+      // The handle this install just registered is what makes `kbStatus` a health
+      // reading instead of `unready`. An explicit `options.kb.projectionHandle`
+      // still wins, so a caller that owns the projection (a test, a composed Host)
+      // keeps its own unit.
+      const kbOptions = isObjectLike(options.kb) ? options.kb : {};
+      const controller = await provideEcpanCloudRemote(ctx, service, {
+        kb: { ...kbOptions, projectionHandle: kbOptions.projectionHandle ?? kbProjection ?? undefined },
+      });
       if (controller) {
         publishedService = controller;
         remoteMounted = true;
@@ -192,6 +302,10 @@ export async function installEcpanCloud(ctx, options = {}) {
     dataDir,
     remoteMounted,
     publishedService,
+    // The two registrations this install owns, exposed for inspection (and for a
+    // Host that wants to know whether the switch and the open route are live).
+    kbProjection,
+    openRoute,
   });
 }
 

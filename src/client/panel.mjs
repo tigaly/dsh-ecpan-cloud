@@ -999,6 +999,18 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
       phase === 'error' ? h('div', { className: 'ecpan-cloud__message', 'data-tone': 'error', role: 'alert', 'data-testid': 'cloud-load-error' },
         h('p', null, `${t('loadFailed')} ${t(cloudErrorKey(loadError))}`),
         h(Button, { onClick: () => void load(providerId), 'data-testid': 'retry-cloud' }, t('retry'))) : null) : null,
+    // 用户面的「知识库来源」放在**最上面**（账号卡之后、开关与白名单之前）：这是用户
+    // 唯一真正要做的决定——"把哪个空间接进来当知识库"。开关、白名单、Grant 都是它的
+    // 后台接线，放下面对普通用户只是噪音。
+    phase === 'ready' && providerId ? h(SourcesPanel, {
+      key: providerId,
+      remote: cloud,
+      providerId,
+      config: configDraft,
+      t,
+      onTurnOnKnowledge: turnOnKnowledge,
+      onSourcesChanged: syncAfterSourcesChange,
+    }) : null,
     phase === 'ready' && providerId ? h('form', { className: 'ecpan-cloud__section', onSubmit: saveConfig, 'aria-label': t('configTitle'), 'data-testid': 'config-form' },
       h('div', null, h('h4', { className: 'ecpan-cloud__subtitle' }, t('configTitle')),
         h('p', { className: 'ecpan-cloud__help' }, t('configDescription')), h('p', { className: 'ecpan-cloud__help' }, t('serviceNote'))),
@@ -1034,17 +1046,6 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
       h('div', { className: 'ecpan-cloud__actions' }, h(Button, {
         type: 'submit', kind: 'primary', disabled: writeDisabled || !configDirty || confirmConfig, 'data-testid': 'config-save',
       }, busy === 'settings' ? t('saving') : t('saveConfig')))) : null,
-    // 用户面的「知识库来源」：Grant 是它的后台实现，所以这一屏只出现空间名字与
-    // 生效状态（见 sources-panel.mjs 顶部注释）。
-    phase === 'ready' && providerId ? h(SourcesPanel, {
-      key: providerId,
-      remote: cloud,
-      providerId,
-      config: configDraft,
-      t,
-      onTurnOnKnowledge: turnOnKnowledge,
-      onSourcesChanged: syncAfterSourcesChange,
-    }) : null,
     phase === 'ready' && providerId ? h('section', { className: 'ecpan-cloud__section', 'aria-labelledby': 'ecpan-cloud-grants' },
       h('div', { className: 'ecpan-cloud__heading' }, h('div', null,
         h('h4', { className: 'ecpan-cloud__subtitle', id: 'ecpan-cloud-grants' }, t('grantTitle')),

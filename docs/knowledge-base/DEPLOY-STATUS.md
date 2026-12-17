@@ -1,85 +1,117 @@
-# 部署状态（2026-12-17 09:4x）
+# 部署状态（2026-12-17 当前快照）
 
-## 已完成
-- P1 全链路代码：`git log --oneline -3` → `37c578d`(bump 0.2.1) / `adcaab5`(R12R13R5b) / `9ac4808`(R12R13R5)
-- 全量测试 **376/376 pass**
-- 构建产物含全部能力：`lib/index.js` groupDisk=70 kbStatus=7 mint=2 tools.register=5
-- 已打包并装进 desktop profile：`@tigaly/dsh-ecpan-cloud@0.2.1`（此前 0.2.0）
-- 修掉安装副作用：pnpm 重装把 `dsh-whale-pod` 的 `node_modules/zod` 剪掉了，已用 junction 指回 profile 根的 zod
+> 本文替代此前两份互相矛盾的交接快照（"0.2.1 已装 profile / 376 通过" 与 "cdacf05 未打包"）。
+> 那两份都不成立了：一份描述的是已经不存在的构建状态，另一份被后续提交覆盖。
+> 现在的结论都附**可复核的证据**（命令或文件位置），没有证据的写"未验证"。
 
-## 重启后要查的第一件事
-`ecpan-cloud` 目前是 `pending (waiting for service: ecpanClient)`。
-重启后若仍是 pending，说明提供者是 `@tigaly/dsh-im-connector-ecpan`，它需要云空间桌面客户端（CDP 9222）在位。
-检查顺序：
-1. 云空间客户端是否在运行、是否已登录；
-2. `im-connector-ecpan` 是否 active；
-3. 再判 `ecpan-cloud` 是否 active。
+## 1. 当前事实
 
-## 重启后要验的三件事（R4）
-1. 会话里能看到 `kb_search` / `kb_read` 工具；
-2. 插件面板能建 `group-disk` 类型 Grant（groupId 750780）；
-3. `/kb on` 后药丸可切换、`kb_search` 能返回文件名命中、`kb_read` 能读文本文件。
+| 项目 | 值 | 证据 |
+|---|---|---|
+| 仓库 HEAD | `bc4d72e` | `git log --oneline -1` |
+| 版本 | `0.2.3` | `package.json` |
+| 全量测试 | **433/433 通过** | `npm test` |
+| profile 已装版本 | **0.2.3** | `D:\DSH_HOME\profiles\desktop\node_modules\@tigaly\dsh-ecpan-cloud\package.json` |
+| 插件行状态 | `include:ecpan-cloud` → `enabled: true` / `fiberPhase: active` | 插件管理器 |
+| 安装副作用 | 无：`dsh-whale-pod` 的 `node_modules/zod` 在本轮 `pnpm install` 后仍在 | 目录存在性检查 |
+| 云空间客户端 | 在跑，CDP `127.0.0.1:9222` 可访问（`/json/version` 200） | 本机探测 |
+| IM 链 | `im-core` / `im-markdown` / `im` / `im-connector-safe` / `im-connector-ecpan` 全部 `active` | 插件管理器 |
 
-## 已知缺口（不影响部署验证）
-- **R15**：`readIndex` 无生产供料 ⇒ 正文检索尚未接通，`kb_search` 只能按文件名/元数据命中
-- R10 `drive.info/parents` 仍把 actor 透传给 provider；R14 `MODEL_HIDDEN_FIELDS` 是黑名单应改白名单
+**旧文档里"IM 链 pending（im-core 的 pathToRegexp 坏了）"已经过期**：这一层现在是通的。
+（历史上确实坏过，但 2026-12-17 实测已恢复；不要再用它解释"知识库不可用"。）
 
-## 部署前置条件（2026-12-17 实测，必须写在最前面）
+**旧文档顶部"0.2.1 已装、376 通过"必须作废**：profile 里那版 0.2.2 构建的 `lib/index.js` 中
+`ingestKnowledgeRootOnce` / `index-service` / `kb-index` 命中数都是 **0** ——
+代码在仓库里、但**不在生产里**。本轮已重新构建并装入 0.2.3（上表可复核）。
 
-**`kb_search` / `kb_read` 要真正能用，需要 `ecpanClient` 服务在位。** 现状与依赖链：
+## 2. 本轮修掉的缺陷（都是"功能在、用不到"类）
 
+| # | 以前怎样 | 现在怎样 |
+|---|---|---|
+| 1 | `/kb` 命令**从未注册**：`installKbCommand` 零生产调用，药丸点击与手打 `/kb on` 都落到未知命令 | `installEcpanCloud` 里注册；`/kb on｜off｜index` 三动词 |
+| 2 | 投影规则把"任何非 `on` 的成功 settle"置为 `false`，于是 `/kb index` 成功会**静默关掉**知识库 | 只有 `on`/`off` 移动开关；`KB_RULES_VERSION` = 2（旧行被丢弃后从 init 重折整条日志，历史 `/kb on` 仍恢复） |
+| 3 | 纯正文命中的文档**永远打不开**：`readIndex` 从不往 `documentId→address` 登记表写，`kb_read(documentId)` 报 `KB_READ_LATEST_UNAVAILABLE` | `readIndex` 对每条正文命中登记地址 |
+| 4 | 索引**不存 `dirId`**：即使记住地址，云盘读取在子目录里必然 `RESOURCE_NOT_FOUND` | `documents.dirId` 存 walker 报的 `parentId`；`KB_INDEX_VERSION` 1→2 |
+| 5 | 抓取**无法续跑**：`maxFiles` 把 unchanged 也计数（覆盖率口径），固定限额让第 501 个之后的文件永远进不去 | `ingest({chunk})` 以 `progress().documents` 为基线前进，逐轮单调推进 |
+| 6 | `/kb index <根>` **不可达**：命令只匹配整段文本恰好等于 `index`；且处理器收到没剥动词的输入，裸 `/kb index` 会请求一个名叫 `index` 的根，在真有授权空间的 Host 上答 `SCOPE_NOT_GRANTED`（读起来像"你没权限"） | 按首词路由；处理器收 `{invocation, argument}`，`argument` 是动词之后的文字 |
+
+第 6 条是合并前由独立 worker 复核抓到的，属于**接线层**缺陷；它同时暴露了一个测试盲区：
+原来的接线测试用一台**没有任何授权根**的 Host，有 bug 和没 bug 都返回 `KB_INDEX_ROOT_UNAVAILABLE`。
+
+## 3. 索引触发面（不再有静默爬取）
+
+抓取很贵（几百次 provider 请求），所以它只有两个**显式**入口，共用 `src/index.mjs` 的
+`ingestGrantedRoots`：
+
+| 入口 | 谁用 | 分片 | 说明 |
+|---|---|---|---|
+| `kb_index` 工具 | 模型 | 默认 120，上限 500 | 返回 `roots`/`totals`/`continues`；`continues=true` 表示再调一次会继续推进 |
+| `/kb index [根…]` 命令 | 人 | 50 | 输出各根的 `documents / 未变 / filesSeen / bytesRead`，未扫完时提示"再执行一次" |
+
+共同规则：只看 Grant 已覆盖的根；请求里的 `rootIds` 只能**收窄**、不能放宽；单根失败不取消其它根；
+**全部**根失败才抛。加载时、定时器上、搜索时都不会触发抓取。
+
+## 4. 怎么验证（可重复）
+
+```powershell
+cd D:\pi\dsh-ecpan-cloud
+npm test                       # 433/433
+npm run build                  # lib/index.js
+# 构建产物必须含这些标记（缺一个就说明构建没进来）
+node -e "const s=require('node:fs').readFileSync('lib/index.js','utf8');for(const k of ['kb_index','createKbIndex','ingestGrantedRoots','createKbIndexCommand','installKbCommand'])console.log(k,(s.match(new RegExp(k,'g'))||[]).length)"
 ```
-im                  ← 被更高优先层覆盖（agent preset），enable 后 application: "overridden"
- └─ im-connector-safe   pending (waiting for: im)
-     └─ im-connector-ecpan  pending (waiting for: imConnector)
-         └─ ecpanClient     ← 本插件需要它
-```
 
-上游两个失败点（**不是本插件代码问题**）：
-- `im-core`：`TypeError: pathToRegexp is not a function`（声明依赖 `path-to-regexp ^8.3.0` + `path-to-regexp-typed ^8.0.0`，实际解析到不兼容的形状）
-- `im-markdown`：`pending (waiting for service: satori)`
+跨模块冒烟是 `test/kb-e2e-smoke.test.mjs`（本轮补的，四条）：
 
-**本插件的降级契约（0.2.3 起）**：
-- 插件**总能加载**（`inject = []`），面板/药丸/卡片照常；
-- `kb_search`/`kb_read` **照常注册**，调用时返回具名 `ecpan-cloud-transport-unavailable`，
-  而不是让工具凭空消失——排查时能看到"缺什么"，而不是 `UNKNOWN_TOOL`；
-- 索引与检索逻辑照常，只是没有数据源。
+1. 工具层：文件名与查询词无关的正文词 → `kb_search` 命中 → `kb_read` 读回正文；
+2. 元数据+正文合并后，**模型文本不含 `citationId`**（卡片仍拿到）；
+3. 撤权后：旧 `citationId` 读 → `GRANT_DISABLED`，`documentId` 读 → `SCOPE_NOT_GRANTED`，**provider 调用 0 次**；
+4. 人类触发面：裸 `/kb index` 真的抓取、`[根]` 能收窄、写错的根被拒。
 
-**结论**：要端到端可用，必须先修好 IM 链的依赖（属 DSH profile 侧），
-本插件不负责也不应该在代码里绕过它。
+> 声明：这四条由协调者自己跑，属 **self-verified**，不是独立验证。
 
-## 两个必须知道的残余（来自独立复核）
+## 5. 部署前置（配置没做，功能就是半残）
 
-1. **模型可见字段是白名单，且是维护点**：`MODEL_VISIBLE_FIELDS`（`src/kb/tools-impl.mjs`）之外的字段
-   **默认不进模型文本**。将来新增合法答案字段时，**必须显式加进白名单**，否则会静默不显示。
-   方向是刻意选的（宁可少给模型看），但新人必须知道这一点。
+**profile 的插件行目前没有 `citationSecret` / `citationDownloadHosts`**：
+
+- 没有 `citationDownloadHosts` → 服务拒绝一切下载，`kb_read` 与**抓取**都会 `INVALID_ARGUMENT`；
+- 没有 `citationSecret` → 命中不带 `citationId`，卡片没有精确引用/打开路由（搜索与正文照常）。
+
+签名下载主机**必须实测得到精确主机名**再写进白名单，不能猜（白名单是精确主机名的安全边界）。
+尚未做：本轮未执行真实下载，因此该值仍为空。
+
+## 6. 真机验收现状
+
+| 项 | 状态 |
+|---|---|
+| 插件能加载、`0.2.3` 生效 | ✅ 插件行 `active`，装的是新构建 |
+| `/kb on` 后三个工具出现在会话 | ⬜ 未验证（本会话 `/kb` 开关默认关闭，工具被门禁挡住是**预期**行为；需要一次 `/kb on`） |
+| 面板能建 `group-disk` 类型 Grant（groupId 750780） | ⬜ 未验证 |
+| `kb_search` 命中文件名 / `kb_read` 读文本 | ⬜ 未验证（需要 Grant + 上面两项配置） |
+| `kb_index` / `/kb index` 真实抓取 | ⬜ 未验证（同上；抓取还依赖 `citationDownloadHosts`） |
+
+当前云配置：provider `bot-08e196aa97c5`（`enabled:false`）、群白名单为空、**没有 grants 文件**。
+所以上面的"未验证"不是代码问题，是**授权与配置还没建**。
+
+## 7. 仍然存在的缺口（不是本轮能顺手修掉的）
+
+1. **模型可见字段是白名单**（`src/kb/tools-impl.mjs` 的 `MODEL_VISIBLE_FIELDS`）：新增合法答案字段
+   必须显式加进去，否则会静默不显示。这是刻意的方向（宁可少给模型看），但新人必须知道。
 2. **`maxBytes` 是"读之前"的闸门**：可能超出预算最多 2 MiB（实测 1200 字节 vs 限额 900）。
    需要硬上限的调用方要自行二次校验。
+3. **索引 v1→2 不兼容**：`documents.dirId` 是地址的一部分，旧索引文件会被 `PRAGMA user_version`
+   拒绝，必须重建（重建 = 删掉 `<dataDir>/kb-index/*.sqlite` 后重新抓取）。
+4. **抓取续跑依赖目录列表带 `fileMd5`/`version`**：没有版本线索的文件每轮都会重读，
+   对 2.5 GiB 级别的空间会退化成"每次都在重下"。这是 provider 侧的前提，不是本插件能补的。
+5. **`kb_index` 没有卡片**：它的结果是抓取回执而不是命中列表，用通用工具视图渲染。
+   客户端的卡片只注册 `kb_search` / `kb_read`（`KB_CARD_TOOL_NAMES`）。
+6. **未做**：真实云端的 `knowledge.read` 下载、真实群目录列举、面板点选 Grant ——
+   没有一条在本轮真机上跑过，所有"能用"的结论目前都停在 fake-provider 的接缝上。
 
-## 会话交接（2026-12-17 05:00 状态快照）
+## 8. 下一步（按顺序）
 
-### 已完成且经独立复核
-| commit | 内容 | 证据 |
-|---|---|---|
-| `80fc979` | 基线（本会话补建 git） | 138 文件 |
-| `c653d60` | R15 正文抽取 + 爬取入库管线 | 独立检出 15/15 |
-| `7256a9d`/`7108dfc` | R14 白名单；R10 三处 actor 剔除 | 独立检出 396/396 |
-| `f859cfb` | R16b 三处边界断言（含“旧代码会红”复现） | 399/399 |
-| `7283fe1` | R15b 索引接进 Host（懒开 + 显式爬取入口） | 407/407 |
-| `cdacf05` | R15b 修：裸 group id 进入 wantedGroup | 407/407，三写法同一 spaceKey |
-
-当前 HEAD `cdacf05`，全量 **407/407 pass**，工作区干净。
-
-### 未完成（按优先级）
-1. **跨模块冒烟未跑**：`cdacf05` 上应验两条——(a) 选根 → ingest → `kb_search` 命中正文词（文件名无关）→ `kb_read` 读正文 → 模型文本无 `citationId`；(b) 撤权后用旧 `citationId` 读 → 拒绝且 provider 调用 0 次。
-   **两条都没跑过**，因此“拼起来能用”未被证明。
-2. **未打包**：`lib/` 是旧的；`package.json` 仍是 0.2.2，装进 profile 的版本**不含本轮 R15/R15b/R16 的任何代码**。
-3. **未真机验证**：工具是否出现在会话里、调用是否返回具名错误，均未实测。
-4. **索引触发时机未设计**：`ingestKnowledgeRootOnce` 是显式入口，但“谁在什么时候调用它”（命令/按钮/后台）尚未决定，因此真实用户第一次搜索**必然搜不到正文**（索引为空）。
-5. **环境前置未解决**：`ecpanClient` 缺失（上游 `im-core` 的 `pathToRegexp` 依赖坏），任何真实云调用都会返回 `ecpan-cloud-transport-unavailable`。
-
-### 下一步建议顺序
-1. 跑冒烟（可自己跑并标注 self-verified，或派新 worker）；
-2. 决定索引触发时机并实现（建议 `/kb index` + 进度可见，不做静默后台爬取）；
-3. `npm run build` → grep 产物含 `ingest`/`index-service`/`tools.register` → 升 0.2.3 → 装 profile → 重启；
-4. 真机验“工具在、报错对”，再谈修 IM 链。
+1. 在 profile 上配 `citationSecret`（随便一个 ≥32 字符的随机串）+ 实测出签名下载主机后配 `citationDownloadHosts`；
+2. 面板里启用 provider → 授权群 `750780` → 建并启用 `group-disk` Grant；
+3. 一次 `/kb on`，确认 `kb_search` / `kb_read` / `kb_index` 出现在会话里；
+4. 真实空间跑一次 `/kb index`（或 `kb_index`），看回执是否与目录里实际文件数一致；
+5. 用正文词 `kb_search` → `kb_read` 读正文，确认 citation 卡片可点（需要第 1 步的 `citationSecret`）。

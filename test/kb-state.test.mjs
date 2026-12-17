@@ -312,8 +312,12 @@ test('`/kb on` 之后一次成功的 `/kb index` 不关掉开关（v1 会静默�
     ctx: harness.ctx,
     projectionHandle: harness.projectionHandle,
     flush: async () => true,
-    index: async (invocation) => {
-      invocations.push(invocation);
+    // The processor's contract is `{ invocation, argument }`: the argument is the
+    // text **after** the verb, because a processor that had to re-split `rawInput`
+    // would have to know the verb's own spelling — which is exactly how a bare
+    // `/kb index` once asked for a root named `index`.
+    index: async (request) => {
+      invocations.push(request);
       return { kind: 'success', text: '本次处理 120 个文档' };
     },
   });
@@ -335,11 +339,14 @@ test('`/kb on` 之后一次成功的 `/kb index` 不关掉开关（v1 会静默�
     'index 不是开关决策，不得覆盖最后一次真正决定开关的 settle');
   assert.equal(harness.read().pending, false, '这次 run 已经 settle，不能留在 pending 里');
 
-  // The processor is handed the invocation, not a bare string: it needs `rawInput`
-  // to know which roots the caller named.
+  // The processor is handed the invocation *and* the argument the caller typed after
+  // the verb: the invocation carries the command identity (audit, cancellation), the
+  // argument is what actually narrows a crawl. A bare `/kb index` must arrive as an
+  // empty argument, never as the word `index`.
   assert.equal(invocations.length, 1);
-  assert.equal(typeof invocations[0].commandId, 'string');
-  assert.equal(typeof invocations[0].rawInput, 'string');
+  assert.equal(typeof invocations[0].invocation.commandId, 'string');
+  assert.equal(typeof invocations[0].invocation.rawInput, 'string');
+  assert.equal(invocations[0].argument, '', '裸 /kb index 的 argument 必须是空串，不能是动词本身');
 });
 
 test('v2 的纯规则：只有 on/off 移动开关，` index` 的成功 settle 什么都不改（与是否接线无关）', () => {

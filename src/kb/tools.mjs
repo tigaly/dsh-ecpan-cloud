@@ -197,12 +197,16 @@ const KB_OUTPUT = Object.freeze({
   /**
    * What the **model** reads.
    *
-   * Prints `kbModelView(value)` — the result minus its UI-only fields (`citationId`,
-   * `score`, the read body's stable-link verdict, icon paths) — not the raw value.
-   * Those fields stay in the value for the hook, but a signed handle in the model's
-   * context is a handle it can be talked into repeating, and the score is already
-   * expressed by the result order. The model keeps what it can act on: `documentId`,
-   * title, path, revision, `evidenceState` and `coverage`.
+   * Prints `kbModelView(value)` — the result **projected onto an allowlist**
+   * (`MODEL_VISIBLE_FIELDS` in `tools-impl.mjs`) — not the raw value. The direction is
+   * the contract: a denylist only names what someone remembered to exclude, so every
+   * future result field would default to visible, while an allowlist keeps an unnamed
+   * field invisible until it is added on purpose. The fields left out are the ones the
+   * card owns: `citationId` (a signed handle in the model's context is a handle it can
+   * be talked into repeating), `score` (already expressed by the result order), the
+   * open route `href`, the read body's stable-link verdict and the icon paths. The
+   * model keeps what it can act on: `documentId`, title, path, revision,
+   * `evidenceState`, `coverage`, `excerpt`, and `kb_read`'s text.
    */
   render(_args, value) {
     const view = kbModelView(value);

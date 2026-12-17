@@ -32,6 +32,15 @@ import { createFakeChannel, createFakeClient, removeDir, serviceCall, tempDir } 
  *    refused with zero provider calls;
  * 3. the identity is not lost: it stays in the audit entry, which is the only
  *    consumer that is supposed to see it.
+ *
+ * The same boundary is pinned for the three call sites `55ba88d` moved onto
+ * `providerArguments`: `groups.getFile`, `collaboration.permissions` and
+ * `collaboration.info`. They spread the caller's own input (or `reference`) into the
+ * provider arguments as well, so the defect was not specific to `drive.*`. One
+ * difference is worth naming: the group plane has no `actor` axis — a group space is
+ * decided by `groups.authorizedGroupIds` — so "wrong identity" there means a space the
+ * allowlist does not name, refused with `GROUP_NOT_AUTHORIZED` before any provider
+ * call, exactly as the personal plane refuses with `PERSONAL_ACTOR_MISMATCH`.
  */
 
 const ACCOUNT = 'u-alpha';
@@ -44,6 +53,14 @@ function driveMetadata() {
     resource: { kind: 'drive-file', id: 'f1', parentId: '-2' },
     appFileId: 'f1', parentId: '-2', rootUsn: ACCOUNT, fileName: 'alpha.txt',
     fileType: 2, diskType: 1, fileSize: 3, fileMd5: MD5, version: '7',
+  };
+}
+
+function groupMetadata() {
+  return {
+    resource: { kind: 'group-file', id: 'gf1', groupId: '1', dirId: '0' },
+    id: 'gf1', fileId: 'gf1', appFileId: 'gf1', groupId: '1', dirId: '0',
+    name: 'group.txt', fileName: 'group.txt', type: 'file', fileSize: 3, fileMd5: MD5,
   };
 }
 
@@ -71,10 +88,26 @@ function transportFixture() {
         return [{ appFileId: '-2', parentId: null, fileName: 'root' }];
       },
     },
+    groups: {
+      getFile: async (input) => {
+        calls.push({ op: 'groups.getFile', input });
+        return groupMetadata();
+      },
+    },
+    collaboration: {
+      getPermissions: async (input) => {
+        calls.push({ op: 'collaboration.permissions', input });
+        return { appFileId: 'f1', inviteId: 'i1', permission: 'view-link' };
+      },
+      getFileInfo: async (input) => {
+        calls.push({ op: 'collaboration.info', input });
+        return driveMetadata();
+      },
+    },
   };
 }
 
-async function fixture(t, { transport = transportFixture() } = {}) {
+async function fixture(t, { transport = transportFixture(), config = {} } = {}) {
   const dir = await tempDir('actor-boundary-');
   const epochStore = new AccountEpochStore({ dataDir: dir });
   const configStore = new CloudConfigStore({ dataDir: dir });
@@ -95,6 +128,7 @@ async function fixture(t, { transport = transportFixture() } = {}) {
   await configStore.save(PROVIDER_ID, {
     enabled: true,
     domains: { drive: true, groups: true, collaboration: true, knowledge: true },
+    ...config,
   });
   t.after(async () => {
     await service.close();
@@ -218,6 +252,164 @@ test('drive.read 的 provider 入参不含 actor，下载选项仍原样转发',
   // The strip is about the address only: the second argument is untouched.
   assert.deepEqual(read[0].options.allowedHosts, ['files.example.test'], '下载选项必须原样转发');
   assert.equal(read[0].options.maxBytes, 1024);
+});
+
+test('groups.getFile 的 provider 入参不含 actor，群组/目录地址完整保留', async (t) => {
+  // The group plane is decided by `groups.authorizedGroupIds`, so the fixture has to
+  // name the space the grant points at — unlike the personal cases, which are decided
+  // by the connected account alone.
+  const { service, transport } = await fixture(t, { config: { groups: { authorizedGroupIds: ['1'] } } });
+  const allowed = await service.grants.create({
+    callerId: 'iface:test',
+    scopes: ['groups.read'],
+    resources: [{ kind: 'group-space', groupId: '1', dirId: 0 }],
+    enabled: true,
+  });
+
+  // `groups.getFile` spreads the caller's input into the provider arguments, so the
+  // address has to be spelled in the call itself — that is the shape `...value` used
+  // to forward wholesale, `actor` included.
+  const result = await service.groups.getFile(serviceCall(allowed.grantId), {
+    providerId: PROVIDER_ID,
+    actor: ACCOUNT,
+    appFileId: 'gf1',
+    fileId: 'gf1',
+    groupId: 'g1',
+    dirId: 0,
+  });
+
+  assert.equal(result.data.fileName, 'group.txt');
+  const calls = transport.calls.filter((call) => call.op === 'groups.getFile');
+  assert.equal(calls.length, 1, '一次 groups.getFile 只应产生一次 provider 调用');
+  assert.equal(Object.hasOwn(calls[0].input, 'actor'), false,
+    'groups.getFile 的 provider 入参不得带 actor（身份不是地址）');
+  assert.deepEqual(
+    {
+      providerId: calls[0].input.providerId,
+      appFileId: calls[0].input.appFileId,
+      groupId: calls[0].input.groupId,
+      dirId: calls[0].input.dirId,
+    },
+    { providerId: PROVIDER_ID, appFileId: 'gf1', groupId: '1', dirId: '0' },
+    '群组/目录地址取值链必须原样到达 provider',
+  );
+
+  // The group plane has no `actor` axis: the identity that decides it is the space
+  // allowlist. That check still runs first, so a space the config never named reaches
+  // no provider and fails with its own stable code.
+  const before = transport.calls.length;
+  const outsider = await service.grants.create({
+    callerId: 'iface:test',
+    scopes: ['groups.read'],
+    resources: [{ kind: 'group-space', groupId: '9', dirId: 0 }],
+    enabled: true,
+  });
+  await assert.rejects(
+    () => service.groups.getFile(serviceCall(outsider.grantId), {
+      providerId: PROVIDER_ID, actor: ACCOUNT, groupId: '9', dirId: 0, fileId: 'gf1',
+    }),
+    (error) => {
+      assert.equal(error.code, 'GROUP_NOT_AUTHORIZED', `expected a named space refusal, got ${String(error?.code)}`);
+      return true;
+    },
+  );
+  assert.equal(transport.calls.length, before, '未授权的群组身份必须在任何 provider 调用之前被拒绝');
+});
+
+test('collaboration.permissions 的 provider 入参不含 actor，文档地址完整保留', async (t) => {
+  const { service, transport } = await fixture(t);
+  const allowed = await service.grants.create({
+    callerId: 'iface:test',
+    scopes: ['collaboration.read'],
+    resources: [{ kind: 'drive-root', parentId: -2, recursive: false }],
+    enabled: true,
+  });
+
+  // The personal plane requires `actor` on the call, and the old `...reference` spread
+  // forwarded a second copy from inside the reference. Both are spelled here, because
+  // the leak came from the reference, not from the envelope.
+  const reference = { ...driveMetadata(), actor: ACCOUNT };
+  const result = await service.collaboration.permissions(serviceCall(allowed.grantId), {
+    providerId: PROVIDER_ID,
+    actor: ACCOUNT,
+    reference,
+  });
+
+  assert.equal(result.data.permission, 'view-link');
+  const calls = transport.calls.filter((call) => call.op === 'collaboration.permissions');
+  assert.equal(calls.length, 1, '一次 collaboration.permissions 只应产生一次 provider 调用');
+  assert.equal(Object.hasOwn(calls[0].input, 'actor'), false,
+    'collaboration.permissions 的 provider 入参不得带 actor（身份不是地址）');
+  assert.deepEqual(
+    {
+      providerId: calls[0].input.providerId,
+      appFileId: calls[0].input.appFileId,
+      parentId: calls[0].input.parentId,
+      rootUsn: calls[0].input.rootUsn,
+    },
+    { providerId: PROVIDER_ID, appFileId: 'f1', parentId: '-2', rootUsn: ACCOUNT },
+    '文档地址取值链必须原样到达 provider',
+  );
+
+  const before = transport.calls.length;
+  await assert.rejects(
+    () => service.collaboration.permissions(serviceCall(allowed.grantId), {
+      providerId: PROVIDER_ID,
+      actor: 'u-somebody-else',
+      reference: { ...driveMetadata(), actor: 'u-somebody-else' },
+    }),
+    (error) => {
+      assert.equal(error.code, 'PERSONAL_ACTOR_MISMATCH', `expected a named identity refusal, got ${String(error?.code)}`);
+      return true;
+    },
+  );
+  assert.equal(transport.calls.length, before, '错身份必须在任何 provider 调用之前被拒绝');
+});
+
+test('collaboration.info 的 provider 入参不含 actor，文档地址完整保留', async (t) => {
+  const { service, transport } = await fixture(t);
+  const allowed = await service.grants.create({
+    callerId: 'iface:test',
+    scopes: ['collaboration.read'],
+    resources: [{ kind: 'drive-root', parentId: -2, recursive: false }],
+    enabled: true,
+  });
+
+  const result = await service.collaboration.info(serviceCall(allowed.grantId), {
+    providerId: PROVIDER_ID,
+    actor: ACCOUNT,
+    reference: { ...driveMetadata(), actor: ACCOUNT },
+  });
+
+  assert.equal(result.data.fileName, 'alpha.txt');
+  const calls = transport.calls.filter((call) => call.op === 'collaboration.info');
+  assert.equal(calls.length, 1, '一次 collaboration.info 只应产生一次 provider 调用');
+  assert.equal(Object.hasOwn(calls[0].input, 'actor'), false,
+    'collaboration.info 的 provider 入参不得带 actor（身份不是地址）');
+  assert.deepEqual(
+    {
+      providerId: calls[0].input.providerId,
+      appFileId: calls[0].input.appFileId,
+      parentId: calls[0].input.parentId,
+      rootUsn: calls[0].input.rootUsn,
+    },
+    { providerId: PROVIDER_ID, appFileId: 'f1', parentId: '-2', rootUsn: ACCOUNT },
+    '文档地址取值链必须原样到达 provider',
+  );
+
+  const before = transport.calls.length;
+  await assert.rejects(
+    () => service.collaboration.info(serviceCall(allowed.grantId), {
+      providerId: PROVIDER_ID,
+      actor: 'u-somebody-else',
+      reference: { ...driveMetadata(), actor: 'u-somebody-else' },
+    }),
+    (error) => {
+      assert.equal(error.code, 'PERSONAL_ACTOR_MISMATCH', `expected a named identity refusal, got ${String(error?.code)}`);
+      return true;
+    },
+  );
+  assert.equal(transport.calls.length, before, '错身份必须在任何 provider 调用之前被拒绝');
 });
 
 test('对照：错身份在 provider 之前就被拒绝，0 次 provider 调用', async (t) => {

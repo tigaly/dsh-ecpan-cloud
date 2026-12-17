@@ -80,13 +80,16 @@ node -e "const s=require('node:fs').readFileSync('lib/index.js','utf8');for(cons
 
 ## 5. 部署前置（配置没做，功能就是半残）
 
-**profile 的插件行目前没有 `citationSecret` / `citationDownloadHosts`**：
+两个值现在都已写进 `D:\DSH_HOME\profiles\desktop\cordis.patch.yml` 的 `ecpan-cloud` 行：
 
-- 没有 `citationDownloadHosts` → 服务拒绝一切下载，`kb_read` 与**抓取**都会 `INVALID_ARGUMENT`；
-- 没有 `citationSecret` → 命中不带 `citationId`，卡片没有精确引用/打开路由（搜索与正文照常）。
+- `citationSecret`：48 字符随机串（`citationId` 与打开路由需要固定密钥）；
+- `citationDownloadHosts`：`["eos-huhehaote-1.cmecloud.cn"]` —— **实测得到**，不是猜的。
+  获取方式：`scripts/probe-download-host.mjs`（只读；走 `drive.read` → `getfileinfo.do` 的真实链路，
+  只打印 `new URL(url).hostname`，不下载任何字节、不打印 URL/签名）。它必须实测，因为
+  `download.js` 的白名单是按 `url.hostname` **精确匹配**，且拒绝时**不会**把域名带进错误里。
 
-签名下载主机**必须实测得到精确主机名**再写进白名单，不能猜（白名单是精确主机名的安全边界）。
-尚未做：本轮未执行真实下载，因此该值仍为空。
+注意：签名主机与门户**不同源**（`cmecloud.cn` vs `www.ecpan.cn`），所以照抄门户域名会一律被拒。
+该主机只覆盖 `group-disk` 这一面；IM 群空间（`group-space`）的签名主机可能不同，用到时需另测。
 
 ## 6. 真机验收现状
 
@@ -140,7 +143,7 @@ node -e "const s=require('node:fs').readFileSync('lib/index.js','utf8');for(cons
 > 也不该用改 JSON 的方式绕过：那会跳过登录态校验。
 
 ### 待补的一个值
-- [ ] `citationDownloadHosts`：云空间签名下载的**精确主机名**（禁止通配）。
+- [x] `citationDownloadHosts`：云空间签名下载的**精确主机名**（禁止通配）—— 实测 `eos-huhehaote-1.cmecloud.cn`。
       缺失时 `kb_read` 与 `kb_index` 会在发请求前被 `INVALID_ARGUMENT` 拒。
       获取方式：客户端里下载任一文件看地址域名，或用一次真实下载抓包确认。**不要猜。**
 

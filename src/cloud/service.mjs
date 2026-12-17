@@ -364,6 +364,31 @@ class CitationRefusal extends Error {
   }
 }
 
+/**
+ * A provider argument object with the caller's identity removed.
+ *
+ * `actor` is the signed-in identity, not part of the address a provider call names:
+ * `#execute` has already bound it to the connected `cloudSubject`
+ * (`evaluateCloudAccess`), re-checked it for the personal space, and recorded it in
+ * the audit entry. Sending it on to `drive.info`/`drive.parents` would make the
+ * provider a second identity authority, and the call only appears to work today
+ * because the vendored `toDriveFileReference` drops unknown keys
+ * (`vendor/ecpan-cloud/adapter/src/drive.js:38-56,149-150`). A transport that
+ * validates its argument key set — the direction the seam is documented to allow —
+ * would refuse the call outright, so this plugin must not rely on being tolerated.
+ *
+ * Stripping happens at the call site, not in the provider adapter: the adapter is
+ * vendored code, and a boundary that lives in the thing it guards is not a boundary.
+ *
+ * @param {object} reference the address a call is built from
+ * @returns {object} a shallow copy without `actor`; every other key is untouched
+ */
+function providerArguments(reference) {
+  const args = { ...reference };
+  delete args.actor;
+  return args;
+}
+
 /** The immutable façade of one cloud service instance. */
 export class EcpanCloudService {
   constructor({
@@ -1034,7 +1059,9 @@ export class EcpanCloudService {
         const reference = value.reference ?? value;
         await this.#assertDriveReferenceInRoot(handle, reference, resource);
         const getFileInfo = this.transport.fn('drive.info');
-        const metadata = await getFileInfo({ ...reference, providerId: handle.providerId });
+        // The identity check above already ran against `reference`; what the provider
+        // receives is the address, never `actor` (`providerArguments`).
+        const metadata = await getFileInfo({ ...providerArguments(reference), providerId: handle.providerId });
         return {
           data: { ...publicDriveItem(metadata), resource: metadata.resource ?? null },
           coverage: { complete: true },
@@ -1046,7 +1073,7 @@ export class EcpanCloudService {
       resourceFor: (value) => driveRoot(value.root ?? { parentId: value.parentId, recursive: false }),
       operation: async ({ input: value, handle }) => {
         const getParents = this.transport.fn('drive.parents');
-        const result = await getParents({ ...value, providerId: handle.providerId });
+        const result = await getParents({ ...providerArguments(value), providerId: handle.providerId });
         return { data: result, coverage: { complete: true } };
       },
     }),

@@ -689,44 +689,76 @@ export function kbPresentationMeta(value) {
 }
 
 /**
- * The fields that exist **for the UI only** and must not reach the model.
+ * The fields a tool result may put in front of the model — an **allowlist**.
  *
- * `citationId` is the signed handle: the card needs it to build the open route, but
- * a token in the model's context is a token it can be talked into repeating. `score`
- * is the numeric ordering the UI shows; the model reads the hits **in result order**
- * (this file deliberately does not re-rank across sources), so the number adds
- * nothing it can act on. `url`/`linkWithheld` are the read body's stable-link verdict,
- * and `pageIconPath`/`pageIcon` are pure decoration. What the model keeps is the set
- * it can act on: `documentId` + title/path/revision/`evidenceState`/`coverage`.
+ * The direction is the contract. A denylist only states what someone remembered to
+ * name, so every *future* result field would default to **visible**: the one failure
+ * this boundary exists to prevent is a newly added field quietly reaching a prompt.
+ * With an allowlist an unnamed field is invisible until somebody adds it here on
+ * purpose, and the failure mode becomes "a field the model wanted is missing" —
+ * loud, reviewable, and fixed by one line.
  *
- * This is a **denylist on purpose**: an allowlist here would silently drop a field a
- * future result adds, and the failure mode we must avoid is "the model lost the
- * identifier it needs", not "a UI field appeared".
+ * The eight answer fields the reviewed contract starts from — `documentId`, `title`,
+ * `path`, `evidenceState`, `excerpt`, `coverage`, `truncated`, `document` — are what
+ * a caller acts on, and they cannot stand alone: the envelope that carries them
+ * (`hits`, `query`, `roots`, …) and `kb_read`'s body (`text`, `textLength`,
+ * `maxChars`) are the same answer. The two bodies already publish exactly the
+ * evidence a model may reason over — `normalizeHit` is itself an allowlist — so this
+ * list is complete on purpose: it names every field the two tools are allowed to
+ * publish, at every nesting depth, and nothing else.
+ *
+ * Deliberately absent:
+ * - `citationId` — the signed handle the card needs and a model must never hold;
+ * - `score` — already expressed by the result order (this file does not re-rank
+ *   across sources), so the number adds nothing a model can act on;
+ * - `href` — the Host-built open route, UI only;
+ * - `url`/`linkWithheld` — the read body's stable-link verdict; a signed address is
+ *   never model-visible (`stableLinkOf`);
+ * - `pageIconPath`/`pageIcon` — pure decoration.
+ *
+ * @type {readonly string[]}
  */
-const MODEL_HIDDEN_FIELDS = Object.freeze([
-  'citationId',
-  'href',
-  'url',
-  'linkWithheld',
-  'score',
-  'pageIconPath',
-  'pageIcon',
+export const MODEL_VISIBLE_FIELDS = Object.freeze([
+  // The eight reviewed answer fields.
+  'documentId', 'title', 'path', 'evidenceState', 'excerpt', 'coverage', 'truncated', 'document',
+  // `kb_search`'s envelope: what was asked, when, and how complete the answer is.
+  'query', 'limit', 'rootIds', 'observedAt', 'hits', 'roots', 'bodyIndex',
+  // A hit's address (`rootId`/`kind`/`dirId`/`groupId`/`diskType`/`resource`), its
+  // revision (`fileSize`/`fileMd5`/`version`/`modifiedAt`, `revision`) and provenance.
+  'rootId', 'kind', 'dirId', 'groupId', 'diskType', 'resource', 'id',
+  'fileSize', 'fileMd5', 'version', 'revision', 'md5', 'parserVersion',
+  'modifiedAt', 'bodyIndexed', 'source',
+  // `kb_read`'s body: the text itself and its truncation accounting.
+  'text', 'textLength', 'maxChars',
+  // `coverage`/`bodyIndex` detail (stable codes only, never a provider message).
+  'complete', 'scannedCount', 'failures', 'ok', 'code',
 ]);
 
-function withoutHiddenFields(object) {
+/**
+ * Project one value onto {@link MODEL_VISIBLE_FIELDS}, recursively.
+ *
+ * Recursive on purpose: an unknown field nested inside `resource`, `revision` or a
+ * hit is the same disclosure as one at the top level. Arrays keep their shape, and
+ * `hits` still drops non-objects — a malformed hit becomes inert rather than half
+ * rendered.
+ */
+function modelVisibleProjection(value) {
+  if (Array.isArray(value)) return value.map((item) => modelVisibleProjection(item));
+  if (!isObjectLike(value)) return value;
   const output = {};
-  for (const [key, item] of Object.entries(object)) {
-    if (MODEL_HIDDEN_FIELDS.includes(key)) continue;
+  for (const [key, item] of Object.entries(value)) {
+    if (!MODEL_VISIBLE_FIELDS.includes(key)) continue;
     output[key] = key === 'hits' && Array.isArray(item)
-      ? item.filter(isObjectLike).map(withoutHiddenFields)
-      : item;
+      ? item.filter(isObjectLike).map((hit) => modelVisibleProjection(hit))
+      : modelVisibleProjection(item);
   }
   return output;
 }
 
 /**
- * The value as the **model** may see it: the same result with {@link
- * MODEL_HIDDEN_FIELDS} removed from the envelope and from every hit.
+ * The value as the **model** may see it: the same result with every field outside
+ * {@link MODEL_VISIBLE_FIELDS} removed from the envelope, from every hit and from
+ * every nested object.
  *
  * `KB_OUTPUT.render` prints exactly this, while `presentationMeta(args, value)` gets
  * the untouched value — the hook needs the token to build `href`, and the model must
@@ -734,12 +766,12 @@ function withoutHiddenFields(object) {
  * from drifting: they are projections of the same result, not two copies of it.
  *
  * @param {unknown} value a tool result value
- * @returns {unknown} a shallow copy with the UI-only fields removed (`hits` cloned
- *   per element); non-objects are returned as-is
+ * @returns {unknown} a copy holding only the allowlisted fields; non-objects and
+ *   top-level arrays are returned as-is
  */
 export function kbModelView(value) {
   if (!isObjectLike(value) || Array.isArray(value)) return value;
-  return withoutHiddenFields(value);
+  return modelVisibleProjection(value);
 }
 
 /**

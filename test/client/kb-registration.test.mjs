@@ -8,6 +8,7 @@ import { createKbCardViews } from '../../src/client/kb-card.mjs';
 import {
   KB_READ_LATEST_UNAVAILABLE,
   KbToolImplError,
+  MODEL_VISIBLE_FIELDS,
   createKbRead,
   createKbSearch,
 } from '../../src/kb/tools-impl.mjs';
@@ -374,6 +375,82 @@ test('kb_search 的模型可见输出包含 documentId（模型走 documentId �
     searchResult.hits.length,
     'documentId 必须逐条出现，不能只留一个',
   );
+});
+
+/* -------------------------------------------------------------------------- */
+/* 4b. the boundary's direction: allowlist, not denylist                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The *direction* of the boundary is the thing worth pinning.
+ *
+ * A denylist is right about today's fields and wrong about tomorrow's: every new
+ * result field would default to **visible** until somebody remembered to add it to
+ * the list. This case invents a field nobody has named (`futureField`) and asserts
+ * it cannot reach the model text, while the card side — `presentationMeta` — still
+ * receives the complete value it always received (the token and the score are also
+ * outside the allowlist and still reach it).
+ */
+test('白名单外的新字段不进模型文本，而 presentationMeta 仍拿到完整 value', async () => {
+  // The list must be reviewable and must not already contain the future field,
+  // otherwise this case proves nothing.
+  assert.ok(Array.isArray(MODEL_VISIBLE_FIELDS), '白名单必须是可审阅的字段清单');
+  assert.equal(MODEL_VISIBLE_FIELDS.includes('futureField'), false,
+    '未来的字段不可能已经在白名单里');
+  for (const field of ['documentId', 'title', 'path', 'evidenceState', 'excerpt', 'coverage', 'truncated', 'document']) {
+    assert.ok(MODEL_VISIBLE_FIELDS.includes(field), `契约字段必须留在白名单里：${field}`);
+  }
+
+  const { searchOutput, readOutput } = kbOutputs();
+
+  /* ---- kb_search: an unnamed field at the envelope, in a hit and in coverage ---- */
+  const searchArgs = { query: '规划' };
+  const searchValue = JSON.parse(JSON.stringify(await realSearch()(searchArgs)));
+  searchValue.futureField = 'leak';
+  searchValue.hits[0].futureField = 'leak';
+  searchValue.coverage.futureField = 'leak';
+  searchValue.hits[0].resource = { ...searchValue.hits[0].resource, futureField: 'leak' };
+  assert.ok(JSON.stringify(searchValue).includes('leak'), 'fixture 必须真的带上了白名单外字段');
+
+  const modelText = searchOutput.render(searchArgs, searchValue).map((part) => part.text).join('\n');
+  assert.equal(modelText.includes('leak'), false,
+    '白名单外的字段默认不进模型文本（黑名单实现在这里会失败，这正是要改方向的原因）');
+  assert.equal(modelText.includes('futureField'), false, '连字段名都不出现，不只是值');
+  // The legitimate evidence is still there — this is a strip, not a blanking.
+  assert.match(modelText, /"documentId": "doc-1"/u);
+  assert.match(modelText, /"title": "2027 规划"/u);
+  assert.match(modelText, /"evidenceState": "fresh"/u);
+
+  /* ---- the same value, handed to the hook: complete, unstripped ---- */
+  // A proxy proves the hook reads *the object carrying the unknown field*, not a
+  // copy somebody pre-stripped for it.
+  const readKeys = [];
+  const observed = new Proxy(searchValue, {
+    get(target, key, receiver) {
+      readKeys.push(String(key));
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const meta = searchOutput.presentationMeta(searchArgs, observed);
+  assert.ok(readKeys.includes('hits'), '钩子必须从完整 value 上读结果');
+  assert.equal(JSON.stringify(observed).includes('leak'), true, '钩子拿到的 value 仍带着它');
+  assert.deepEqual(
+    meta.hits.map((hit) => hit.citationId),
+    searchValue.hits.map((hit) => hit.citationId),
+    'presentationMeta 仍拿到 citationId（同样在白名单之外，UI 专用）',
+  );
+  assert.deepEqual(meta.hits.map((hit) => hit.score), searchValue.hits.map((hit) => hit.score),
+    'presentationMeta 仍拿到 score');
+  assert.equal(meta.hits[0].href, '/plugins/ecpan-kb/open/citation-doc-1');
+  assert.equal('futureField' in meta, false, '卡片只画它认识的字段，不转发未知字段');
+
+  /* ---- kb_read: the body stays visible, the unnamed field does not ---- */
+  const readArgs = { citationId: 'citation-doc-1', maxChars: 100 };
+  const readValue = JSON.parse(JSON.stringify(await realRead()(readArgs)));
+  readValue.futureField = 'leak';
+  const readText = readOutput.render(readArgs, readValue).map((part) => part.text).join('\n');
+  assert.match(readText, /第一季度经营分析/u, '正文必须仍在模型文本里');
+  assert.equal(readText.includes('leak'), false, 'kb_read 的模型文本同样不得出现白名单外字段');
 });
 
 /* -------------------------------------------------------------------------- */

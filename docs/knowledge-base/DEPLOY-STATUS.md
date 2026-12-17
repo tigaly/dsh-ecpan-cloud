@@ -129,7 +129,11 @@ node -e "const s=require('node:fs').readFileSync('lib/index.js','utf8');for(cons
 
 ### 被外部依赖挡住（**先等官方连接器恢复**）
 - [ ] **面板启用 provider**（`bot-08e196aa97c5`）——需要连接器在线才能解析账号；
-- [ ] **授权群 `750780`**（`authorizedGroupIds`，空列表＝拒绝全部）；
+- [ ] **授权云盘群组空间 `750780`**（`groupDisks.authorizedSpaceIds`，空列表＝拒绝全部）。
+      **不是**「授权群」：`groups.authorizedGroupIds` 管的是 IM 群会话文件，`cloud/config.mjs` 的
+      group-disk 分支明确不读它（两者 id 都长得像数字，共用会让一个 IM 群的数字碰巧授权一个云盘空间）。
+      面板此前**没有**这个控件（只能建 group-disk Grant、无法授权空间，于是永远 `GROUP_NOT_AUTHORIZED`），
+      0.2.5 已补上「云盘群组空间」一栏 —— 这一条是本轮发现的产品缺口，不是配置疏漏。
 - [ ] **建并启用 `group-disk` Grant**（`groupId 750780`、`dirId` 留空＝空间根）。
 
 > 这三步都在云端实时校验账号（`cloud/management.mjs` 的 `currentAccount`），连接器离线时做不了，

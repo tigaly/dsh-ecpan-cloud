@@ -60,7 +60,23 @@ import { KbToolImplError, KB_READ_LATEST_UNAVAILABLE, createKbRead, createKbSear
 import { createKbToolDefinitions, createKbToolGate, syncExistingAgents } from './kb/tools.mjs';
 
 export const name = 'ecpan-cloud';
-export const inject = ['ecpanClient'];
+/**
+ * **不硬依赖 `ecpanClient`。**
+ *
+ * 历史上这里写的是 `inject: ['ecpanClient']`，后果是：只要上游 IM 连接器没起来
+ * （`im` 行被更高优先级层覆盖 → `imConnector` 缺 → `ecpanClient` 缺），本插件
+ * 就整体 `pending`，**连不依赖云连接的功能（知识库开关、面板、卡片、工具注册）
+ * 也一起不激活**。2026-12-17 实测：整条链 `im-connector-safe → im`、
+ * `im-connector-ecpan → imConnector`、`ecpan-cloud → ecpanClient` 全是 pending。
+ *
+ * 现在的契约：
+ * - 本插件**总能加载**，工具与界面照常注册；
+ * - 云调用时用惰性查找 `ctx.get('ecpanClient')`（见 apply 内的守卫），
+ *   取不到就返回具名错误 `ecpan-cloud-transport-unavailable`，而不是让插件消失。
+ *
+ * 一个可选兄弟没运行，不应该让本插件变成"不存在"。
+ */
+export const inject = [];
 
 function isObjectLike(value) {
   return value !== null && typeof value === 'object';
@@ -1037,7 +1053,7 @@ export async function installEcpanCloud(ctx, options = {}) {
   let kbProjection = null;
   try {
     // The injected property first (that form carries the calling fiber), then the
-    // uninjected service lookup: `ecpan-cloud` injects only `ecpanClient`, so in a
+    // uninjected service lookup: `ecpan-cloud` declares no hard injection, so in a
     // real Host the property read is the one that may fail and the lookup is what
     // still finds the registry. Both reads are guarded separately for that reason.
     let projections;

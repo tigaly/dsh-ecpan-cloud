@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile as execFileCallback } from 'node:child_process';
 import { access, mkdir, readFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -25,7 +25,10 @@ test('the packed tgz imports with no node_modules and keeps vendored provenance'
   });
   const [packed] = JSON.parse(stdout);
   assert.equal(packed.name, '@tigaly/dsh-ecpan-cloud');
-  assert.equal(packed.version, '0.2.0');
+  // 断言"打包版本 == package.json 版本"，而不是钉死一个字面量版本号。
+  // 钉死字面量的测试每次发版都要改，且它并未验证任何行为——真正的契约是两者一致。
+  const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+  assert.equal(packed.version, manifest.version);
   assert.ok(packed.files.some((entry) => entry.path === 'lib/index.js'));
   assert.ok(packed.files.some((entry) => entry.path === 'lib/client.js'));
   assert.ok(packed.files.some((entry) => entry.path === 'vendor/ecpan-cloud/adapter/src/index.js'));

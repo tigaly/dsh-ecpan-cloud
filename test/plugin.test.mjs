@@ -36,9 +36,13 @@ function ctxWith({ transport = createFakeTransport() } = {}) {
   return { ctx, client, transport };
 }
 
-test('the plugin declares the shared client as its only injection', () => {
+test('the plugin declares no hard injection, so a missing shared client cannot stop it loading', () => {
   assert.equal(name, 'ecpan-cloud');
-  assert.deepEqual(inject, ['ecpanClient']);
+  // 2026-12-17 契约变更（实测驱动）：原来写的是 ['ecpanClient']，结果是上游 IM 连接器
+  // 没起来时整个插件 `pending`，连不依赖云连接的知识库开关/面板/卡片/工具注册也一起消失。
+  // 现在改为零硬依赖：插件总能加载，云调用时才惰性 `ctx.get('ecpanClient')`，
+  // 拿不到就返回具名 `ecpan-cloud-transport-unavailable`。
+  assert.deepEqual(inject, []);
 });
 
 test('installing publishes ctx.ecpanCloud and creates only its own files', async (t) => {

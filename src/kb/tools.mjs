@@ -34,6 +34,11 @@
  * whole file is exercised with fakes.
  */
 
+// The one thing this layer does not own: the *shape* of a hit's presentation. The
+// body module owns that shape (`./tools-impl.mjs`), so the output hook delegates to
+// it instead of carrying a second copy that could drift.
+import { kbPresentationMeta } from './tools-impl.mjs';
+
 /**
  * The two tool names this switch owns. Frozen because it doubles as the deny
  * mask: a mask that a caller could append to would silently widen the gate.
@@ -178,6 +183,13 @@ const KB_READ_PARAMETERS = deepFreeze({
  * would either reject their fields or force this file to own their contract.
  * `render` is the only thing a body cannot own, because the kernel requires it
  * on the definition.
+ *
+ * `presentationMeta` is the kernel's optional **presentation** hook
+ * (`ToolOutputDefinition.presentationMeta?(args, value)`): the Host stores its
+ * return value on the tool result node (`block.meta`) for the Client card, while
+ * `render` stays the only thing the *model* sees. That split is why the card's
+ * fields — the open-route `href` above all — never reach the conversation: passing
+ * them through the value would put a UI link in the model's context.
  */
 const KB_OUTPUT = Object.freeze({
   schema: deepFreeze({ type: 'object', additionalProperties: true }),
@@ -190,7 +202,22 @@ const KB_OUTPUT = Object.freeze({
     }
     return [{ type: 'text', text: typeof text === 'string' ? text : String(value) }];
   },
+  presentationMeta(_args, value) {
+    // `null` is the honest "this shape has no presentation" answer; a thrown hook
+    // would blank the card, and an empty `{ hits: [] }` would render as "no matches".
+    return kbPresentationMeta(value) ?? null;
+  },
 });
+
+/**
+ * The output keys this module declares, by name, derived from {@link KB_OUTPUT}.
+ *
+ * Exists so a check or an operator can answer "is the presentation hook actually
+ * declared?" without calling it and without trusting a hardcoded string: the list is
+ * computed from the same object the kernel reads, so it cannot claim a hook that is
+ * not there (and `JSON.stringify` of this module is the witness).
+ */
+export const KB_OUTPUT_HOOKS = Object.freeze(Object.keys(KB_OUTPUT));
 
 /**
  * Best-effort root hint for the search description.

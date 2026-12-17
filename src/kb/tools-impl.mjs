@@ -80,6 +80,13 @@ export const KB_READ_MAX_CHARS = 120_000;
 /** Same bound `index-store.mjs` uses, so a query accepted here is indexable. */
 const KB_QUERY_MAX_CHARS = 1_024;
 
+/**
+ * The one route a card row may link to: `GET /plugins/ecpan-kb/open/:citationId`
+ * (`./open.mjs:47`). Spelled out rather than imported so this module keeps its
+ * "every collaborator is injected, no sibling import" property.
+ */
+const OPEN_ROUTE_PREFIX = '/plugins/ecpan-kb/open/';
+
 const CITATION_ID_MAX_CHARS = 8_192;
 const IDENTIFIER_MAX_CHARS = 512;
 const PATH_MAX_CHARS = 1_024;
@@ -523,7 +530,136 @@ function coverageOf(rawCoverage, roots, bodyIndex) {
   if (Number.isSafeInteger(source.scannedCount) && source.scannedCount >= 0) {
     coverage.scannedCount = source.scannedCount;
   }
+  // Failures are reduced to their **stable codes** before they reach the model:
+  // "one root failed" is the diagnostic a caller needs, while a failure's
+  // `resource.id` is a space identifier that must not become a visible field (the
+  // same rule the hit allowlist follows). One code per failure keeps the count
+  // exact, which is all the card renders ("N 组根读取失败").
+  if (Array.isArray(source.failures) && source.failures.length > 0) {
+    coverage.failures = source.failures.slice(0, 1_000).map((failure) => {
+      const code = failure?.code;
+      return typeof code === 'string' && STABLE_CODE.test(code) ? code : KB_UPSTREAM_INVALID;
+    });
+  }
   return coverage;
+}
+
+/**
+ * The Host-built open route for one citation token.
+ *
+ * A hit never carries a URL: the only address a session may hold is the
+ * auth-required route that re-verifies the Grant on every click (DESIGN §7.5), so
+ * the Host derives it here from the token it just minted. The token is encoded as
+ * one path segment — a token can contain neither `/` nor anything that escapes the
+ * route — and a hit without a token yields no `href` at all, which is what makes
+ * the card render plain text instead of a link that would 404.
+ *
+ * @param {unknown} citationId
+ * @returns {string|undefined}
+ */
+function openHrefOf(citationId) {
+  const token = textOf(citationId, CITATION_ID_MAX_CHARS);
+  if (token === undefined) return undefined;
+  return `${OPEN_ROUTE_PREFIX}${encodeURIComponent(token)}`;
+}
+
+/**
+ * One card row for a hit — the render contract, not a second copy of the result.
+ *
+ * Only the fields a card draws are carried. `href` is the Host-built route (the
+ * hit itself still holds the token, never an address), and `score`/`excerpt` are
+ * what the card needs to rank and preview without re-reading the whole result.
+ *
+ * @param {object} hit a normalized hit (already scoped and allowlisted)
+ * @returns {object}
+ */
+function presentationHitOf(hit) {
+  const row = {};
+  if (hit.title !== undefined) row.title = hit.title;
+  if (hit.path !== undefined) row.path = hit.path;
+  if (hit.citationId !== undefined) row.citationId = hit.citationId;
+  const href = openHrefOf(hit.citationId);
+  if (href !== undefined) row.href = href;
+  row.score = Number.isFinite(hit.score) ? hit.score : 0;
+  if (hit.excerpt !== undefined) row.excerpt = hit.excerpt;
+  if (hit.evidenceState !== undefined) row.evidenceState = hit.evidenceState;
+  return row;
+}
+
+/**
+ * Coverage as the card shows it — a projection of the value's own `coverage`.
+ *
+ * `failures` is already a list of stable codes by the time it is here
+ * (`coverageOf` reduces it), so this only normalizes the two numbers and keeps the
+ * optional list. It never invents a failure and never upgrades `complete`.
+ *
+ * @param {unknown} coverage the value's coverage block
+ * @returns {{complete: true|false|'unknown', scannedCount: number, failures?: string[]}}
+ */
+function presentationCoverageOf(coverage) {
+  const source = isObjectLike(coverage) ? coverage : {};
+  const output = {
+    complete: KB_COVERAGE_VALUES.includes(source.complete) ? source.complete : 'unknown',
+    scannedCount: Number.isSafeInteger(source.scannedCount) && source.scannedCount >= 0
+      ? source.scannedCount
+      : 0,
+  };
+  if (Array.isArray(source.failures) && source.failures.length > 0) {
+    output.failures = source.failures
+      .slice(0, 1_000)
+      .map((code) => (typeof code === 'string' && STABLE_CODE.test(code) ? code : KB_UPSTREAM_INVALID));
+  }
+  return output;
+}
+
+/**
+ * The presentation meta for one tool result — the **`output.presentationMeta`**
+ * hook's implementation (`./tools.mjs` `KB_OUTPUT`).
+ *
+ * It is a pure function of the tool's own return value, and that is the point: the
+ * kernel persists this object on the tool result node (`block.meta`) for the Client
+ * card, while `render()` prints only the value. So no UI field is duplicated into
+ * the model-visible text — `href` in particular exists **only** here, because a
+ * session must never hold a link it could be tricked into trusting (`./open.mjs`).
+ *
+ * Two shapes, because the two tools answer two different questions:
+ * - `kb_search` → `{ hits, coverage }` (the hits that survived filtering).
+ * - `kb_read`   → `{ document, truncated }` (one body: title/path/revision head).
+ *
+ * @param {unknown} value a tool result value (`kb_search`'s hit list envelope or
+ *   `kb_read`'s flat document body)
+ * @returns {object|undefined} `undefined` for anything else, so the hook never
+ *   fabricates meta for a shape it does not own
+ */
+export function kbPresentationMeta(value) {
+  if (!isObjectLike(value)) return undefined;
+
+  if (Array.isArray(value.hits)) {
+    return Object.freeze({
+      hits: Object.freeze(value.hits.filter(isObjectLike).map(presentationHitOf)),
+      coverage: Object.freeze(presentationCoverageOf(value.coverage)),
+    });
+  }
+
+  if (value.citationId === undefined) return undefined;
+
+  // `kb_read`: a card that reused the hit shape would print 「没有命中」 for a
+  // successful read. The body itself is deliberately left out — the card shows a
+  // head (title/path/revision) plus a truncation notice, never a second copy of up
+  // to 40KB of text.
+  const document = { citationId: value.citationId };
+  const title = textOf(value.title, TITLE_MAX_CHARS);
+  if (title !== undefined) document.title = title;
+  const path = textOf(value.path, PATH_MAX_CHARS);
+  if (path !== undefined) document.path = path;
+  const revision = revisionOf(value.revision);
+  if (revision !== undefined) document.revision = revision;
+  const href = openHrefOf(value.citationId);
+  if (href !== undefined) document.href = href;
+  return Object.freeze({
+    document: Object.freeze(document),
+    truncated: value.truncated === true,
+  });
 }
 
 /**
@@ -816,6 +952,10 @@ export function createKbRead({
     const revision = revisionOf(payload.revision, body.revision);
     if (revision !== undefined) result.revision = revision;
 
+    // The card's single-document meta is derived from this value by the
+    // `output.presentationMeta` hook (`kbPresentationMeta` above), not stored here:
+    // the value is what `render()` prints to the model, and a UI head (title, path,
+    // revision, open-route href) must not become part of it.
     return deepFreeze(result);
   };
 }

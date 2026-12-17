@@ -19,6 +19,19 @@
  *    (`../kb/citation.mjs`). An empty `url` therefore renders as text, and a
  *    non-http/relative URL (`javascript:`, `data:`, …) is refused as well — a
  *    synthesised or hostile href is worse than no link at all.
+ * 4. **A single document is not a hit list.** `kb_read` returns one body
+ *    (`{ citationId, text, title, path, revision, truncated }`), so feeding it to
+ *    the hit renderer would print 「没有命中」 for a *successful* read — a false
+ *    miss, which reads as evidence of absence. `meta.document`
+ *    (`KB_OUTPUT.presentationMeta` in `../kb/tools.mjs`, computed from the
+ *    `kb_read` value) is rendered by its own branch, and a raw flat read body is
+ *    accepted as that same branch so a Host that forwards the result instead of
+ *    the meta still cannot produce the lie.
+ *
+ * Where the meta comes from: `render(meta)` is handed the kernel's persisted
+ * `output.presentationMeta(args, value)` for this call (`block.meta` on the result
+ * node — see `./index.mjs`). The model-visible text of a call is `render()`'s
+ * output and carries none of these card fields; this file never parses that text.
  *
  * The Host adapts these descriptions to React `h()` or the DOM; this file imports
  * nothing, holds no state, and never touches `window`.
@@ -40,12 +53,15 @@ const COPY = Object.freeze({
     searchTitle: '知识库检索结果',
     readTitle: '知识库读取结果',
     subtitle: '命中 {count} 条',
+    documentSubtitle: '正文 {count} 篇',
     empty: '没有命中',
     coverageComplete: '覆盖完整（已扫描 {scanned}）',
     coverageIncomplete: '覆盖不完整（已扫描 {scanned}）',
     coverageUnknown: '，完整度无法确认（群空间无精确完整性证明）',
     coverageFailures: '；{count} 组根读取失败',
     staleBadge: '摘录可能过期',
+    truncatedNotice: '正文已截断，仅展示部分正文',
+    revisionLine: '版本：{value}',
     indexLine: '索引：{state}',
     untitled: '未命名条目',
   }),
@@ -53,12 +69,15 @@ const COPY = Object.freeze({
     searchTitle: 'Knowledge base search results',
     readTitle: 'Knowledge base read',
     subtitle: '{count} hit(s)',
+    documentSubtitle: '{count} document(s)',
     empty: 'No hits',
     coverageComplete: 'Coverage complete ({scanned} scanned)',
     coverageIncomplete: 'Coverage incomplete ({scanned} scanned)',
     coverageUnknown: '; completeness cannot be confirmed (group spaces carry no completeness proof)',
     coverageFailures: '; {count} root(s) failed',
     staleBadge: 'excerpt may be stale',
+    truncatedNotice: 'the body is truncated; only part of it is shown',
+    revisionLine: 'Revision: {value}',
     indexLine: 'Index: {state}',
     untitled: 'Untitled hit',
   }),
@@ -91,15 +110,57 @@ function textOf(value) {
 /**
  * The hits to render.
  *
- * `kb_search` returns `{ hits, … }`; `kb_read` returns a single document. Both are
- * accepted, and a malformed `meta` yields no rows instead of throwing: a card that
- * throws blanks the whole tool result, while an empty card still shows coverage.
+ * `kb_search` returns `{ hits, … }`; a single hit may also arrive as `hit`/`doc`
+ * from a Host that forwards one row. A malformed `meta` yields no rows instead of
+ * throwing: a card that throws blanks the whole tool result, while an empty card
+ * still shows coverage.
  */
 function hitsOf(meta) {
   if (!isObject(meta)) return [];
   if (Array.isArray(meta.hits)) return meta.hits.filter(isObject);
-  const single = meta.document ?? meta.doc ?? meta.hit;
+  if (isObject(meta.document)) return []; // the single-document branch owns it
+  const single = meta.hit ?? meta.doc;
   return isObject(single) ? [single] : [];
+}
+
+/**
+ * The single-document branch, when this meta describes one document.
+ *
+ * Two accepted shapes, in order:
+ *
+ * 1. `meta.document` — what `kb_read`'s presentation hook emits
+ *    (`KB_OUTPUT.presentationMeta` in `../kb/tools.mjs`).
+ * 2. a flat `kb_read` body (`{ citationId, title, path, text | textLength, … }`) —
+ *    so a Host that forwards the raw result instead of the meta still gets a card
+ *    instead of a false 「没有命中」.
+ *
+ * @returns {object|undefined} `undefined` for a hit list (or an empty meta).
+ */
+function documentOf(meta) {
+  if (!isObject(meta)) return undefined;
+  if (isObject(meta.document)) {
+    const document = { ...meta.document };
+    // `truncated` is a sibling of `document` in the tool's meta; accept it inside
+    // the document too, so either placement is legible as a cut.
+    if (typeof document.truncated !== 'boolean' && typeof meta.truncated === 'boolean') {
+      document.truncated = meta.truncated;
+    }
+    return document;
+  }
+  if (Array.isArray(meta.hits)) return undefined;
+  const isBody = typeof meta.text === 'string' || Number.isSafeInteger(meta.textLength);
+  if (!isBody) return undefined;
+  const document = { citationId: meta.citationId, title: meta.title, path: meta.path, href: meta.href };
+  if (isObject(meta.revision)) document.revision = meta.revision;
+  if (typeof meta.truncated === 'boolean') document.truncated = meta.truncated;
+  return document;
+}
+
+/** The version a document head shows: the revision's `version`, else its parser. */
+function revisionValueOf(document) {
+  const revision = isObject(document?.revision) ? document.revision : undefined;
+  if (revision === undefined) return undefined;
+  return textOf(revision.version) ?? textOf(revision.parserVersion);
 }
 
 /**
@@ -109,13 +170,17 @@ function hitsOf(meta) {
  * set to `''`) so a Host that does `row.href && h('a', …)` cannot be fooled by an
  * empty string, and so a "renders as text" path is the default rather than a
  * special case.
+ *
+ * `hit.href` is the Host-built open route (`/plugins/ecpan-kb/open/<token>`);
+ * `hit.url` is the legacy field. Both go through the same screen — a route the
+ * Host built is not automatically trusted just because it came from the Host.
  */
 function rowOf(hit, index, copy) {
   const title = textOf(hit.title);
   const path = textOf(hit.path);
   const label = title ?? path ?? textOf(hit.documentId) ?? copy.untitled;
   const secondary = path !== undefined && path !== label ? path : undefined;
-  const rawUrl = textOf(hit.url);
+  const rawUrl = textOf(hit.href) ?? textOf(hit.url);
 
   const row = { label, stale: hit.evidenceState === 'stale' || hit.stale === true };
   if (secondary !== undefined) row.secondary = secondary;
@@ -175,15 +240,30 @@ function indexLineOf(meta, copy) {
  * assert the visible content without a DOM or a React tree.
  */
 function renderCard(key, meta, copy) {
-  const hits = hitsOf(meta);
-  const rows = hits.map((hit, index) => rowOf(hit, index, copy));
-  const coverage = coverageOf(meta, copy);
+  const document = documentOf(meta);
+  const hits = document === undefined ? hitsOf(meta) : [];
+  const rows = document === undefined
+    ? hits.map((hit, index) => rowOf(hit, index, copy))
+    : [rowOf(document, 0, copy)];
   const title = key === 'kb_read' ? copy.readTitle : copy.searchTitle;
-  const subtitle = format(copy.subtitle, { count: rows.length });
+  const subtitle = document === undefined
+    ? format(copy.subtitle, { count: rows.length })
+    : format(copy.documentSubtitle, { count: rows.length });
   const indexLine = indexLineOf(meta, copy);
+  const revisionValue = document === undefined ? undefined : revisionValueOf(document);
+  const truncated = document !== undefined && document.truncated === true;
 
-  const lines = [coverage.text];
+  // Coverage describes a *scan*. A read performs none, so a read without a coverage
+  // block reports `coverage: null` rather than a fabricated 「已扫描 0」 — the latter
+  // would describe a scan that never happened. A Host that does supply one keeps the
+  // existing rule unchanged (`complete !== true` must still be said out loud).
+  const coverageApplies = document === undefined || isObject(meta?.coverage);
+  const coverage = coverageApplies ? coverageOf(meta, copy) : null;
+
+  const lines = coverage === null ? [] : [coverage.text];
   if (indexLine !== undefined) lines.push(indexLine);
+  if (revisionValue !== undefined) lines.push(format(copy.revisionLine, { value: revisionValue }));
+  if (truncated) lines.push(copy.truncatedNotice);
   if (rows.length === 0) lines.push(copy.empty);
 
   const textParts = [title, subtitle];
@@ -192,7 +272,7 @@ function renderCard(key, meta, copy) {
   }
   textParts.push(...lines);
 
-  return {
+  const card = {
     kind: 'card',
     key,
     title,
@@ -201,10 +281,18 @@ function renderCard(key, meta, copy) {
     empty: rows.length === 0,
     rows,
     coverage,
-    coverageText: coverage.text,
+    coverageText: coverage === null ? '' : coverage.text,
     lines,
     text: textParts.join('\n'),
   };
+  if (document !== undefined) {
+    // A Host needs one flag to tell the two layouts apart; the fields a card draws
+    // stay in `rows`, so there is exactly one place a row's label/link comes from.
+    card.document = true;
+    card.truncated = truncated;
+    if (revisionValue !== undefined) card.revision = revisionValue;
+  }
+  return card;
 }
 
 /**

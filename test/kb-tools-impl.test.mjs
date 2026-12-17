@@ -5,12 +5,16 @@ import { createCitation, decodeCitation } from '../src/kb/citation.mjs';
 import {
   CITATION_MISSING_PARSER_VERSION,
   KB_COVERAGE_VALUES,
+  KB_INDEX_CHUNK_DEFAULT,
+  KB_INDEX_CHUNK_MAX,
   KB_NO_EVIDENCE,
   KB_READ_MAX_CHARS,
   KB_SEARCH_LIMIT_DEFAULT,
   KbToolImplError,
+  createKbIndex,
   createKbRead,
   createKbSearch,
+  kbModelView,
 } from '../src/kb/tools-impl.mjs';
 
 /**
@@ -588,4 +592,291 @@ test('kb_read truncates to maxChars, reports the full length, and never returns 
 
   // Nothing reached readKnowledge for any of the refused calls above.
   assert.equal(reads.length, 1, 'exactly one body fetch: the truncated read');
+});
+
+/* -------------------------------------------------------------------------- */
+/* 7. kb_index: a bounded receipt, never a re-computation                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * One root's crawl result, in `src/kb/ingest.mjs`'s own shape.
+ *
+ * Every number here is written down by the test rather than produced by a crawl:
+ * the one property worth proving about `createKbIndex` is that it **forwards** the
+ * pipeline's counts, and a number the body computed itself could not prove that.
+ */
+function crawlResult(overrides = {}) {
+  return {
+    documents: 3,
+    filesSeen: 5,
+    bytesRead: 1_024,
+    skipped: { unsupported: 1, tooLarge: 0, unchanged: 1 },
+    truncated: false,
+    stopReason: null,
+    failures: [],
+    ...overrides,
+  };
+}
+
+/** `createKbIndex` plus a `runIndex` double that records what it was handed. */
+function createIndex({ results = [], now = () => CLOCK, runIndex } = {}) {
+  const calls = [];
+  const kbIndex = createKbIndex({
+    runIndex: runIndex ?? (async (input) => {
+      calls.push(input);
+      return { results };
+    }),
+    now,
+  });
+  return { kbIndex, calls };
+}
+
+/** A named refusal: the stable code, plus the fixed diagnostic reason. */
+function indexRejection(code, reason) {
+  return rejection((error) => {
+    assert.equal(error.code, code);
+    if (reason !== undefined) assert.equal(error.reason, reason);
+    return true;
+  });
+}
+
+test('kb_index 原样透传 {rootIds, chunk}：缺省 chunk=120，1 与 500 两端都收', async () => {
+  const { kbIndex, calls } = createIndex({ results: [{ rootId: 'group-disk-750780', result: crawlResult() }] });
+
+  const result = await kbIndex({ rootIds: ['group-disk-750780'], chunk: 500 });
+  assert.deepEqual({ ...calls[0] }, { rootIds: ['group-disk-750780'], chunk: 500 },
+    'rootIds 与 chunk 必须原样到达 runIndex：夹紧或改写会让“本次处理了 N 个”变成谎话');
+  assert.equal(result.chunk, 500, '回答里回显的是真的用的那个 chunk');
+  assert.equal(result.observedAt, CLOCK);
+  assert.equal(calls.length, 1);
+
+  await kbIndex({});
+  // The Host maps an absent `rootIds` to "every granted root"; this body must hand
+  // that absence through instead of inventing a list.
+  assert.equal(Object.hasOwn(calls[1], 'rootIds'), true);
+  assert.equal(calls[1].rootIds, undefined, '不传 rootIds 时透传 undefined，不自行展开成“全部根”');
+  assert.equal(calls[1].chunk, KB_INDEX_CHUNK_DEFAULT, '缺省 chunk 是文档里的 120');
+  assert.equal(KB_INDEX_CHUNK_DEFAULT, 120);
+
+  // Both ends of the accepted range, because a test that only feeds invalid values
+  // cannot tell "refuses 0 and 501" from "refuses everything".
+  await kbIndex({ chunk: 1 });
+  await kbIndex({ chunk: KB_INDEX_CHUNK_MAX });
+  assert.equal(calls[2].chunk, 1);
+  assert.equal(calls[3].chunk, KB_INDEX_CHUNK_MAX);
+  assert.equal(KB_INDEX_CHUNK_MAX, 500);
+});
+
+test('chunk 0/501/2.5/"2" 全部具名拒绝：拒绝发生在任何抓取之前，不夹紧、不猜', async () => {
+  for (const chunk of [0, 501, 2.5, '2', -1, 1.5]) {
+    const { kbIndex, calls } = createIndex({ results: [{ rootId: 'r', result: crawlResult() }] });
+    await assert.rejects(
+      kbIndex({ chunk }),
+      indexRejection('KB_INVALID_ARGUMENT', 'chunk-not-an-integer-in-range'),
+      `chunk=${JSON.stringify(chunk)} 必须是 KB_INVALID_ARGUMENT`,
+    );
+    // Refused *before* the crawl: a clamped 501→500 would make a caller believe nine
+    // times more of the corpus was indexed than really was.
+    assert.equal(calls.length, 0, `chunk=${JSON.stringify(chunk)} 必须在 runIndex 之前被拒`);
+  }
+});
+
+test('两个根一个 truncated：continues 只由 truncated 决定，totals 是各根的精确求和', async () => {
+  const { kbIndex } = createIndex({
+    results: [
+      {
+        rootId: 'group-disk-750780',
+        result: crawlResult({ documents: 2, filesSeen: 5, bytesRead: 100, truncated: true, stopReason: 'max-files' }),
+      },
+      {
+        rootId: 'group-disk-517025',
+        result: crawlResult({
+          documents: 4,
+          filesSeen: 9,
+          bytesRead: 900,
+          skipped: 7,
+          truncated: false,
+          stopReason: null,
+          failures: [{ code: 'READ_FAILED' }],
+        }),
+      },
+    ],
+  });
+
+  const result = await kbIndex({});
+  assert.equal(result.continues, true, '任一根 truncated 就说明还有没入库的文件');
+  assert.deepEqual({ ...result.totals }, { documents: 6, filesSeen: 14, bytesRead: 1_000, failures: 1 },
+    'totals 是各根精确求和，不是任何单一根的数字');
+  assert.deepEqual(result.roots.map((root) => root.rootId), ['group-disk-750780', 'group-disk-517025'],
+    '每根一条回执，顺序与 runIndex 给的一致');
+  assert.deepEqual({ ...result.roots[0].skipped }, { unsupported: 1, tooLarge: 0, unchanged: 1 },
+    'ingest 的 skipped 桶原样转发');
+  assert.equal(result.roots[1].skipped, 7, '普通计数也原样转发，不被拆成三个桶');
+  assert.equal(result.roots[0].truncated, true);
+  assert.equal(result.roots[0].stopReason, 'max-files');
+  assert.equal(result.roots[1].stopReason, null);
+
+  // `stopReason` and `failures` do NOT decide `continues`: a root that stopped for a
+  // reason but reported no truncation is finished, and one that failed a file while
+  // finishing is finished too.
+  const finished = createIndex({
+    results: [{
+      rootId: 'r1',
+      result: crawlResult({ truncated: false, stopReason: 'max-files', failures: [{ code: 'READ_FAILED' }] }),
+    }],
+  });
+  assert.equal((await finished.kbIndex({})).continues, false, 'stopReason 与 failures 都不决定 continues');
+
+  const both = createIndex({
+    results: [
+      { rootId: 'r1', result: crawlResult({ truncated: true }) },
+      { rootId: 'r2', result: crawlResult({ truncated: true }) },
+    ],
+  });
+  assert.equal((await both.kbIndex({})).continues, true);
+
+  // A pipeline that said nothing about skips must not become a confident 0.
+  const absent = createIndex({ results: [{ rootId: 'r', result: crawlResult({ skipped: undefined }) }] });
+  const noSkips = await absent.kbIndex({});
+  assert.equal('skipped' in noSkips.roots[0], false, '管线没说就是没说，不能变成确定的 0');
+});
+
+test('runIndex 抛稳定 code 时原样保留（不是 UPSTREAM_REJECTED），消息不进入错误', async () => {
+  const kbIndex = createKbIndex({
+    runIndex: async () => {
+      const error = new Error('crawl failed at C:\\Users\\someone\\云空间\\薪资表.xlsx');
+      error.code = 'KB_INGEST_CRAWLER_UNAVAILABLE';
+      throw error;
+    },
+  });
+  await assert.rejects(kbIndex({}), (error) => {
+    assert.ok(error instanceof KbToolImplError, `expected KbToolImplError, got ${String(error)}`);
+    // The pipeline's own vocabulary survives: an operator needs to know the crawler
+    // was unavailable, not that "something upstream was invalid".
+    assert.equal(error.code, 'KB_INGEST_CRAWLER_UNAVAILABLE');
+    assert.equal(error.reason, 'index-run-threw');
+    // A provider message can carry a path or a file name, so the message is this
+    // module's fixed text, never the thrown one.
+    assert.equal(error.message.includes('薪资表'), false, '处理器消息里的路径/文件名不得进入错误');
+    return true;
+  });
+
+  // No usable code: fall back by name rather than trusting an arbitrary string.
+  const noCode = createKbIndex({ runIndex: async () => { throw new Error('boom'); } });
+  await assert.rejects(noCode({}), indexRejection('KB_UPSTREAM_INVALID', 'index-run-threw'));
+});
+
+test('result 缺 documents 或 truncated 不是布尔：KB_UPSTREAM_INVALID，不当成 0、不猜', async () => {
+  const cases = [
+    ['documents 缺失', { documents: undefined }, 'index-run-result-documents'],
+    ['documents 为负', { documents: -1 }, 'index-run-result-documents'],
+    ['documents 是小数', { documents: 1.5 }, 'index-run-result-documents'],
+    ['filesSeen 缺失', { filesSeen: undefined }, 'index-run-result-files-seen'],
+    ['bytesRead 缺失', { bytesRead: undefined }, 'index-run-result-bytes-read'],
+    ['truncated 缺失', { truncated: undefined }, 'index-run-result-truncated'],
+    ['truncated 是字符串', { truncated: 'yes' }, 'index-run-result-truncated'],
+    ['truncated 是 0', { truncated: 0 }, 'index-run-result-truncated'],
+    ['failures 不是数组', { failures: undefined }, 'index-run-result-failures'],
+    ['stopReason 不是字符串', { stopReason: 42 }, 'index-run-result-stop-reason'],
+  ];
+  for (const [label, patch, reason] of cases) {
+    const { kbIndex } = createIndex({ results: [{ rootId: 'group-disk-750780', result: crawlResult(patch) }] });
+    await assert.rejects(kbIndex({}), indexRejection('KB_UPSTREAM_INVALID', reason), label);
+  }
+
+  // The envelope and the entry itself get the same treatment: a shape this file cannot
+  // read is a refusal, and the reason names which level was unreadable.
+  const envelope = createKbIndex({ runIndex: async () => ({ results: 'not-an-array' }) });
+  await assert.rejects(envelope({}), indexRejection('KB_UPSTREAM_INVALID', 'index-run-envelope'));
+
+  const noRootId = createIndex({ results: [{ rootId: '', result: crawlResult() }] });
+  await assert.rejects(noRootId.kbIndex({}), indexRejection('KB_UPSTREAM_INVALID', 'index-run-result-root-id'));
+
+  const noResult = createIndex({ results: [{ rootId: 'r' }] });
+  await assert.rejects(noResult.kbIndex({}), indexRejection('KB_UPSTREAM_INVALID', 'index-run-result'));
+});
+
+test('failures 只留 code：id/name/stage 一律不进结果，数量仍与 totals 一致', async () => {
+  const failure = {
+    id: 'file-9001',
+    name: '薪资表.xlsx',
+    stage: 'extract',
+    code: 'EXTRACT_FAILED',
+    message: '内部路径',
+  };
+  const { kbIndex } = createIndex({
+    results: [{
+      rootId: 'group-disk-750780',
+      result: crawlResult({ failures: [failure, { code: 'READ_FAILED' }] }),
+    }],
+  });
+
+  const result = await kbIndex({});
+  assert.deepEqual([...result.roots[0].failures], ['EXTRACT_FAILED', 'READ_FAILED'],
+    '只保留稳定 code，顺序不变');
+  assert.equal(result.totals.failures, 2, '总数与 failures 的条数一致，列表不被截断');
+
+  // A failure list is a diagnostic, not a second way to leak a corpus: the space/file
+  // identifier, the file name and the stage are all gone.
+  const serialized = JSON.stringify(result);
+  for (const leak of ['file-9001', '薪资表', '"stage"', '内部路径']) {
+    assert.equal(serialized.includes(leak), false, `failures 不得携带 ${leak}`);
+  }
+
+  // A value that merely looks like a code is not forwarded either: an unstable code is
+  // replaced by the stable placeholder, and the count stays honest.
+  const unstable = createIndex({
+    results: [{
+      rootId: 'r',
+      result: crawlResult({ failures: [{ code: 'read failed' }, { code: 'ok_but has space' }, {}, null] }),
+    }],
+  });
+  const replaced = await unstable.kbIndex({});
+  assert.deepEqual([...replaced.roots[0].failures],
+    ['KB_UPSTREAM_INVALID', 'KB_UPSTREAM_INVALID', 'KB_UPSTREAM_INVALID', 'KB_UPSTREAM_INVALID']);
+  assert.equal(replaced.totals.failures, 4, '被替换的条目仍计入总数，不能悄悄少报');
+});
+
+/* -------------------------------------------------------------------------- */
+/* 8. kbModelView's projection of a kb_index result                           */
+/* -------------------------------------------------------------------------- */
+
+test('kbModelView 投影 kb_index 结果：抓取回执全在，非白名单字段（含嵌套）被隐藏', async () => {
+  const { kbIndex } = createIndex({
+    results: [{
+      rootId: 'group-disk-750780',
+      result: crawlResult({
+        documents: 1,
+        filesSeen: 2,
+        bytesRead: 3,
+        truncated: true,
+        stopReason: 'chunk-limit',
+        failures: [{ code: 'READ_FAILED' }],
+      }),
+    }],
+  });
+  const value = await kbIndex({ rootIds: ['group-disk-750780'] });
+
+  // A copy that carries extra fields, so the allowlist is exercised on the fields it
+  // must remove instead of only on a value that happened to be clean.
+  const withExtras = {
+    ...value,
+    crawlTimeMs: 12_345,
+    roots: value.roots.map((root) => ({
+      ...root,
+      absolutePath: 'C:\\Users\\someone\\薪资表.xlsx',
+      nested: { deeper: 1 },
+    })),
+    totals: { ...value.totals, providerQuota: 'leaked' },
+  };
+  const view = kbModelView(withExtras);
+
+  // Every field this tool publishes must be publishable: a receipt missing `continues`
+  // or `totals` would tell the model a different story than the pipeline did.
+  assert.deepEqual(view, { ...value });
+  assert.equal('crawlTimeMs' in view, false);
+  assert.equal('absolutePath' in view.roots[0], false, '嵌套在 roots[] 里的未知字段同样要藏');
+  assert.equal('nested' in view.roots[0], false);
+  assert.equal('providerQuota' in view.totals, false);
+  assert.equal(JSON.stringify(view).includes('薪资表'), false);
 });

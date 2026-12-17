@@ -1689,15 +1689,23 @@ export async function installEcpanCloud(ctx, options = {}) {
   // takes the host down at startup (`cloud-host.mjs:126-134`).
   ready.catch(() => undefined);
 
-  const client = typeof ctx.get === 'function' ? ctx.get('ecpanClient') : undefined;
+  // Resolve the shared client **per use**, never once here.
+  //
+  // 这里曾经是 `const client = ctx.get('ecpanClient')`：连接器把 `ecpanClient` 提供给
+  // 服务容器是在本插件 apply 之后几百毫秒（冷启动时还要等它自己的 adapter 连上），所以
+  // 那一次读取拿到的永远是 `undefined`，之后每一次云调用都报
+  // `ecpan-cloud-unavailable / ecpan-client-absent`——服务明明已经在，消费者却记死了
+  // "它不存在"。传一个解析器让 `CloudConnection` 每次按对象身份重取即可。
+  const resolveClient = () => (typeof ctx.get === 'function' ? ctx.get('ecpanClient') : undefined);
   const connection = new CloudConnection({
-    client,
+    client: resolveClient,
     epochStore,
     verifyIdentity: config.verifyIdentity,
     logger,
   });
   if (!connection.available) {
-    logger?.warn?.('[ecpan-cloud] ctx.ecpanClient is unavailable; every cloud call will report ecpan-cloud-unavailable',
+    // 记一行就够，但措辞必须说清"之后还会重新解析"，否则运维会把它读成永久不可用。
+    logger?.warn?.('[ecpan-cloud] ctx.ecpanClient is not published yet; the connector provides it shortly after apply and every call re-resolves it',
       connection.unavailabilityReason);
   }
 

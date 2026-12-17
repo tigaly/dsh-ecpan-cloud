@@ -204,3 +204,47 @@ test('invalidate() drops one provider or everything', async (t) => {
   connection.invalidate();
   assert.equal(connection.cache.size, 0);
 });
+
+/**
+ * 回归：连接器**晚到**的 `ecpanClient` 必须被后续调用取到。
+ *
+ * 这个 bug 的真实形状：本插件 `apply()` 里把 `ctx.get('ecpanClient')` 读成 `undefined`
+ * 并存进 `CloudConnection`，而连接器是在本插件之后几百毫秒（冷启动时还要等它自己的
+ * adapter 连上）才 `provide('ecpanClient')`。结果服务明明已经在，每一次云调用却都报
+ * `ecpan-cloud-unavailable / ecpan-client-absent`——面板永远显"未就绪"。
+ *
+ * 断言刻意分成两半：安装时确实**还不可用**（不能假装能用），服务出现后同一个 connection
+ * **立刻**可用并能解析出账号（不能记死那个 undefined）。
+ */
+test('晚到的 ecpanClient 会被后续调用取到（安装时读到 undefined 不算数）', async (t) => {
+  let published;
+  const { connection } = await connectionFor(t, { client: () => published });
+
+  assert.equal(connection.available, false, '安装时还没有服务，就必须如实报告不可用');
+  assert.equal(connection.unavailabilityReason, 'ecpan-client-absent');
+  await assert.rejects(
+    () => connection.resolve({ providerId: 'bot-1' }),
+    (error) => error?.code === 'ecpan-cloud-unavailable',
+  );
+
+  // 连接器此刻才 provide：同一个 connection 实例必须看得见。
+  published = createFakeClient({ bots: [botA()] });
+  assert.equal(connection.available, true, '服务出现后必须立刻可用，而不是永久记住 undefined');
+  assert.equal(connection.unavailabilityReason, null);
+  const handle = await connection.resolve({ providerId: 'bot-1' });
+  assert.equal(handle.cloudSubject, 'u-alpha');
+
+  // 换了新对象（连接器重连会 republish）也要跟上；同一个对象则复用缓存。
+  const replacement = createFakeClient({
+    bots: [{
+      botId: 'bot-1',
+      satoriId: 'satori-1',
+      identity: { accountId: 'u-beta', displayName: 'Account B' },
+      channel: createFakeChannel({ accountId: 'u-beta' }),
+      ready: true,
+    }],
+  });
+  published = replacement;
+  const rebound = await connection.resolve({ providerId: 'bot-1' });
+  assert.equal(rebound.cloudSubject, 'u-beta', 'a republished client object must be noticed');
+});

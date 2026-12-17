@@ -133,13 +133,38 @@ export class CloudConnection {
     if (!epochStore || typeof epochStore.observe !== 'function') {
       throw new TypeError('CloudConnection requires an AccountEpochStore');
     }
-    this.port = createSharedClientPort(client);
+    // `client` may be a **resolver**, and in production it always is.
+    //
+    // Why this matters (the bug this replaced): `ctx.ecpanClient` is provided by the
+    // upstream connector a few hundred milliseconds *after* this plugin applies — on a
+    // cold start it only appears once the connector's adapter has connected. Reading
+    // `ctx.get('ecpanClient')` once in `apply()` therefore froze `undefined` forever and
+    // every cloud call reported `ecpan-cloud-unavailable / ecpan-client-absent`, even
+    // though the connector had published the service by then. Resolving per use keeps
+    // the shape guard (`createSharedClientPort`) while letting a late provider be seen.
+    this.resolveClient = typeof client === 'function' ? client : () => client;
+    this.observedClient = undefined;
+    this.observedPort = null;
     this.epochStore = epochStore;
     this.verifyIdentity = verifyIdentity !== false;
     this.logger = logger;
     /** providerId -> { handle, key, channel, accountId } */
     this.cache = new Map();
     this.inflight = new Map();
+  }
+
+  /**
+   * The current read-only port, rebuilt only when the published client identity changes.
+   *
+   * Keying on identity keeps the guard cheap (one `ctx.get` per use) and still notices a
+   * connector that reconnects and republishes a *new* client object.
+   */
+  get port() {
+    const client = this.resolveClient();
+    if (this.observedPort !== null && client === this.observedClient) return this.observedPort;
+    this.observedClient = client;
+    this.observedPort = createSharedClientPort(client);
+    return this.observedPort;
   }
 
   get available() {
@@ -159,12 +184,13 @@ export class CloudConnection {
    * `connectionGeneration` and, when the account moved, `accountEpoch`.
    */
   async resolve({ providerId } = {}) {
-    if (!this.port.available) {
+    const port = this.port;
+    if (!port.available) {
       throw connectionError('ecpan-cloud-unavailable',
         'ctx.ecpanClient is unavailable, so no cloud account can be resolved.',
-        { reason: this.port.reason ?? 'ecpan-client-absent' });
+        { reason: port.reason ?? 'ecpan-client-absent' });
     }
-    const selected = selectProvider(this.port, providerId);
+    const selected = selectProvider(port, providerId);
     const cached = this.cache.get(selected);
     const entry = this.port.get(selected);
     if (!entry) {

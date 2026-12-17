@@ -160,7 +160,9 @@ test('the built bundle imports without opening anything', async (t) => {
   const module = await import(pathToFileURL(lib).href);
   assert.equal(touched, 0, 'importing the bundle must not touch the network');
   assert.equal(module.name, 'ecpan-cloud');
-  assert.deepEqual(module.inject, ['ecpanClient']);
+  // 契约变更（2026-12-17）：不再硬注入 `ecpanClient`。原写法让上游 IM 连接器没起来时
+  // 整个插件 `pending`，连不依赖云连接的开关/面板/卡片/工具注册也一起消失。
+  assert.deepEqual(module.inject, [], 'the bundle must not hard-inject the optional cloud client');
   assert.equal(typeof module.apply, 'function');
   const source = await import('node:fs/promises').then((fs) => fs.readFile(lib, 'utf8'));
   for (const forbidden of ['addBinding(', 'EcpanChannel', 'chrome-remote-interface']) {

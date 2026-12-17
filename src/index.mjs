@@ -447,6 +447,22 @@ export function installKbTools({
     dispose: () => undefined,
   });
 
+  /**
+   * The operation used when the cloud client is absent: it throws a **named** error
+   * instead of letting the tool disappear. The model then reads
+   * `ecpan-cloud-transport-unavailable`, which says what is missing, rather than
+   * `UNKNOWN_TOOL`, which says nothing.
+   */
+  const cloudClientDownOperation = (operation) => async () => {
+    const error = new Error(
+      `The cloud client is not connected; kb_${operation} needs the Ecpan connector (ecpanClient).`,
+    );
+    error.code = 'ecpan-cloud-transport-unavailable';
+    error.name = 'CloudError';
+    error.reason = 'ecpan-client-not-connected';
+    throw error;
+  };
+
   const tools = isObjectLike(ctx?.tools) ? ctx.tools : null;
   if (!tools || typeof tools.register !== 'function') {
     // Not an error: a CLI context or a bare test double has no tool registry, and the
@@ -459,18 +475,23 @@ export function installKbTools({
   // "actor unresolved" instead of reading as the signed-in account).
   const searchOperation = typeof service?.knowledge?.search === 'function'
     ? (call, input) => service.knowledge.search(call, input)
-    : null;
+    : cloudClientDownOperation('search');
   const readOperation = typeof service?.knowledge?.read === 'function'
     ? (call, input) => service.knowledge.read(call, input)
-    : null;
+    : cloudClientDownOperation('read');
   const accountOperation = typeof service?.account === 'function'
     ? (options) => service.account(options)
     : null;
   if (searchOperation === null || readOperation === null) {
-    // Fail closed and visible: registering a tool whose implementation cannot reach
-    // the provider would hand a model a schema that always errors.
-    warn('[ecpan-cloud] the knowledge tools were NOT registered: the service publishes no knowledge.search/read');
-    return unavailable('knowledge-unavailable');
+    // **仍然注册**，但调用时具名失败。
+    //
+    // 2026-12-17 实测教训：云空间客户端没连上时 `service` 不存在，原实现直接
+    // `return unavailable('knowledge-unavailable')`——结果是模型看到的不是"工具报错"，
+    // 而是**工具凭空消失**，排查时完全看不出是这个插件少了个前置连接。
+    //
+    // 现在的契约：入口先给（模型能发现它、能读到描述），调用时说清楚缺什么。
+    // 这与"插件不因可选兄弟缺失而不加载"是同一条原则的两层。
+    warn('[ecpan-cloud] the cloud client is not connected; kb_search/kb_read stay registered and will fail with ecpan-cloud-transport-unavailable until it is');
   }
 
   if (settings.citationDownloadHosts === null) {

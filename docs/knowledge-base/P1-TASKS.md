@@ -257,3 +257,40 @@ codec 通了，但 `src/client/panel.mjs` 的资源类型下拉里**没有 `grou
 `drive.info` / `drive.parents` 直接 `...spread` 调用方 input，而个人空间调用又必须在 input 里带 `actor`
 ⇒ 这两条公共操作上的身份**仍会到达 provider**。现在同样靠 vendored `toDriveFileReference` 丢弃未知键掩盖。
 修法与 R7 同理（从发往 provider 的参数对象里剔除身份字段），但范围更大，需单列任务并为 `drive.info`/`drive.parents` 各加一条"不得携带身份"的断言。
+**R11（R5R7 复核披露，2026-12-17）**：`KB_SECRET_MISSING`/`KB_SECRET_TOO_WEAK` 与 `CITATION_SECRET_TOO_WEAK` 是**同一缺陷的两个错误码**（分层重复）。
+接线时统一：要么让 `mint.mjs` 复用 `citation.mjs` 的既有码并删掉重复定义，要么在契约层明确定义"密钥策略归哪一层"。
+现状不算错（两个码都在测试里断言过），但它会让使用者面对"同一个问题两个名字"。
+
+---
+
+## 8. 版本控制（2026-12-17 补建，此前的失误）
+
+仓库此前**完全没有 git**，这是协调者的失误：我把"非 git"当成环境事实接受了，然后用 sha256 钉基线、拷 N: 副本、靠 mtime 推断"只改了这些文件"等变通手段绕过去——而 `.gitignore` 本来就在仓库里（写着 `node_modules/`、`lib/`、`*.tgz`），说明有人打算用 git，只是没人 `git init`。
+
+**已补**：基线提交 `80fc979`（138 文件，工作区 clean）。
+
+**代价**：`80fc979` 之前的历史无法重建——损失的是"过程"而非代码。此前所有"只改了 N 个文件"的结论都只能靠 mtime 支撑，每次复核都把它列为 residual risk。
+
+**从现在起的硬要求**：
+1. 每个 worker 的报告**必须带 `git diff --stat` 与自己的 commit**；
+2. 验收员**直接读 `git diff`**，不再靠 mtime 与本文件条数推断范围；
+3. 合并身份 = commit sha（不再是"文件清单 + 时间戳"）；
+4. `lib/` 仍在 `.gitignore`（构建产物）⇒ **R4 的"产物里有没有 `groupDisk`"不能靠 git 证明，必须 build 后 grep 产物**。
+**R14（R8R9c 复核披露，2026-12-17）**：`MODEL_HIDDEN_FIELDS` 是**黑名单**（denylist），
+即"凡是没被列进去的新字段，默认会进模型可见文本"。今天没问题（只列出 `citationId`/`score`/`href`/`url`/带图标字段），
+但将来任何人在 `kb_search`/`kb_read` 的返回里加一个新字段，**默认就是泄露方向**。
+应改为**白名单**（只允许 `documentId/title/path/evidenceState/excerpt/coverage` 等明确列出的字段进模型文本），
+这样新增字段默认是"不给模型看"，由人显式放行。属安全默认值问题，不是当前缺陷。
+**R15（R12 交付时披露，2026-12-17）：`readIndex` 无生产供料 ⇒ 正文检索实际不可用。**
+`createKbSearch` 接受注入的 `readIndex`，但主人没供——所以 `kb_search` 现在**只搜文件名/元数据**，
+FTS5 索引（T3，37KB 的 `index-store.mjs`）虽然写好并有 5 条测试，但**没有任何爬取/入库链路**，
+即“索引建好了，但从没被喂过东西”。
+
+交付方对这种情况的处理是对的：让它具名抛 `KB_INDEX_UNAVAILABLE`，而不是返回 `[]`
+（`[]` 会让 `coverage` 谎称 `complete:true`，等于告诉模型“确实没有”）。
+
+这正是当初评审推翻 v1.0 方案的核心理由：**云空间无服务端正文检索，自建索引是唯一出路**。
+所以 R15 不是可选项，是 P1 的核心能力缺口。它需要：
+1. 一个爬取/入库循环：`group-disk` 根 → `walkGroupDisk` → 取文件 → 抽取正文 → `upsertDocument`；
+2. 下载与解析（文本格式直读；Office/PDF 需要解析，**这是新增依赖决策点**，与“零新增依赖”冲突，必须单独裁决）；
+3. 索引水位（可配预算 + 80% 即停 + `coverage=partial`，DESIGN §14 已定）。

@@ -4,7 +4,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { KB_OPEN_ROUTE_AUTH, KB_OPEN_ROUTE_PREFIX, registerKbOpenRoute } from '../src/kb/open-route.mjs';
-import { createCitation } from '../src/kb/citation.mjs';
+import { createCitation, decodeCitation } from '../src/kb/citation.mjs';
 import { removeDir, tempDir } from './helpers.mjs';
 
 /**
@@ -290,6 +290,114 @@ test('handler 取 token：URL 末段即 token，错 token 403 且响应体无 UR
     result.dispose();
     driveRoute.dispose();
     anonymousRoute.dispose();
+  } finally {
+    await removeDir(dir);
+  }
+});
+
+/**
+ * Directory-scoped authorization is a **subtree**, not a directory.
+ *
+ * A root's `dirId` is where the granted range starts; a citation's `dirId` is the
+ * folder the hit was found in. For a recursive hit the two are different by
+ * construction, so comparing them for equality refused every legitimate nested
+ * citation with `SCOPE_NOT_GRANTED` — the link the search had just produced was
+ * dead. Whether the hit's folder is *under* the granted one is answered by the
+ * service's ancestry proof (`cloud/service.mjs:1612-1650` for an IM group space,
+ * `:1691-1743` for a cloud-disk space), which is why the route checks the root
+ * axis and delegates membership.
+ *
+ * These two cases fail on the pre-fix code (`27f4779`) and pass after it.
+ */
+test('目录级授权 + 子目录命中：group-space 的嵌套命中是 200，read 拿到的是命中目录', async () => {
+  const dir = await tempDir('kb-open-route-nested-');
+  try {
+    const file = join(dir, 'nested.txt');
+    await writeFile(file, 'nested\n', 'utf8');
+
+    const service = createFakeService({
+      // The Grant authorizes `d1` and everything under it.
+      grants: new Map([['grant-1', groupGrant({ resources: [{ kind: 'group-space', groupId: '1', dirId: 'd1' }] })]]),
+      read: async () => ({ data: { metadata: { fileName: 'nested.txt' }, artifact: { path: file, bytes: 7 } } }),
+    });
+    const route = registerKbOpenRoute({
+      ctx: { webServer: createFakeRouter() },
+      service,
+      secret: SECRET,
+      download: { allowedHosts: ['files.example.test'] },
+      env: {},
+    });
+    assert.equal(route.registered, true);
+
+    // The hit was found in `d2`, a subdirectory of the granted `d1`.
+    const token = mintToken({ dirId: 'd2' });
+    const response = await route.handler(new Request(`http://127.0.0.1${KB_OPEN_ROUTE_PREFIX}/${token}`));
+    assert.equal(response.status, 200, 'a nested hit must not become a 403');
+    assert.equal(await response.text(), 'nested\n');
+    assert.equal(service.calls.read.length, 1);
+
+    // The directory that travels is the **hit** directory: the route forwards the
+    // citation itself (the service decodes it), so the proof is that the token the
+    // service received still names `d2`, not the root's `d1`.
+    const forwarded = decodeCitation({ token: service.calls.read[0].input.citationId, secret: SECRET });
+    assert.equal(forwarded.ok, true);
+    assert.equal(forwarded.payload.dirId, 'd2', 'the hit directory travels, not the root directory');
+    assert.equal(service.calls.read[0].input.rootId, 'group-1-d1');
+
+    route.dispose();
+  } finally {
+    await removeDir(dir);
+  }
+});
+
+test('目录级授权 + 子目录命中：group-disk 同样 200；跨 root/group/epoch/grant 仍被拒', async () => {
+  const dir = await tempDir('kb-open-route-nested-disk-');
+  try {
+    const file = join(dir, 'nested.txt');
+    await writeFile(file, 'nested\n', 'utf8');
+
+    const diskGrant = groupGrant({
+      grantId: 'grant-disk',
+      resources: [{ kind: 'group-disk', groupId: '1', dirId: 'd1', diskType: 2 }],
+    });
+    const service = createFakeService({
+      grants: new Map([['grant-disk', diskGrant]]),
+      read: async () => ({ data: { metadata: { fileName: 'nested.txt' }, artifact: { path: file, bytes: 7 } } }),
+    });
+    const route = registerKbOpenRoute({
+      ctx: { webServer: createFakeRouter() },
+      service,
+      secret: SECRET,
+      download: { allowedHosts: ['files.example.test'] },
+      env: {},
+    });
+    assert.equal(route.registered, true);
+
+    const nested = mintToken({ grantId: 'grant-disk', rootId: 'group-disk-1-d1', kind: 'group-disk-file', dirId: 'd2' });
+    const nestedResponse = await route.handler(new Request(`http://127.0.0.1${KB_OPEN_ROUTE_PREFIX}/${nested}`));
+    assert.equal(nestedResponse.status, 200, 'a nested cloud-disk hit must not become a 403');
+    assert.equal(service.calls.read.length, 1);
+    const forwarded = decodeCitation({ token: service.calls.read[0].input.citationId, secret: SECRET });
+    assert.equal(forwarded.payload.dirId, 'd2');
+
+    // Dropping the `dirId` equality must not have dropped the axes that *are*
+    // authorization: each one below is refused before any provider traffic.
+    const before = service.calls.read.length;
+    const refusals = [
+      ['跨 rootId', mintToken({ grantId: 'grant-disk', rootId: 'group-disk-9-d1', kind: 'group-disk-file', dirId: 'd2' })],
+      ['跨 groupId', mintToken({ grantId: 'grant-disk', rootId: 'group-disk-1-d1', kind: 'group-disk-file', groupId: '2', dirId: 'd2' })],
+      ['跨 epoch', mintToken({ grantId: 'grant-disk', rootId: 'group-disk-1-d1', kind: 'group-disk-file', accountEpoch: 7, dirId: 'd2' })],
+      ['跨 grantId', mintToken({ grantId: 'grant-other', rootId: 'group-disk-1-d1', kind: 'group-disk-file', dirId: 'd2' })],
+    ];
+    for (const [label, token] of refusals) {
+      const refused = await route.handler(new Request(`http://127.0.0.1${KB_OPEN_ROUTE_PREFIX}/${token}`));
+      assert.equal(refused.status, 403, `${label}: must be refused`);
+      const body = await refused.json();
+      assert.equal(body.ok, false, label);
+      assert.equal(service.calls.read.length, before, `${label}: no provider traffic`);
+    }
+
+    route.dispose();
   } finally {
     await removeDir(dir);
   }

@@ -426,10 +426,22 @@ export function registerKbOpenRoute({
       && String(root.resource.groupId) !== String(payload.groupId)) {
       return { ok: false, code: 'SCOPE_NOT_GRANTED' };
     }
-    if (root.resource?.dirId !== undefined && payload.dirId !== undefined && payload.dirId !== null
-      && String(root.resource.dirId) !== String(payload.dirId)) {
-      return { ok: false, code: 'SCOPE_NOT_GRANTED' };
-    }
+    // `dirId` is deliberately NOT compared, because the two values mean different
+    // things: a root's `dirId` is the *start* of an authorized subtree ("this folder
+    // and everything under it"), while a payload's `dirId` is the folder *the hit was
+    // found in*. A recursive hit from a subfolder therefore has a different `dirId` by
+    // construction, so an equality test refused every legitimate nested citation with
+    // `SCOPE_NOT_GRANTED` — a dead 403 link for a hit the search had just returned.
+    //
+    // Whether a hit's folder is under the granted one is a question only the provider
+    // can answer, and the service already asks it: `groups.path` ancestry for an IM
+    // group space (`cloud/service.mjs:1612-1650`) and the folder-segment proof for a
+    // cloud-disk space (`:1691-1743`), pinned by
+    // `test/knowledge-read-reverify.test.mjs:301-332`. Re-implementing a subtree test
+    // here would be a second copy of that proof, which is exactly the "one constraint,
+    // one owner" rule this module is built on; so the route checks the *root axis*
+    // (`rootId` / kind / `groupId` / `providerId` / `accountEpoch` / `grantId`) and
+    // delegates directory membership to the service that fetches the bytes.
 
     // A personal-drive root is read as the signed-in account, so the identity is
     // resolved here — before any download — and its absence is a denial rather than

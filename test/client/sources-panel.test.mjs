@@ -1,0 +1,342 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import React from 'react';
+import TestRenderer from 'react-test-renderer';
+
+import { EcpanCloudPanel } from '../../src/client/panel.mjs';
+import { SourcesPanel } from '../../src/client/sources-panel.mjs';
+import { translator } from '../../src/client/locales.mjs';
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+/**
+ * 「知识库来源」这一屏的用户面契约。
+ *
+ * 用户的原话是："Grant 是什么，用户怎么知道要配置这个？下面还有选 id 的环节，用户
+ * 怎么能知道 id 代表的意思？"所以这里钉住的不是渲染细节，而是四件"用户不需要懂后台"
+ * 的事：
+ *   1. 列表把 spaceId 解成名字（解不出来才退回「未知空间」并保留 id 在 title 里）；
+ *   2. 添加只按名字选，提交给 Host 的是 `{ spaceId }`（固定空间根，不带 dirId）；
+ *   3. 移除必须二次确认——第一次点击只能出现确认态，不能已经发出撤销；
+ *   4. 总开关没开时先警告，且"一并开启"写回的是**完整配置**，不能把 groupDisks/groups
+ *      之类的既有字段清掉（`settingsSet` 是整份替换）。
+ *
+ * 另外单独钉住离线态：`sourcesList` 报 `ecpan-cloud-unavailable` 时必须显示具名错误、
+ * 禁用添加，而不是把异常抛到渲染层让整页白屏。
+ *
+ * harness 与 `panel-space-picker.test.mjs` 同形（拷最小版，不改那个文件）：
+ * `fakeRemote` 把每个方法包成 `{ok, value}` / `{ok:false, error}`，`methods` 最后展开，
+ * 让每个用例能只替换自己关心的一两个端点。
+ */
+
+const PROVIDER = 'bot-1';
+
+function baseConfig(overrides = {}) {
+  return {
+    providerId: PROVIDER,
+    enabled: false,
+    domains: { drive: false, groups: false, collaboration: false, knowledge: false },
+    personal: { mode: 'directOnly' },
+    groups: { authorizedGroupIds: [] },
+    groupDisks: { authorizedSpaceIds: [] },
+    ...overrides,
+  };
+}
+
+function fakeRemote({ sources = [], spaces = [], config = baseConfig(), methods = {} } = {}) {
+  const calls = [];
+  const state = { config: structuredClone(config), sources: structuredClone(sources) };
+  const snapshot = (providerId = PROVIDER) => ({
+    providerId,
+    config: structuredClone(state.config),
+    grants: [],
+    account: {
+      providerId, botId: providerId, cloudSubject: 'u-alpha', displayName: 'Account A', mobile: null,
+      accountEpoch: 1, accountGeneration: 1, ready: true, error: null,
+    },
+  });
+  const providers = [{ providerId: PROVIDER, connected: true, ready: true }];
+  const direct = {
+    async status() {
+      calls.push(['status']);
+      return {
+        contractVersion: 1, available: true,
+        connection: { count: 1, ready: 1, bots: providers },
+        transport: { available: true }, providers,
+      };
+    },
+    async settingsGet(providerId) { calls.push(['settingsGet', providerId]); return snapshot(providerId); },
+    async settingsSet(providerId, value) {
+      calls.push(['settingsSet', providerId, value]);
+      state.config = structuredClone(value);
+      return snapshot(providerId);
+    },
+    async groupDisksList(providerId) { calls.push(['groupDisksList', providerId]); return spaces; },
+    async sourcesList(providerId) { calls.push(['sourcesList', providerId]); return structuredClone(state.sources); },
+    async sourcesAdd(providerId, source) {
+      calls.push(['sourcesAdd', providerId, source]);
+      const row = { sourceId: 'source-new', spaceId: source.spaceId, dirId: null, enabled: true, grantId: 'grant-new' };
+      state.sources.push(row);
+      return { ...row, created: true };
+    },
+    async sourcesRemove(providerId, sourceId) {
+      calls.push(['sourcesRemove', providerId, sourceId]);
+      state.sources = state.sources.filter((row) => row.sourceId !== sourceId);
+      return { removed: true };
+    },
+    ...methods,
+  };
+  const cloud = Object.fromEntries(Object.entries(direct).map(([name, method]) => [name, async (...args) => {
+    try { return { ok: true, value: await method(...args) }; }
+    catch (error) { return { ok: false, error }; }
+  }]));
+  return { remote: { ecpanCloud: cloud }, calls };
+}
+
+async function render(t, element) {
+  let tree;
+  await TestRenderer.act(async () => { tree = TestRenderer.create(element); });
+  await TestRenderer.act(async () => { await Promise.resolve(); });
+  await settle();
+  t.after(async () => {
+    await TestRenderer.act(async () => { tree.unmount(); });
+  });
+  return tree;
+}
+
+function byTestId(tree, id) {
+  return tree.root.findAll((node) => typeof node.type === 'string' && node.props?.['data-testid'] === id);
+}
+
+function one(tree, id) {
+  const matches = byTestId(tree, id);
+  assert.equal(matches.length, 1, `expected one ${id}, got ${matches.length}`);
+  return matches[0];
+}
+
+function textOf(node) {
+  if (node === null || node === undefined) return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join(' ');
+  return textOf(node.children);
+}
+
+async function act(task) {
+  await TestRenderer.act(async () => { await task(); });
+  await TestRenderer.act(async () => { await Promise.resolve(); });
+}
+
+async function settle(ms = 0) {
+  await act(() => new Promise((resolve) => { setTimeout(resolve, ms); }));
+}
+
+function panel(remote) {
+  return React.createElement(EcpanCloudPanel, { remote, locale: 'zh' });
+}
+
+function callsOf(calls, name) {
+  return calls.filter((call) => call[0] === name);
+}
+
+const ACTIVE_ROW = Object.freeze({
+  sourceId: 'source-1', spaceId: '750780', dirId: null, enabled: true, grantId: 'grant-1',
+});
+
+test('来源列表显示空间名字与目录，而不是让用户面对裸 id', async (t) => {
+  const { remote } = fakeRemote({
+    sources: [ACTIVE_ROW, { sourceId: 'source-2', spaceId: '750781', dirId: 'abc123', enabled: false, grantId: 'grant-2' }],
+    spaces: [{ spaceId: '750780', name: '研发空间' }, { spaceId: '750781', name: '测试空间' }],
+  });
+  const tree = await render(t, panel(remote));
+
+  const rendered = JSON.stringify(tree.toJSON());
+  assert.match(rendered, /研发空间/u, '必须把 spaceId 解成名字');
+  assert.match(rendered, /测试空间/u);
+  assert.doesNotMatch(rendered, /未知空间/u, '名字能解出来时不能退化成未知空间');
+
+  // 每行都带状态：生效 / 已失效需重新添加，而不是让用户自己去猜。
+  assert.equal(one(tree, 'source-status-source-1').props['data-tone'], 'success');
+  assert.match(textOf(one(tree, 'source-status-source-1')), /生效/u);
+  assert.equal(one(tree, 'source-status-source-2').props['data-tone'], 'warning');
+  assert.match(textOf(one(tree, 'source-status-source-2')), /失效/u);
+
+  // 目录：根空间写"整个空间"，有目录就显示目录本身。
+  assert.match(textOf(one(tree, 'source-row-source-1')), /整个空间/u);
+  assert.match(textOf(one(tree, 'source-row-source-2')), /abc123/u);
+
+  // 名字旁边保留 spaceId 在 title 里，用户仍能和别处的记录对上。
+  const named = one(tree, 'source-row-source-2').findAllByType('span')
+    .find((node) => node.props.title?.includes('750781'));
+  assert.ok(named, 'title 必须保留 spaceId');
+});
+
+test('添加来源：按名字选中空间，确认后恰好调用一次 sourcesAdd({ spaceId })', async (t) => {
+  const { remote, calls } = fakeRemote({
+    spaces: [{ spaceId: '750780', name: '研发空间' }, { spaceId: '750781', name: '测试空间' }],
+  });
+  const tree = await render(t, panel(remote));
+
+  await act(() => one(tree, 'sources-add').props.onClick());
+  assert.equal(byTestId(tree, 'sources-add-form').length, 1);
+  // 添加前必须先选中：确认按钮在未选中时不可用。
+  assert.equal(one(tree, 'sources-add-confirm').props.disabled, true);
+
+  // 搜索过滤按名字和 id 都生效。
+  await act(() => one(tree, 'sources-add-query').props.onChange({ target: { value: '测试' } }));
+  assert.equal(byTestId(tree, 'sources-option-750781').length, 1);
+  assert.equal(byTestId(tree, 'sources-option-750780').length, 0);
+
+  await act(() => one(tree, 'sources-option-750781').props.onClick());
+  assert.equal(one(tree, 'sources-option-750781').props['data-selected'], true);
+  assert.equal(one(tree, 'sources-add-confirm').props.disabled, false);
+
+  await act(() => one(tree, 'sources-add-confirm').props.onClick());
+  await settle();
+
+  const adds = callsOf(calls, 'sourcesAdd');
+  assert.equal(adds.length, 1, '一次确认只发一次添加');
+  // 固定空间根：只传 spaceId，绝不夹带 dirId 或任何后台字段。
+  assert.deepEqual(adds[0], ['sourcesAdd', PROVIDER, { spaceId: '750781' }]);
+  assert.equal(byTestId(tree, 'sources-add-form').length, 0, '成功后收起表单');
+  // 列表刷新后能看到新来源（用名字显示）。
+  assert.equal(byTestId(tree, 'source-row-source-new').length, 1);
+  assert.match(textOf(one(tree, 'sources-feedback')), /测试空间/u);
+});
+
+test('移除来源必须二次确认：第一次点击只出现确认态，不调用 sourcesRemove', async (t) => {
+  const { remote, calls } = fakeRemote({
+    sources: [ACTIVE_ROW],
+    spaces: [{ spaceId: '750780', name: '研发空间' }],
+  });
+  const tree = await render(t, panel(remote));
+
+  await act(() => one(tree, 'sources-remove-source-1').props.onClick());
+  assert.equal(callsOf(calls, 'sourcesRemove').length, 0, '第一次点击不得撤销');
+  assert.equal(byTestId(tree, 'sources-remove-confirm-source-1').length, 1, '必须出现确认态');
+  assert.match(textOf(one(tree, 'sources-remove-confirm-source-1')), /确认移除/u);
+
+  // 取消不产生任何调用。
+  await act(() => one(tree, 'sources-remove-cancel-source-1').props.onClick());
+  assert.equal(callsOf(calls, 'sourcesRemove').length, 0);
+  assert.equal(byTestId(tree, 'sources-remove-confirm-source-1').length, 0);
+
+  await act(() => one(tree, 'sources-remove-source-1').props.onClick());
+  await act(() => one(tree, 'sources-remove-confirm-source-1').props.onClick());
+  await settle();
+
+  const removals = callsOf(calls, 'sourcesRemove');
+  assert.equal(removals.length, 1, '确认后只撤销一次');
+  assert.deepEqual(removals[0], ['sourcesRemove', PROVIDER, 'source-1']);
+  assert.equal(byTestId(tree, 'source-row-source-1').length, 0, '移除后行必须消失');
+});
+
+test('总开关关闭时先警告，「一并开启」写回完整配置且不清掉其它字段', async (t) => {
+  const config = baseConfig({
+    enabled: false,
+    groups: { authorizedGroupIds: ['123'] },
+    groupDisks: { authorizedSpaceIds: ['750780'] },
+  });
+  const { remote, calls } = fakeRemote({ config, spaces: [{ spaceId: '750780', name: '研发空间' }] });
+  const tree = await render(t, panel(remote));
+
+  assert.equal(byTestId(tree, 'sources-knowledge-warning').length, 1, '未开启时必须先警告');
+  assert.equal(byTestId(tree, 'sources-turn-on-knowledge').length, 1);
+
+  await act(() => one(tree, 'sources-turn-on-knowledge').props.onClick());
+  await settle();
+
+  const saves = callsOf(calls, 'settingsSet');
+  assert.equal(saves.length, 1, '只写一次配置');
+  const saved = saves[0][2];
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.domains.knowledge, true);
+  // 这条是重点：整份写回时其它字段一个都不能丢。
+  assert.deepEqual(saved.groups, { authorizedGroupIds: ['123'] });
+  assert.deepEqual(saved.groupDisks, { authorizedSpaceIds: ['750780'] });
+  assert.equal(saved.personal.mode, 'directOnly');
+  assert.equal(saved.domains.drive, false, '未被要求打开的内容开关保持原值');
+  // 保存后警告消失。
+  assert.equal(byTestId(tree, 'sources-knowledge-warning').length, 0);
+});
+
+test('sourcesList 报云空间不可用时显示具名错误、禁用添加，且渲染不崩', async (t) => {
+  const { remote, calls } = fakeRemote({
+    spaces: [{ spaceId: '750780', name: '研发空间' }],
+    methods: {
+      sourcesList(providerId) {
+        calls.push(['sourcesList', providerId]);
+        throw Object.assign(new Error('client said: socket closed'), { code: 'ecpan-cloud-unavailable' });
+      },
+    },
+  });
+  const tree = await render(t, panel(remote));
+
+  const failure = one(tree, 'sources-load-error');
+  assert.equal(failure.props.role, 'alert');
+  const rendered = JSON.stringify(tree.toJSON());
+  assert.match(rendered, /ECPAN-CLOUD-UNAVAILABLE/u, '必须露出稳定 code');
+  assert.doesNotMatch(rendered, /socket closed/u, '原始消息不得贴进面板');
+  assert.equal(one(tree, 'sources-add').props.disabled, true, '离线时不能添加来源');
+  assert.equal(byTestId(tree, 'sources-retry').length, 1, '必须能重试');
+
+  // 添加动作本身报同一个 code：同样要落到具名错误并禁用添加，而不是只在表单里留一行。
+  const addDown = fakeRemote({
+    spaces: [{ spaceId: '750780', name: '研发空间' }],
+    methods: {
+      sourcesAdd() { throw Object.assign(new Error('socket closed'), { code: 'ecpan-cloud-unavailable' }); },
+    },
+  });
+  const addTree = await render(t, panel(addDown.remote));
+  await act(() => one(addTree, 'sources-add').props.onClick());
+  await act(() => one(addTree, 'sources-option-750780').props.onClick());
+  await act(() => one(addTree, 'sources-add-confirm').props.onClick());
+  await settle();
+  assert.match(textOf(one(addTree, 'sources-add-error')), /ECPAN-CLOUD-UNAVAILABLE/u);
+  assert.match(textOf(one(addTree, 'sources-unavailable')), /ECPAN-CLOUD-UNAVAILABLE/u);
+  assert.equal(one(addTree, 'sources-add').props.disabled, true);
+});
+
+test('未知空间与缺失的列表方法都退化成可读状态，而不是抛错', async (t) => {
+  // 空间列表读不出来：来源行仍要显示，只是名字退化成「未知空间」。
+  const { remote: namesDown } = fakeRemote({
+    sources: [{ sourceId: 'source-9', spaceId: '750999', dirId: null, enabled: true, grantId: 'grant-9' }],
+    methods: {
+      groupDisksList() { throw Object.assign(new Error('nope'), { code: 'ecpan-cloud-transport-unavailable' }); },
+    },
+  });
+  const tree = await render(t, panel(namesDown));
+  assert.equal(byTestId(tree, 'source-row-source-9').length, 1);
+  assert.match(textOf(one(tree, 'source-row-source-9')), /未知空间/u);
+  // 解不出名字时 spaceId 必须保留在 title 里，否则用户完全不知道这是哪个空间。
+  const unnamed = one(tree, 'source-row-source-9').findAllByType('span')
+    .find((node) => node.props.title?.includes('750999'));
+  assert.ok(unnamed, '未知空间行必须把 spaceId 留在 title 里');
+  assert.equal(byTestId(tree, 'sources-names-error').length, 1);
+
+  // 老 Host 没有 sourcesList：落到具名错误，而不是一个 TypeError。
+  const { remote: withoutMethod } = fakeRemote();
+  delete withoutMethod.ecpanCloud.sourcesList;
+  const legacyTree = await render(t, panel(withoutMethod));
+  assert.match(textOf(one(legacyTree, 'sources-load-error')), /ECPAN_CLOUD_REMOTE_METHOD_MISSING/u);
+});
+
+test('SourcesPanel 自包含：只给命名空间、providerId、config、t 也能独立渲染', async (t) => {
+  // 这条钉的是"可嵌入"：不经过 EcpanCloudPanel，也不要求 Remote 的 `{ok,value}` 信封。
+  const namespace = {
+    async sourcesList() {
+      return [{ sourceId: 'source-7', spaceId: '750780', dirId: null, enabled: true, grantId: 'grant-7' }];
+    },
+    async groupDisksList() { return [{ spaceId: '750780', name: '研发空间' }]; },
+    async sourcesAdd() { throw new Error('not expected'); },
+    async sourcesRemove() { throw new Error('not expected'); },
+  };
+  const config = baseConfig({ enabled: true, domains: { drive: false, groups: false, collaboration: false, knowledge: true } });
+  const tree = await render(t, React.createElement(SourcesPanel, {
+    remote: namespace, providerId: PROVIDER, config, t: translator('zh'), onTurnOnKnowledge: async () => undefined,
+  }));
+
+  assert.equal(byTestId(tree, 'sources-panel').length, 1, '必须能独立挂载');
+  assert.match(textOf(one(tree, 'source-row-source-7')), /研发空间/u);
+  assert.equal(byTestId(tree, 'sources-knowledge-warning').length, 0, '两个开关都开时不显示前置警告');
+  assert.equal(byTestId(tree, 'sources-advanced').length, 1, '底部必须有排障折叠');
+});

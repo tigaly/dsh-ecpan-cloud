@@ -8,6 +8,7 @@ import { join, resolve, sep } from 'node:path';
 import {
   KB_CHUNK,
   KB_INDEX_DIR,
+  KB_INDEX_VERSION,
   KbIndexError,
   openKbIndex,
   kbIndexPath,
@@ -533,4 +534,137 @@ test('the default tokenizer cannot answer a two-character query on the same text
   assert.equal(cut.prepare('SELECT body FROM chunks WHERE documentId = ?').get('doc-raw').body.includes('数智 智能'), true);
   // And the naive table still answers 0 for the very query that now returns a hit.
   assert.equal(countOf('数智'), 0);
+});
+
+// ---------------------------------------------------------------------------
+// Case 6: the address a body hit could not otherwise be opened by.
+// ---------------------------------------------------------------------------
+
+test('the directory a document was listed in round-trips, and an address nobody stated stays absent', async (t) => {
+  const { open, track } = await fixture(t, 'case-6-');
+
+  const index = open({ spaceKey: spaceKey() });
+  index.upsertDocument({
+    documentId: 'doc-nested',
+    revision: { md5: 'md5-nested' },
+    title: '嵌套文档.txt',
+    path: '群组空间/研发/嵌套文档.txt',
+    dirId: '2000',
+    text: '嵌套目录里的正文，讲的是低温泵压力复测。',
+  });
+  index.upsertDocument({
+    documentId: 'doc-root',
+    revision: { md5: 'md5-root' },
+    title: '根目录文档.txt',
+    path: '群组空间/根目录文档.txt',
+    text: '根目录里的正文，讲的是退火温度曲线。',
+  });
+
+  const nested = index.search({ query: '低温泵' });
+  assert.equal(nested.length, 1);
+  assert.equal(nested[0].dirId, '2000', '命中必须带上文档被列出时所在的目录');
+
+  // A row whose directory was never reported carries no `dirId` key at all: absent
+  // is the fact "the walk did not say", while `''` would read like an id.
+  const root = index.search({ query: '退火温度' });
+  assert.equal(root.length, 1);
+  assert.equal(Object.hasOwn(root[0], 'dirId'), false, '没有地址时不得出现空字符串 dirId');
+
+  // Trimmed, because a padded provider id names a directory that does not exist.
+  index.upsertDocument({
+    documentId: 'doc-padded',
+    revision: 'v1',
+    title: '空白目录.txt',
+    dirId: '  2001  ',
+    text: '空白目录的正文，讲的是台风路径复盘。',
+  });
+  assert.equal(index.search({ query: '台风路径' })[0].dirId, '2001');
+
+  // An illegal address is refused by name instead of being stored unusable.
+  assert.throws(
+    () => index.upsertDocument({ documentId: 'doc-bad', revision: 'v1', dirId: 42, text: '非法目录。' }),
+    (error) => error instanceof KbIndexError && error.code === 'KB_INDEX_DOCUMENT_INVALID',
+  );
+  assert.throws(
+    () => index.upsertDocument({ documentId: 'doc-bad', revision: 'v1', dirId: 'x'.repeat(201), text: '非法目录。' }),
+    (error) => error instanceof KbIndexError && error.code === 'KB_INDEX_DOCUMENT_INVALID',
+  );
+  // ...and no half-written row was left behind by either refusal.
+  assert.deepEqual(index.search({ query: '非法目录' }), []);
+
+  // A file that moved between folders does not get re-extracted (its bytes, hence
+  // its revision, are unchanged), but its address must still follow: keeping the
+  // old directory on the cheap path is the same unopenable hit in slow motion.
+  const moved = index.upsertDocument({
+    documentId: 'doc-nested',
+    revision: { md5: 'md5-nested' },
+    title: '嵌套文档.txt',
+    path: '群组空间/研发/嵌套文档.txt',
+    dirId: '2002',
+    text: '嵌套目录里的正文，讲的是低温泵压力复测。',
+  });
+  assert.deepEqual(moved, { documentId: 'doc-nested', changed: false, indexed: false, chunks: 1 });
+  assert.equal(index.search({ query: '低温泵' })[0].dirId, '2002', '内容没变不等于地址没变：快路径必须刷新 dirId');
+
+  // An upsert that omits the address keeps the known one, exactly as an omitted
+  // title keeps the stored name: a re-index that cannot learn the directory must
+  // not blank it, or the document goes back to being unopenable.
+  index.upsertDocument({
+    documentId: 'doc-nested',
+    revision: { md5: 'md5-nested-v2' },
+    title: '嵌套文档.txt',
+    text: '第二版正文，仍然在讲低温泵压力。',
+  });
+  assert.equal(index.search({ query: '低温泵' })[0].dirId, '2002', '没有声明地址的重切不得抹掉已知地址');
+
+  // The column itself, because the search result could in principle be assembled
+  // from anywhere: the address is stored on the row, and the file is schema 2.
+  index.close();
+  const raw = new DatabaseSync(index.filePath);
+  track(() => raw.close());
+  assert.equal(raw.prepare('SELECT dirId FROM documents WHERE documentId = ?').get('doc-nested').dirId, '2002');
+  assert.equal(raw.prepare('SELECT dirId FROM documents WHERE documentId = ?').get('doc-root').dirId, '');
+  assert.equal(raw.prepare('PRAGMA user_version').get().user_version, KB_INDEX_VERSION);
+});
+
+// ---------------------------------------------------------------------------
+// Case 7: an index written before the address existed is refused, not read.
+// ---------------------------------------------------------------------------
+
+test('a version 1 index file is refused by KB_INDEX_SCHEMA_VERSION and left untouched', async (t) => {
+  const { dir, track } = await fixture(t, 'case-7-');
+  // The directory is normally created by the first open; here the file has to exist
+  // *before* one, because the point is a file this module never wrote.
+  await mkdir(join(dir, KB_INDEX_DIR), { recursive: true });
+  const filePath = kbIndexPath({ dataDir: dir, spaceKey: spaceKey() });
+
+  // The real v1 layout: `documents` without `dirId`. No chunk is needed, because
+  // the refusal happens on `PRAGMA user_version` before any statement reads a table.
+  const legacy = new DatabaseSync(filePath);
+  track(() => legacy.close());
+  legacy.exec(`
+    CREATE TABLE documents (
+      documentId TEXT PRIMARY KEY NOT NULL,
+      revision TEXT NOT NULL,
+      title TEXT NOT NULL,
+      path TEXT NOT NULL,
+      parserVersion INTEGER NOT NULL,
+      updatedAt INTEGER NOT NULL
+    );
+    PRAGMA user_version = 1;
+  `);
+  assert.equal(legacy.prepare('PRAGMA user_version').get().user_version, 1);
+  assert.ok(KB_INDEX_VERSION > 1, 'current revision must be above 1, otherwise this case proves nothing');
+
+  assert.throws(
+    () => openKbIndex({ dataDir: dir, spaceKey: spaceKey() }),
+    (error) => error instanceof KbIndexError && error.code === 'KB_INDEX_SCHEMA_VERSION',
+  );
+  // The refused open changed nothing: an in-place "upgrade" would keep answering
+  // searches with rows whose address can never be learned.
+  assert.equal(legacy.prepare('PRAGMA user_version').get().user_version, 1);
+  assert.equal(
+    legacy.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('documents') WHERE name = 'dirId'").get().n,
+    0,
+  );
 });

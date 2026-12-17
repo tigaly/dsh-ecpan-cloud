@@ -240,6 +240,62 @@ test('命中只来自正文：文件名里的词搜不到，正文里的词搜�
 });
 
 // ---------------------------------------------------------------------------
+// The address the walk already knows: the directory each entry was listed in.
+// ---------------------------------------------------------------------------
+
+test('upsert 收到的是文件所在的目录 parentId：根目录是 groupId，子目录是子目录 id', async (t) => {
+  const { index } = await tempIndex(t);
+  // The real index plus a thin recorder: "what did the update actually receive?"
+  // is invisible from the store's own answer, and it is the fact this case is about.
+  const upserts = [];
+  const recording = {
+    upsertDocument(input) {
+      upserts.push(input);
+      return index.upsertDocument(input);
+    },
+    hasDocument(input) {
+      return index.hasDocument(input);
+    },
+  };
+
+  const { run } = ingest(recording, {
+    layout: {
+      [GROUP]: [
+        diskItem({ id: 'f-root', name: '根目录.txt' }),
+        diskDirectory({ id: 'dir-a', name: '研发' }),
+      ],
+      'dir-a': [
+        diskItem({ id: 'f-nested', name: '子目录.txt' }),
+        diskDirectory({ id: 'dir-b', name: '更深处' }),
+      ],
+      'dir-b': [diskItem({ id: 'f-deep', name: '深处.txt' })],
+    },
+    files: {
+      'f-root': { text: '根目录正文：台风路径复盘。' },
+      'f-nested': { text: '子目录正文：雨季施工安排。' },
+      'f-deep': { text: '深处正文：退火温度曲线。' },
+    },
+  });
+
+  const result = await run();
+  assert.equal(result.documents, 3);
+  assert.equal(result.filesSeen, 3, '目录不算文件');
+  assert.deepEqual(result.failures, []);
+
+  // The walker's `parentId` is the id a cloud-disk read needs. A root-level file is
+  // not "no directory": the space root is its own id, and a read that falls back to
+  // the Grant's directory is exactly what makes nested hits unopenable.
+  const directoryOf = new Map(upserts.map((input) => [input.documentId, input.dirId]));
+  assert.equal(directoryOf.get('f-root'), GROUP);
+  assert.equal(directoryOf.get('f-nested'), 'dir-a');
+  assert.equal(directoryOf.get('f-deep'), 'dir-b');
+
+  // ...and the address reaches the index itself, so the search can republish it.
+  assert.equal(index.search({ query: '雨季施工' })[0].dirId, 'dir-a');
+  assert.equal(index.search({ query: '退火温度' })[0].dirId, 'dir-b');
+});
+
+// ---------------------------------------------------------------------------
 // Case 3: resume is a probe, not a re-download.
 // ---------------------------------------------------------------------------
 

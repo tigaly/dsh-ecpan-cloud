@@ -84,6 +84,17 @@ import { KB_PARSER_VERSION } from './index-store.mjs';
  * returns a shortened result a caller could mistake for a complete one. An
  * ingest stopped by its own budgets is different: it *does* return, with
  * `truncated: true`, because the caller asked for those bounds.
+ *
+ * ## The address travels beside the entry, never inside it
+ * A cloud-disk entry carries no `dirId`, but every read needs one: the provider
+ * locates a file by the directory it was *listed in*. `walkGroupDisk` already
+ * knows that id — it reports it as the callback's `parentId` — so the candidate
+ * keeps `{ item, dirId }` and the address is handed to the index at upsert.
+ * Deliberately a second field rather than a property added to `item`: `item` is
+ * the raw provider record that `readFile(item)` receives, and writing a field
+ * into it would be inventing a provider shape that the transport owner also
+ * inspects. Without this the walker's knowledge died at the callback and every
+ * body-only hit on a nested file was searchable but unopenable.
  */
 
 /** The default bounds of one ingest run. */
@@ -322,6 +333,25 @@ function failureOf(item, stage, error) {
 }
 
 /**
+ * The provider directory from a walker callback context, or `undefined`.
+ *
+ * `walkGroupDisk` always reports `parentId` (the space root's own id for a
+ * root-level file), so `undefined` here can only come from a foreign walker. It
+ * stays `undefined` rather than becoming `''`-means-root: the index treats an
+ * omitted address as "keep what is stored", which is the safe direction, while a
+ * substituted root would point a nested file at the wrong directory.
+ *
+ * @param {{parentId?: unknown, depth?: unknown}|undefined} context
+ * @returns {string|undefined}
+ */
+function directoryIdOf(context) {
+  const value = context?.parentId;
+  if (typeof value === 'string') return value === '' ? undefined : value;
+  if (Number.isSafeInteger(value) && value >= 0) return String(value);
+  return undefined;
+}
+
+/**
  * Walk one group space and feed every text document into the local index.
  *
  * @param {object} options
@@ -379,13 +409,16 @@ export async function ingestKnowledgeRoot({
     maxDepth: budget.maxDepth,
     signal,
     startParentId: target.startParentId,
-    onItem(item) {
+    onItem(item, context) {
       // Directories are the walker's business; only files become documents. This
       // is a filter, not a decision about kind: an unreadable kind is counted as
       // `unsupported` during phase 2, where the caller can see it.
       if (!item || item.isDirectory === true) return;
       filesSeen += 1;
-      candidates.push(item);
+      // The directory is kept *beside* the entry (see the module note) and is the
+      // only place it can be learned without a second walk: the listing that
+      // produced this entry named its `parentId` in the request that fetched it.
+      candidates.push({ item, dirId: directoryIdOf(context) });
     },
   });
   throwIfAborted(signal);
@@ -406,7 +439,8 @@ export async function ingestKnowledgeRoot({
   let truncated = walk.truncated === true;
   let stopReason = truncated ? (walk.stopReason ?? null) : null;
 
-  for (const item of candidates) {
+  for (const candidate of candidates) {
+    const item = candidate.item;
     throwIfAborted(signal);
     if (documents >= budget.maxFiles) {
       truncated = true;
@@ -477,6 +511,9 @@ export async function ingestKnowledgeRoot({
         revision,
         title: item.name,
         path: typeof item.path === 'string' && item.path !== '' ? item.path : '',
+        // The directory this file was listed in; `undefined` when a foreign walker
+        // reported none, which the index reads as "keep the stored address".
+        dirId: candidate.dirId,
         text: extracted.text,
         parserVersion: KB_PARSER_VERSION,
       });

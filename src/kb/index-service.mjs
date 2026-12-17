@@ -29,6 +29,14 @@
  * The crawl itself is never triggered by a search: it runs only when a caller
  * explicitly asks for `ingest()` (a search must not fire hundreds of requests).
  *
+ * A crawl can also be *stepped*: `ingest({ chunk })` bounds one call to `chunk`
+ * documents beyond what the index already holds, so a corpus larger than one run is
+ * built by repeated calls that each advance instead of re-counting the same prefix.
+ * Why the baseline cannot be 0 is recorded on {@link limitsWithChunk} — `maxFiles`
+ * counts *unchanged* documents too (that is the coverage measure), so a fixed
+ * budget would freeze on the first chunk and every later run would report a clean
+ * `truncated` result over a corpus that can never finish.
+ *
  * ## Bytes: the reader's shapes, and the one it may not answer
  * `readFile({ appFileId, dirId, ... })` is injected by the Host (it is the thing
  * that holds a Grant and can fetch a lease). It may answer the bytes directly, or
@@ -96,6 +104,17 @@ export const KB_INDEX_SERVICE_LIMITS = Object.freeze({
   excerptSourceChars: 2_048,
 });
 
+/**
+ * The largest `ingest({ chunk })` this service accepts.
+ *
+ * 500 is deliberately the default file level of one ingest run
+ * (`KB_INGEST_LIMITS.maxFiles`): "one chunk" is spelled in those same units, so a
+ * larger number would be a run whose budget exceeds the default and whose name no
+ * longer means anything. A caller that wants a byte or depth bound of its own
+ * passes `limits` instead; `chunk` only ever moves the file level.
+ */
+const INGEST_CHUNK_MAX = 500;
+
 const MAX_REASON_LENGTH = 64;
 
 /** A failure with a stable, non-secret code; messages never carry corpus text. */
@@ -143,6 +162,50 @@ function requireId(value, field) {
   const id = optionalId(value);
   if (id === undefined) throw invalidArgument(`invalid-${field}`, `${field} must be a non-empty id.`);
   return id;
+}
+
+/**
+ * Validate `ingest({ chunk })`, or `undefined` when the caller did not ask for one.
+ *
+ * Refused as an argument error rather than clamped: a chunk of 0 or 10000 is a
+ * caller mistake about the unit, and silently reading it as 1 or 500 would build
+ * an index that is "chunked" in a way nobody asked for — the failure mode this
+ * option exists to remove is a caller that cannot tell why the crawl stalls.
+ */
+function chunkOf(chunk) {
+  if (chunk === undefined || chunk === null) return undefined;
+  if (!Number.isSafeInteger(chunk) || chunk < 1 || chunk > INGEST_CHUNK_MAX) {
+    throw invalidArgument('invalid-chunk', `chunk must be an integer between 1 and ${INGEST_CHUNK_MAX}.`);
+  }
+  return chunk;
+}
+
+/**
+ * Fold `chunk` into the run's file level.
+ *
+ * The trap this exists for: `ingest.mjs` counts `unchanged` documents towards
+ * `maxFiles`, because that number measures **coverage**, not work done (a resumed
+ * run over an unchanged corpus must be allowed to cover the same 500 documents as
+ * the first run). That is right for the counter and fatal for a chunked build: a
+ * caller that passes `maxFiles: 500` on a 2000-file corpus indexes the first 500,
+ * and the second call counts those same 500 as unchanged, hits the level and
+ * breaks — file 501 is never reached, so the index stays permanently incomplete
+ * while every run reports a clean `truncated` result.
+ *
+ * So the baseline is **`progress().documents`, not 0**: the rows this space's
+ * index already holds are exactly the prefix a resumed run will re-meet as
+ * `unchanged`, and starting the budget above them leaves room for `chunk` *new*
+ * documents on every call. The level therefore advances monotonically, and a
+ * resumed run's `documents` is legitimately larger than `chunk` (coverage again,
+ * not work). `progress()` is read from the same handle this run writes to, so the
+ * baseline is this space's own file — never another space's, and never a number
+ * the caller had to maintain.
+ *
+ * `chunk` overrides `limits.maxFiles` when both are given: they are the same knob,
+ * and the one that is relative to the stored prefix has to be the one that wins.
+ */
+function limitsWithChunk(limits, chunk, documents) {
+  return { ...limits, maxFiles: documents + chunk };
 }
 
 /** `group-disk-<groupId>[-<dirId>]`, the root id `cloud/knowledge.mjs` mints. */
@@ -538,9 +601,20 @@ export async function openKnowledgeIndexForRoot({
   /**
    * Walk the space and fill the index. The result is `ingest.mjs`'s own, verbatim:
    * `{ documents, filesSeen, bytesRead, skipped, truncated, stopReason, failures }`.
+   *
+   * `options.chunk` turns one call into one *step* of a chunked build: the run's
+   * file level becomes `progress().documents + chunk` (see {@link limitsWithChunk}
+   * for why the baseline is that number rather than 0), so repeated calls advance
+   * through a corpus larger than one run instead of re-reading the same prefix.
+   * Omitted, the limits are used exactly as given — today's behaviour.
+   *
+   * @param {{chunk?: number, signal?: AbortSignal}} [options]
    */
   async function ingest(options = {}) {
     assertOpen();
+    // Validated before the index is opened: a bad argument must not leave a file
+    // behind that a later search would then read as "built but empty".
+    const chunk = chunkOf(options?.chunk);
     if (target.kind !== undefined && target.kind !== 'group-disk') {
       throw new KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'unsupported-root-kind');
     }
@@ -554,6 +628,12 @@ export async function openKnowledgeIndexForRoot({
       throw new KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'missing-read-file');
     }
     const active = openIndex({ create: true });
+    // The baseline is this space's own row count, read from the handle the run will
+    // write to. Taken before the walk starts, so a run that stops halfway still
+    // leaves the next call a level above everything it accounted for.
+    const runLimits = chunk === undefined
+      ? limits
+      : limitsWithChunk(limits, chunk, active.progress().documents);
     const { tracked, directoryOfFile } = trackDirectories(fetchGroupList);
     const creatorUsn = createdByUsn === undefined || createdByUsn === null
       ? await resolveCreatorUsn({ fetchGroupList: tracked, groupId: target.groupId })
@@ -587,6 +667,11 @@ export async function openKnowledgeIndexForRoot({
       index: {
         hasDocument: (input) => active.hasDocument(input),
         upsertDocument: (input) => {
+          // `input` is forwarded verbatim, and that includes the `dirId` the ingest
+          // learned from the walk: this wrapper may decorate the store's answer with
+          // a preview, but it must not narrow the row it writes. A wrapper that
+          // rebuilt the input from named fields would drop exactly the address whose
+          // absence made body hits unopenable.
           const written = active.upsertDocument(input);
           // Only a document the store actually rewrote is worth remembering: the
           // resume path (`hasDocument` true) never reaches here, and its preview is
@@ -596,7 +681,7 @@ export async function openKnowledgeIndexForRoot({
         },
       },
       extract,
-      limits,
+      limits: runLimits,
       ...(runSignal === undefined || runSignal === null ? {} : { signal: runSignal }),
       now,
     });
@@ -607,10 +692,16 @@ export async function openKnowledgeIndexForRoot({
    *
    * Hits carry exactly what `createKbSearch` needs to accept one: `documentId`,
    * `title`, `path`, `score`, `excerpt`, plus the address (`rootId`, `groupId`,
-   * `kind`) its scope filter re-checks. `excerpt` is the 200-character window around
-   * the query *within the stored preview* (see the module note: a match deeper than
-   * the preview falls back to its head). `KB_INDEX_UNAVAILABLE` when the space has
-   * never been indexed — never `[]`, which would claim "the corpus says no".
+   * `kind`) its scope filter re-checks. A hit whose index row knows the provider
+   * directory also carries `dirId`: that is the only address a cloud-disk read can
+   * locate a nested file by, and it is republished here unchanged so the read path
+   * never has to guess the Grant's directory. A row indexed before the address was
+   * known has no `dirId` field at all, which is a fact the reader can see rather
+   * than an empty string it might mistake for one. `excerpt` is the 200-character
+   * window around the query *within the stored preview* (see the module note: a
+   * match deeper than the preview falls back to its head). `KB_INDEX_UNAVAILABLE`
+   * when the space has never been indexed — never `[]`, which would claim "the
+   * corpus says no".
    *
    * @param {{query: string, limit?: number, rootIds?: string[], mode?: 'all'|'any'}} input
    */
@@ -641,6 +732,7 @@ export async function openKnowledgeIndexForRoot({
       };
       if (target.kind !== undefined) hit.kind = target.kind;
       if (target.groupId !== undefined) hit.groupId = target.groupId;
+      if (typeof row.dirId === 'string' && row.dirId !== '') hit.dirId = row.dirId;
       const excerpt = excerptFor(row.documentId, query);
       if (excerpt !== undefined) hit.excerpt = excerpt;
       hits.push(hit);

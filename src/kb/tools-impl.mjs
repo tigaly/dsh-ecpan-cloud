@@ -55,6 +55,18 @@ const KB_SCOPE_UNAVAILABLE = 'KB_SCOPE_UNAVAILABLE';
 const KB_UPSTREAM_INVALID = 'KB_UPSTREAM_INVALID';
 const KB_READ_EMPTY = 'KB_READ_EMPTY';
 
+/**
+ * A `documentId` read was asked for where no resolver exists.
+ *
+ * `citationId` is the token the *Host* holds; the model only sees a `documentId`
+ * (`../kb/tools.mjs` strips the token from the model-visible text), so reading the
+ * current body of a hit goes through `readLatest`. That resolver performs the
+ * authorization re-check on the live cloud, so it can only be injected by the Host;
+ * a body that guessed at a document would be an authorization bypass. Missing
+ * resolver is therefore a named refusal, never a best-effort read.
+ */
+export const KB_READ_LATEST_UNAVAILABLE = 'KB_READ_LATEST_UNAVAILABLE';
+
 /** The codes this file raises itself. Passthrough codes are listed below. */
 export const KB_IMPL_ERROR_CODES = Object.freeze([
   KB_NO_EVIDENCE,
@@ -63,6 +75,7 @@ export const KB_IMPL_ERROR_CODES = Object.freeze([
   KB_SCOPE_UNAVAILABLE,
   KB_UPSTREAM_INVALID,
   KB_READ_EMPTY,
+  KB_READ_LATEST_UNAVAILABLE,
 ]);
 
 /** DESIGN §7.3/§9: three states, and `true` is never the default. */
@@ -130,6 +143,7 @@ const ERROR_MESSAGES = Object.freeze({
   [KB_SCOPE_UNAVAILABLE]: '授权空间白名单读取失败，检索拒绝执行。',
   [KB_UPSTREAM_INVALID]: '检索/读取依赖返回了不可用的结果形状。',
   [KB_READ_EMPTY]: '该引用没有可返回的正文。',
+  [KB_READ_LATEST_UNAVAILABLE]: 'Host 未提供按 documentId 读取最新版本的能力（该能力必须由 Host 注入，用于重验授权）。',
 });
 
 /* -------------------------------------------------------------------------- */
@@ -641,25 +655,88 @@ export function kbPresentationMeta(value) {
     });
   }
 
-  if (value.citationId === undefined) return undefined;
+  // A document read is recognized by its body, not by its token: a
+  // `documentId` + `mode:'latest'` read has no `citationId` at all (the Host builds
+  // the open route from a token only when it has one).
+  const looksLikeDocument = value.citationId !== undefined
+    || typeof value.text === 'string'
+    || Number.isSafeInteger(value.textLength);
+  if (!looksLikeDocument) return undefined;
 
   // `kb_read`: a card that reused the hit shape would print 「没有命中」 for a
   // successful read. The body itself is deliberately left out — the card shows a
   // head (title/path/revision) plus a truncation notice, never a second copy of up
   // to 40KB of text.
-  const document = { citationId: value.citationId };
+  const document = {};
+  const citationId = textOf(value.citationId, CITATION_ID_MAX_CHARS);
+  if (citationId !== undefined) document.citationId = citationId;
+  const documentId = textOf(value.documentId, IDENTIFIER_MAX_CHARS);
+  if (documentId !== undefined) document.documentId = documentId;
   const title = textOf(value.title, TITLE_MAX_CHARS);
   if (title !== undefined) document.title = title;
   const path = textOf(value.path, PATH_MAX_CHARS);
   if (path !== undefined) document.path = path;
   const revision = revisionOf(value.revision);
   if (revision !== undefined) document.revision = revision;
-  const href = openHrefOf(value.citationId);
+  // The one address a session may hold, and it is built here — never copied out of
+  // the value (the value's `url` is model-visible and deliberately not a link).
+  const href = openHrefOf(citationId);
   if (href !== undefined) document.href = href;
   return Object.freeze({
     document: Object.freeze(document),
     truncated: value.truncated === true,
   });
+}
+
+/**
+ * The fields that exist **for the UI only** and must not reach the model.
+ *
+ * `citationId` is the signed handle: the card needs it to build the open route, but
+ * a token in the model's context is a token it can be talked into repeating. The
+ * rest are presentation shapes (`url`/`linkWithheld` are the read body's stable-link
+ * verdict, `pageIconPath`/`pageIcon` are pure decoration), so the model is kept to
+ * the facts it can act on: `documentId` + title/path/revision/evidenceState/coverage.
+ *
+ * This is a **denylist on purpose**: an allowlist here would silently drop a field a
+ * future result adds, and the failure mode we must avoid is "the model lost the
+ * identifier it needs", not "a UI field appeared".
+ */
+const MODEL_HIDDEN_FIELDS = Object.freeze([
+  'citationId',
+  'href',
+  'url',
+  'linkWithheld',
+  'pageIconPath',
+  'pageIcon',
+]);
+
+function withoutHiddenFields(object) {
+  const output = {};
+  for (const [key, item] of Object.entries(object)) {
+    if (MODEL_HIDDEN_FIELDS.includes(key)) continue;
+    output[key] = key === 'hits' && Array.isArray(item)
+      ? item.filter(isObjectLike).map(withoutHiddenFields)
+      : item;
+  }
+  return output;
+}
+
+/**
+ * The value as the **model** may see it: the same result with {@link
+ * MODEL_HIDDEN_FIELDS} removed from the envelope and from every hit.
+ *
+ * `KB_OUTPUT.render` prints exactly this, while `presentationMeta(args, value)` gets
+ * the untouched value — the hook needs the token to build `href`, and the model must
+ * never receive it. Keeping the split in one exported function is what stops the two
+ * from drifting: they are projections of the same result, not two copies of it.
+ *
+ * @param {unknown} value a tool result value
+ * @returns {unknown} a shallow copy with the UI-only fields removed (`hits` cloned
+ *   per element); non-objects are returned as-is
+ */
+export function kbModelView(value) {
+  if (!isObjectLike(value) || Array.isArray(value)) return value;
+  return withoutHiddenFields(value);
 }
 
 /**
@@ -846,9 +923,45 @@ function revisionOf(payloadRevision, fresh) {
 }
 
 /**
+ * The one result shape both read inputs produce.
+ *
+ * `citationId` is present only when the call presented a token: a
+ * `documentId` + `mode:'latest'` read has none, and synthesising one would hand the
+ * model a handle it was explicitly kept from seeing.
+ */
+function finishRead({
+  body, maxChars, now, citationId, documentId, payloadRevision,
+}) {
+  const text = typeof body.text === 'string' ? body.text : '';
+  if (text.length === 0) throw new KbToolImplError(KB_READ_EMPTY, 'body-without-text');
+
+  const truncated = text.length > maxChars;
+  const result = {
+    ...(citationId === undefined ? {} : { citationId }),
+    documentId,
+    observedAt: now(),
+    // The full length is reported so a truncated answer is legible as truncated
+    // rather than as a short document (DESIGN §8).
+    textLength: text.length,
+    maxChars,
+    truncated,
+    text: truncated ? text.slice(0, maxChars) : text,
+    ...stableLinkOf(body.url),
+  };
+  const title = textOf(body.title, TITLE_MAX_CHARS);
+  if (title !== undefined) result.title = title;
+  const path = textOf(body.path, PATH_MAX_CHARS);
+  if (path !== undefined) result.path = path;
+  const revision = revisionOf(payloadRevision, body.revision);
+  if (revision !== undefined) result.revision = revision;
+  return result;
+}
+
+/**
  * Build `kb_read`.
  *
- * Order is the contract, and it is **cheap-and-local before remote**:
+ * Two inputs, one order. The **citation** path is the precise one and keeps the
+ * reviewed order (`cheap-and-local before remote`):
  *
  * 1. `decode` — format, then signature, then expiry (owned by `citation.mjs`). Its
  *    code is passed through untouched, so a caller never learns *why* a token
@@ -863,6 +976,13 @@ function revisionOf(payloadRevision, fresh) {
  * Step 2 cannot leak anything an attacker does not already hold: the token verified
  * in step 1, so it is one of ours, and the caller is the party that presented it.
  *
+ * The **document** path (`documentId` + `mode:'latest'`) is what the *model* can
+ * use: `./tools.mjs` keeps `citationId` out of the model-visible text, so a hit's
+ * token is not something a model can pass. It delegates to `readLatest`, which owns
+ * the same authorization re-check on the live cloud — this file must not resolve a
+ * document itself, and a missing resolver is a named refusal
+ * (`KB_READ_LATEST_UNAVAILABLE`), never a best-effort read.
+ *
  * @param {object} options
  * @param {(input: {citationId: string, payload: object, documentId: string, revision: object}) => Promise<object>} options.readKnowledge
  *   the body fetch; resolves to `{ text, title, path, revision, url }`.
@@ -873,26 +993,61 @@ function revisionOf(payloadRevision, fresh) {
  *   time the decode runs, not against a timestamp captured earlier.
  * @param {(input: {payload: object, now: number}) => Promise<object>} options.verdict
  *   the authorization re-check; resolves to `{ ok: true }` or `{ ok: false, code }`.
+ * @param {(input: {documentId: string, maxChars: number, now: () => number}) => Promise<object>} [options.readLatest]
+ *   the Host's `documentId` → current body resolver, including its own
+ *   authorization re-check; resolves to the same body shape as `readKnowledge`.
+ *   Omitted until the Host wires it, and then `documentId` reads fail closed.
  * @param {() => number} [options.now]
  * @param {string} [options.secret] the citation secret, forwarded to `decode` when
  *   `decode` is the raw `decodeCitation`; omit when `decode` is already bound.
  * @returns {(args: object) => Promise<object>}
  */
 export function createKbRead({
-  readKnowledge, decode, verdict, now = Date.now, secret,
+  readKnowledge, decode, verdict, readLatest, now = Date.now, secret,
 } = {}) {
   assertFunction(readKnowledge, 'readKnowledge');
   assertFunction(decode, 'decode');
   assertFunction(verdict, 'verdict');
   assertFunction(now, 'now');
+  if (readLatest !== undefined && typeof readLatest !== 'function') {
+    throw new TypeError('kb tool impl requires readLatest to be a function when given');
+  }
   if (secret !== undefined && typeof secret !== 'string') {
     throw new TypeError('kb tool impl requires secret to be a string when given');
   }
 
   return async function kbRead(args = {}) {
     if (!isObjectLike(args)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'arguments-not-an-object');
-    const citationId = citationIdOf(args.citationId);
     const maxChars = maxCharsOf(args.maxChars);
+
+    // Exactly one input. Both would be ambiguous ("which revision did you mean?"),
+    // and silence about both would be a guess; neither is a valid read.
+    const byCitation = args.citationId !== undefined && args.citationId !== null;
+    const byDocument = args.documentId !== undefined && args.documentId !== null;
+    if (byCitation && byDocument) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'citation-and-document');
+    if (!byCitation && !byDocument) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'citation-or-document-required');
+    if (args.mode !== undefined && args.mode !== 'latest') {
+      throw new KbToolImplError(KB_INVALID_ARGUMENT, 'mode-not-latest');
+    }
+
+    if (byDocument) {
+      // `mode:'latest'` is required: a document id alone does not name a revision,
+      // and serving "whatever is current" implicitly would make an old reference
+      // silently resolve to new text.
+      if (args.mode !== 'latest') {
+        throw new KbToolImplError(KB_INVALID_ARGUMENT, 'document-read-requires-mode-latest');
+      }
+      const documentId = idOf(args.documentId, IDENTIFIER_MAX_CHARS);
+      if (documentId === undefined) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'documentId-unusable');
+      if (typeof readLatest !== 'function') {
+        throw new KbToolImplError(KB_READ_LATEST_UNAVAILABLE, 'host-provided-read-latest-missing');
+      }
+      const body = await readLatest({ documentId, maxChars, now });
+      if (!isObjectLike(body)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'read-latest-return');
+      return deepFreeze(finishRead({ body, maxChars, now, documentId }));
+    }
+
+    const citationId = citationIdOf(args.citationId);
 
     // 1. decode — format → signature → expiry, in that order, inside citation.mjs.
     //    The clock itself is forwarded: `decodeCitation` validates it (`clockOf`),
@@ -929,33 +1084,17 @@ export function createKbRead({
     });
     if (!isObjectLike(body)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'read-knowledge-return');
 
-    const text = typeof body.text === 'string' ? body.text : '';
-    if (text.length === 0) throw new KbToolImplError(KB_READ_EMPTY, 'body-without-text');
-
-    const truncated = text.length > maxChars;
-    const result = {
-      citationId,
-      documentId: payload.documentId,
-      observedAt: now(),
-      // The full length is reported so a truncated answer is legible as truncated
-      // rather than as a short document (DESIGN §8).
-      textLength: text.length,
-      maxChars,
-      truncated,
-      text: truncated ? text.slice(0, maxChars) : text,
-      ...stableLinkOf(body.url),
-    };
-    const title = textOf(body.title, TITLE_MAX_CHARS);
-    if (title !== undefined) result.title = title;
-    const path = textOf(body.path, PATH_MAX_CHARS);
-    if (path !== undefined) result.path = path;
-    const revision = revisionOf(payload.revision, body.revision);
-    if (revision !== undefined) result.revision = revision;
-
     // The card's single-document meta is derived from this value by the
     // `output.presentationMeta` hook (`kbPresentationMeta` above), not stored here:
-    // the value is what `render()` prints to the model, and a UI head (title, path,
-    // revision, open-route href) must not become part of it.
-    return deepFreeze(result);
+    // the value is what `render()` prints to the model (minus the UI-only fields),
+    // and a UI head (title, path, revision, open-route href) must not become part of it.
+    return deepFreeze(finishRead({
+      body,
+      maxChars,
+      now,
+      citationId,
+      documentId: payload.documentId,
+      payloadRevision: payload.revision,
+    }));
   };
 }

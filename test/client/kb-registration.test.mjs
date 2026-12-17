@@ -5,7 +5,12 @@ import TestRenderer from 'react-test-renderer';
 
 import { KB_TOOLVIEW_SLOT, KB_TOGGLE_SLOT, registerKbSurfaces } from '../../src/client/index.mjs';
 import { createKbCardViews } from '../../src/client/kb-card.mjs';
-import { createKbRead, createKbSearch } from '../../src/kb/tools-impl.mjs';
+import {
+  KB_READ_LATEST_UNAVAILABLE,
+  KbToolImplError,
+  createKbRead,
+  createKbSearch,
+} from '../../src/kb/tools-impl.mjs';
 import { KB_OUTPUT_HOOKS, KB_TOOL_NAMES, createKbToolDefinitions } from '../../src/kb/tools.mjs';
 
 /**
@@ -303,48 +308,55 @@ test('真实产出喂卡片：kb_search 行数 == hits.length；kb_read 走单�
 /* -------------------------------------------------------------------------- */
 
 /**
- * Why "exactly once" and not "never": `citationId` is the **argument** of `kb_read`
- * (`./tools.mjs` `KB_READ_PARAMETERS.citationId`), so the model must receive it in
- * the hit — a test demanding zero occurrences could only pass by removing the token
- * from `hits`, which would make `kb_read` uncallable. What the presentation hook
- * must not do is add a **second** copy (or any UI-only field) to the text the model
- * reads; that is the property asserted here.
+ * The seam is `render()` vs `presentationMeta()` over the **same** value: the hook
+ * keeps the token (the card needs it to build the open route), the model text must
+ * not. So this case asserts both sides at once — the token is still in the value and
+ * still in the meta, and is absent from the text — which is what distinguishes
+ * "stripped on the text side" from "the meta was simply deleted".
+ *
+ * `documentId` is asserted **present** in the model text: it is the handle the model
+ * must use for `kb_read` now that it never sees a token.
  */
-test('模型可见文本不含 presentationMeta 与 open 路由，citationId 只出现一次（不再被 meta 复制）', async () => {
+test('模型可见文本不含 citationId 与 UI 专用字段，但仍含 documentId（剥离发生在文本侧）', async () => {
   const { searchOutput, readOutput } = kbOutputs();
   assert.ok(KB_OUTPUT_HOOKS.includes('presentationMeta'),
     'KB_OUTPUT 必须真的声明 presentationMeta 钩子（钩子名单是从同一对象算出来的）');
 
   const searchArgs = { query: '规划' };
   const searchResult = await realSearch()(searchArgs);
-  // The value must not carry the meta at all: one copy, in the hook's result only.
-  assert.equal('presentationMeta' in searchResult, false, '返回值不得携带 presentationMeta（双份等于模型照样看得见）');
-
-  const modelText = searchOutput.render(searchArgs, searchResult).map((part) => part.text).join('\n');
-  assert.doesNotMatch(modelText, /presentationMeta/u, '模型可见文本里不得出现 presentationMeta');
-  assert.doesNotMatch(modelText, /\/plugins\/ecpan-kb\/open\//u, '打开路由是 UI 专用的地址，不得进入模型文本');
 
   const tokens = searchResult.hits.map((hit) => hit.citationId).filter((token) => typeof token === 'string');
   assert.ok(tokens.length > 0, 'fixture 必须带 citationId，否则这条断言是空转');
+  assert.equal('presentationMeta' in searchResult, false, '返回值不得携带 presentationMeta（双份等于模型照样看得见）');
   for (const token of tokens) {
-    const occurrences = modelText.split(token).length - 1;
-    assert.equal(occurrences, 1, `每个 citationId 只能出现一次（命中自身，kb_read 的入参）；多出来的那份来自 meta：${token}`);
+    assert.ok(JSON.stringify(searchResult).includes(token),
+      'value 必须保留 citationId：钩子要靠它拼 href，删了 UI 就没链接了');
   }
 
-  // …and the hook still carries it, so the UI did not lose anything.
+  const modelText = searchOutput.render(searchArgs, searchResult).map((part) => part.text).join('\n');
+  for (const token of tokens) {
+    assert.equal(modelText.includes(token), false, `模型可见文本不得出现 citationId 原文：${token}`);
+  }
+  assert.doesNotMatch(modelText, /presentationMeta/u, '模型可见文本里不得出现 presentationMeta');
+  assert.doesNotMatch(modelText, /\/plugins\/ecpan-kb\/open\//u, '打开路由是 UI 专用的地址，不得进入模型文本');
+
+  // The model must still be able to relocate what it found: kb_read takes documentId.
+  for (const hit of searchResult.hits) {
+    assert.ok(modelText.includes(hit.documentId), `模型文本必须含 documentId，否则 kb_read 无从下手：${hit.documentId}`);
+  }
+
+  // …and the hook still carries token + href, so the UI did not lose anything.
   const searchMeta = searchOutput.presentationMeta(searchArgs, searchResult);
   assert.equal(searchMeta.hits[0].citationId, searchResult.hits[0].citationId);
   assert.equal(searchMeta.hits[0].href, '/plugins/ecpan-kb/open/citation-doc-1');
-  // `href` is UI-only: it exists in the meta and nowhere in the model text.
-  assert.doesNotMatch(JSON.stringify(searchResult), /\/plugins\/ecpan-kb\/open\//u);
 
-  // Same for the read body: its model text is the body, not a card head.
+  // kb_read: the body stays in the model text, the token does not.
   const readArgs = { citationId: 'citation-doc-1', maxChars: 100 };
   const readResult = await realRead()(readArgs);
-  assert.equal('presentationMeta' in readResult, false);
+  assert.ok(JSON.stringify(readResult).includes('citation-doc-1'), 'value 仍带着 token');
   const readText = readOutput.render(readArgs, readResult).map((part) => part.text).join('\n');
-  assert.doesNotMatch(readText, /presentationMeta/u);
-  assert.doesNotMatch(readText, /\/plugins\/ecpan-kb\/open\//u);
+  assert.equal(readText.includes('citation-doc-1'), false, 'kb_read 的模型文本也不得出现 citationId');
+  assert.match(readText, /第一季度经营分析/u, '正文必须仍在模型文本里，剥离的只是 UI 字段');
 });
 
 /* -------------------------------------------------------------------------- */
@@ -366,8 +378,8 @@ test('meta 仍能到达 UI：output.presentationMeta 的结果经 registered 组
   registerKbSurfaces({ slots }, {});
   const registered = cellsOf(KB_TOOLVIEW_SLOT).find((cell) => cell.spec.key === 'kb_search');
 
-  // The kernel's own node: `meta` is the persisted hook result, `content` is the
-  // model-visible text (which carries none of these fields).
+  // The kernel's own node: the hook's result lands on `meta` (the ToolResultNode field
+  // name), `content` is the model-visible text, which carries none of these fields.
   let renderer;
   TestRenderer.act(() => {
     renderer = TestRenderer.create(React.createElement(registered.Component, {
@@ -385,6 +397,8 @@ test('meta 仍能到达 UI：output.presentationMeta 的结果经 registered 组
   assert.match(rendered, /2027 规划/u);
   assert.match(rendered, /覆盖不完整/u);
   assert.match(rendered, /1 组根读取失败/u);
+  assert.match(JSON.stringify(renderer.toJSON()), /\/plugins\/ecpan-kb\/open\//u,
+    'meta 里有 citationId，卡片才画得出打开链接');
 
   // A call still in flight is not a call with no data.
   TestRenderer.act(() => {
@@ -395,8 +409,21 @@ test('meta 仍能到达 UI：output.presentationMeta 的结果经 registered 组
   assert.doesNotMatch(running, /无法呈现/u);
   TestRenderer.act(() => renderer.unmount());
 
-  // The retained third fallback: text only, no `meta` — still a card, and explicitly
-  // not the normal path (the assertion above is the one that proves the hook works).
+  // Tolerance fallback: `block.presentationMeta` does not exist on a kernel node (the
+  // field is `meta`); it stays only so an off-kernel Host cannot blank the card.
+  let tolerant;
+  TestRenderer.act(() => {
+    tolerant = TestRenderer.create(React.createElement(registered.Component, {
+      phase: 'result',
+      toolName: 'kb_search',
+      block: { kind: 'tool-result', content: [], presentationMeta: meta },
+    }));
+  });
+  assert.match(treeText(tolerant.toJSON()), /命中 2 条/u);
+  TestRenderer.act(() => tolerant.unmount());
+
+  // Third fallback (text only, no meta): still a card, but with no token there is no
+  // link — which is exactly why this is not the normal path.
   let fallback;
   TestRenderer.act(() => {
     fallback = TestRenderer.create(React.createElement(registered.Component, {
@@ -406,5 +433,80 @@ test('meta 仍能到达 UI：output.presentationMeta 的结果经 registered 组
     }));
   });
   assert.match(treeText(fallback.toJSON()), /命中 2 条/u, '兜底仍可用，但正常路径是 block.meta');
+  assert.doesNotMatch(JSON.stringify(fallback.toJSON()), /\/plugins\/ecpan-kb\/open\//u,
+    '只有文本、没有 meta 时没有 token，也就没有链接');
   TestRenderer.act(() => fallback.unmount());
+});
+
+/* -------------------------------------------------------------------------- */
+/* 6. kb_read's model-reachable path                                           */
+/* -------------------------------------------------------------------------- */
+
+test('kb_read 的模型路径：documentId + mode:latest 经 readLatest 取正文；未接线时具名拒绝', async () => {
+  const { readOutput } = kbOutputs();
+  const readView = createKbCardViews().views.find((view) => view.key === 'kb_read');
+
+  const calls = [];
+  const byDocument = createKbRead({
+    readKnowledge: async () => { throw new Error('the citation path must not run for a documentId read'); },
+    decode: async () => ({ ok: true, payload: {} }),
+    verdict: async () => ({ ok: true }),
+    readLatest: async (input) => {
+      calls.push(input);
+      return {
+        text: '最新正文：'.repeat(10),
+        title: '最新版.docx',
+        path: '知识库/最新版.docx',
+        revision: { version: 9, parserVersion: 2 },
+      };
+    },
+  });
+
+  const args = { documentId: 'doc-1', mode: 'latest', maxChars: 20 };
+  const value = await byDocument(args);
+  assert.equal(calls.length, 1, 'documentId 读取必须恰好走一次 readLatest');
+  assert.deepEqual({ documentId: calls[0].documentId, maxChars: calls[0].maxChars }, { documentId: 'doc-1', maxChars: 20 });
+  assert.equal(value.documentId, 'doc-1');
+  assert.equal('citationId' in value, false, '按 documentId 读取不得凭空造一个引用句柄');
+  assert.equal(value.truncated, true);
+
+  const modelText = readOutput.render(args, value).map((part) => part.text).join('\n');
+  assert.match(modelText, /最新正文/u);
+
+  const meta = readOutput.presentationMeta(args, value);
+  assert.equal(meta.document.documentId, 'doc-1');
+  assert.equal('citationId' in meta.document, false);
+  assert.equal('href' in meta.document, false, '没有 token 就没有打开路由，卡片渲染纯文本行');
+  const card = readView.render(meta);
+  assert.equal(card.document, true);
+  assert.equal(card.rows.length, 1);
+  assert.equal(card.rows[0].href, undefined);
+  assert.doesNotMatch(card.text, /没有命中/u);
+  assert.match(card.text, /版本：9/u);
+
+  // No resolver injected: a named refusal, never a best-effort read.
+  const unWired = createKbRead({
+    readKnowledge: async () => ({}),
+    decode: async () => ({ ok: true, payload: {} }),
+    verdict: async () => ({ ok: true }),
+  });
+  await assert.rejects(unWired({ documentId: 'doc-1', mode: 'latest' }), (error) => {
+    assert.ok(error instanceof KbToolImplError, `expected KbToolImplError, got ${String(error)}`);
+    assert.equal(error.code, KB_READ_LATEST_UNAVAILABLE);
+    return true;
+  });
+
+  // Ambiguous or unqualified arguments are refused instead of guessed.
+  await assert.rejects(
+    byDocument({ citationId: 'citation-doc-1', documentId: 'doc-1', mode: 'latest' }),
+    (error) => error.code === 'KB_INVALID_ARGUMENT' && error.reason === 'citation-and-document',
+  );
+  await assert.rejects(
+    byDocument({ documentId: 'doc-1' }),
+    (error) => error.code === 'KB_INVALID_ARGUMENT' && error.reason === 'document-read-requires-mode-latest',
+  );
+  await assert.rejects(
+    byDocument({}),
+    (error) => error.code === 'KB_INVALID_ARGUMENT' && error.reason === 'citation-or-document-required',
+  );
 });

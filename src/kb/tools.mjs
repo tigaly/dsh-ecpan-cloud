@@ -37,7 +37,7 @@
 // The one thing this layer does not own: the *shape* of a hit's presentation. The
 // body module owns that shape (`./tools-impl.mjs`), so the output hook delegates to
 // it instead of carrying a second copy that could drift.
-import { kbPresentationMeta } from './tools-impl.mjs';
+import { kbModelView, kbPresentationMeta } from './tools-impl.mjs';
 
 /**
  * The two tool names this switch owns. Frozen because it doubles as the deny
@@ -157,18 +157,19 @@ const KB_READ_PARAMETERS = deepFreeze({
   type: 'object',
   additionalProperties: false,
   properties: {
-    citationId: {
-      type: 'string',
-      description: 'kb_search 命中里的 citationId；与 documentId 至少给一个，优先用它。',
-    },
     documentId: {
       type: 'string',
-      description: '稳定文档 id；只有显式 mode:"latest" 时才可用，不能用来服务旧引用。',
+      description: 'kb_search 命中里的 documentId；必须与 mode:"latest" 一起用，读取该文档的最新版本。',
     },
     mode: {
       type: 'string',
       enum: ['latest'],
-      description: '仅当用 documentId 重新定位最新版本时传；旧引用一律按 REVISION_CHANGED 拒绝。',
+      description: '用 documentId 读取最新版本时传 "latest"；documentId 与 citationId 都不要同时给。',
+    },
+    citationId: {
+      type: 'string',
+      description: '可选：宿主侧引用句柄（kb_search 命中由宿主换成它）。'
+        + '模型通常拿不到它；只有宿主显式提供时才用它精确取回旧版本，与 documentId 二选一。',
     },
     maxChars: { type: 'integer', description: '正文返回上限，默认 40000，硬顶 120000。' },
   },
@@ -193,14 +194,25 @@ const KB_READ_PARAMETERS = deepFreeze({
  */
 const KB_OUTPUT = Object.freeze({
   schema: deepFreeze({ type: 'object', additionalProperties: true }),
+  /**
+   * What the **model** reads.
+   *
+   * Prints `kbModelView(value)` — the result minus its UI-only fields — not the raw
+   * value. The token (`citationId`) and the read body's stable-link verdict stay in
+   * the value for the hook, but a signed handle in the model's context is a handle it
+   * can be talked into repeating, so it is stripped on this side of the seam. The
+   * model keeps what it can act on: `documentId`, title, path, revision,
+   * `evidenceState` and `coverage`.
+   */
   render(_args, value) {
+    const view = kbModelView(value);
     let text;
     try {
-      text = JSON.stringify(value, null, 2);
+      text = JSON.stringify(view, null, 2);
     } catch {
       text = undefined;
     }
-    return [{ type: 'text', text: typeof text === 'string' ? text : String(value) }];
+    return [{ type: 'text', text: typeof text === 'string' ? text : String(view) }];
   },
   presentationMeta(_args, value) {
     // `null` is the honest "this shape has no presentation" answer; a thrown hook
@@ -331,7 +343,7 @@ export function createKbToolDefinitions({
   return Object.freeze([
     Object.freeze({
       name: 'kb_search',
-      description: '在本会话授权范围内的群组空间/云盘群组空间里检索内部资料，命中带 citationId；'
+      description: '在本会话授权范围内的群组空间/云盘群组空间里检索内部资料，命中带 documentId（用 kb_read 读正文）；'
         + '结果里的 coverage 描述实际扫描覆盖度，evidenceState 描述摘录新鲜度。'
         + `${hint}`,
       parameters: KB_SEARCH_PARAMETERS,
@@ -342,7 +354,8 @@ export function createKbToolDefinitions({
     }),
     Object.freeze({
       name: 'kb_read',
-      description: '按 citationId 取回检索命中的正文（服务旧引用），或用 documentId + mode:"latest" 重新定位最新版本；'
+      description: '用 kb_search 命中里的 documentId + mode:"latest" 取回该文档的最新正文；'
+        + '若宿主提供了引用句柄，也可用 citationId 精确取回那一版（模型通常拿不到它）。'
         + '调用前会重新校验授权、祖先链与 revision。',
       parameters: KB_READ_PARAMETERS,
       output: KB_OUTPUT,

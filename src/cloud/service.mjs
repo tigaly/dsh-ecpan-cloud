@@ -890,8 +890,13 @@ export class EcpanCloudService {
     // `group-disk.read` would report a capability that was never wired, and reaching for
     // the IM adapter would read a different data plane entirely.
     const download = this.transport.fn(domain === 'group-disk' ? 'drive.read' : `${domain}.read`);
+    // Same boundary as `drive.info`/`drive.parents`: `drive.read` is reachable with the
+    // address spelled in the call itself (`drive.read` passes `input.reference ?? input`),
+    // and a personal-space call must carry `actor`, so the identity would otherwise be
+    // spread into the download request too. `#registerDownloaded` keeps the untouched
+    // `reference`, so the citation metadata is unchanged.
     const downloaded = await download({
-      ...authorizedReference,
+      ...providerArguments(authorizedReference),
       providerId: handle.providerId,
     }, options);
     return this.#registerDownloaded(downloaded, {

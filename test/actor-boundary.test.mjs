@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { AccountEpochStore } from '../src/cloud/account-epoch.mjs';
@@ -36,6 +37,7 @@ import { createFakeChannel, createFakeClient, removeDir, serviceCall, tempDir } 
 const ACCOUNT = 'u-alpha';
 const PROVIDER_ID = 'bot-1';
 const MD5 = '900150983cd24fb0d6963f7d28e17f72';
+const SHA256 = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
 
 function driveMetadata() {
   return {
@@ -43,6 +45,15 @@ function driveMetadata() {
     appFileId: 'f1', parentId: '-2', rootUsn: ACCOUNT, fileName: 'alpha.txt',
     fileType: 2, diskType: 1, fileSize: 3, fileMd5: MD5, version: '7',
   };
+}
+
+/** A real file under the download temp root: `#registerDownloaded` re-hashes it. */
+async function artifact(dir, name = 'artifact.bin') {
+  const root = join(dir, 'downloads');
+  await mkdir(root, { recursive: true });
+  const path = join(root, name);
+  await writeFile(path, 'abc');
+  return { path, sizeBytes: 3, hash: { md5: MD5, sha256: SHA256 }, contentType: 'text/plain' };
 }
 
 /** A transport seam that records exactly what the provider was handed. */
@@ -89,7 +100,7 @@ async function fixture(t, { transport = transportFixture() } = {}) {
     await service.close();
     await removeDir(dir);
   });
-  return { service, transport, auditLog };
+  return { service, transport, auditLog, dir };
 }
 
 /** The one Grant these cases need: the whole personal drive, read-only, not recursive. */
@@ -164,6 +175,49 @@ test('drive.parents 的 provider 入参不含 actor，地址链完整保留', as
     { providerId: PROVIDER_ID, parentId: -2, rootUsn: ACCOUNT },
     'parentId/rootUsn 取值链必须原样到达 provider',
   );
+});
+
+test('drive.read 的 provider 入参不含 actor，下载选项仍原样转发', async (t) => {
+  const transport = transportFixture();
+  const { service, dir } = await fixture(t, { transport });
+  transport.drive.downloadFile = async (input, options) => {
+    transport.calls.push({ op: 'drive.read', input, options });
+    return { metadata: driveMetadata(), artifact: await artifact(dir) };
+  };
+  const allowed = await service.grants.create({
+    callerId: 'iface:test',
+    scopes: ['drive.read', 'artifacts.lease'],
+    resources: [{ kind: 'drive-root', parentId: -2, recursive: false }],
+    enabled: true,
+  });
+
+  // `drive.read` reaches `#materialize` with `input.reference ?? input`, so a caller
+  // that spells the address in the call itself is the shape the old spread forwarded
+  // wholesale — the same defect as `drive.info`/`drive.parents`, one operation over.
+  const result = await service.drive.read(serviceCall(allowed.grantId), {
+    providerId: PROVIDER_ID,
+    actor: ACCOUNT,
+    appFileId: 'f1',
+    parentId: '-2',
+    rootUsn: ACCOUNT,
+    fileType: 2,
+    diskType: 1,
+    download: { allowedHosts: ['files.example.test'], maxBytes: 1024 },
+  });
+
+  assert.equal(result.data.artifact.bytes, 3, '下载仍必须成功并登记 artifact');
+  const read = transport.calls.filter((call) => call.op === 'drive.read');
+  assert.equal(read.length, 1, '一次 drive.read 只应产生一次 provider 调用');
+  assert.equal(Object.hasOwn(read[0].input, 'actor'), false,
+    'drive.read 的 provider 入参不得带 actor（身份不是地址）');
+  assert.deepEqual(
+    { providerId: read[0].input.providerId, appFileId: read[0].input.appFileId, parentId: read[0].input.parentId, rootUsn: read[0].input.rootUsn },
+    { providerId: PROVIDER_ID, appFileId: 'f1', parentId: '-2', rootUsn: ACCOUNT },
+    '地址取值链必须原样到达 provider',
+  );
+  // The strip is about the address only: the second argument is untouched.
+  assert.deepEqual(read[0].options.allowedHosts, ['files.example.test'], '下载选项必须原样转发');
+  assert.equal(read[0].options.maxBytes, 1024);
 });
 
 test('对照：错身份在 provider 之前就被拒绝，0 次 provider 调用', async (t) => {

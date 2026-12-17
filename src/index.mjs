@@ -127,6 +127,9 @@ const KB_READ_REASON = 'knowledge base read';
 /** Mirrors `src/kb/tools-impl.mjs` `KB_READ_DEFAULT_MAX_CHARS` (a bound, not a policy). */
 const KB_READ_DEFAULT_MAX_CHARS = 40_000;
 
+/** The local index pass's default page size (`src/kb/index-store.mjs` caps at 200). */
+const KB_INDEX_DEFAULT_LIMIT = 20;
+
 /** The service's own scan ceilings (`KNOWLEDGE_LIMITS`), applied where the walk starts. */
 const KB_MAX_DEPTH = 6;
 const KB_MAX_ITEMS_PER_ROOT = 2_000;
@@ -219,6 +222,21 @@ function knowledgeGrantOf(service, grantId) {
   } catch {
     return null;
   }
+}
+
+/**
+ * The call context every knowledge operation runs under.
+ *
+ * One helper for the two places that need it (the tool bodies and the explicit
+ * crawl) so a Grant is always stated the same way: `callerId`/`grantId` as a
+ * `service` actor and a fresh `requestId`, never anything read from the model.
+ */
+function callContextFor(grant, reason) {
+  return createCallContext({
+    auth: { kind: 'service', callerId: String(grant.callerId), grantId: String(grant.grantId) },
+    requestId: randomUUID(),
+    reason,
+  });
 }
 
 /**
@@ -414,6 +432,9 @@ async function bodyFromEnvelope(envelope, maxChars) {
  * @param {object} [options.env] environment fallback for the citation secret
  * @param {object} [options.logger] host logger; every refusal is logged by code only
  * @param {() => number} [options.now] injected clock
+ * @param {string|null} [options.dataDir] the plugin data directory; the local index
+ *   lives under `<dataDir>/kb-index/`. Omitted, the local pass answers the named
+ *   `KB_INDEX_UNAVAILABLE` and the tool still serves its metadata hits
  * @param {{ stateOf: (session: object) => object }|null} [options.projectionHandle]
  *   the registered `/kb` projection; without it the switch reads *closed*
  * @param {(input: object) => Promise<object>} [options.readLatest] a caller that owns
@@ -427,6 +448,7 @@ export function installKbTools({
   env = process.env,
   logger = null,
   now = Date.now,
+  dataDir = null,
   projectionHandle = null,
   readLatest: readLatestOverride,
 } = {}) {
@@ -508,11 +530,7 @@ export function installKbTools({
   }
 
   function callFor(grant, reason) {
-    return createCallContext({
-      auth: { kind: 'service', callerId: String(grant.callerId), grantId: String(grant.grantId) },
-      requestId: randomUUID(),
-      reason,
-    });
+    return callContextFor(grant, reason);
   }
 
   function downloadOptions() {
@@ -745,19 +763,122 @@ export function installKbTools({
     };
   }
 
+  /* ------------------ the local full-text pass, wired to the index (R15b) */
+
+  /**
+   * One open index service per space: opened by the first search that needs it and
+   * closed by `dispose`. Keyed by the space key the service itself derives, so two
+   * Grants that authorize the same space share one index and one SQLite handle.
+   */
+  const indexServices = new Map();
+
+  /**
+   * The named "no local index" refusal.
+   *
+   * `createKbSearch` catches exactly this and reports narrowed recall, so an empty
+   * result can never claim that a corpus was consulted — the "green but never ran"
+   * shape this wiring exists to remove. It is thrown when the Host has no data
+   * directory, when no granted space has been indexed yet, or when an index cannot
+   * be opened; never for "the corpus says no" (that is `[]` from a real search).
+   */
+  function indexUnavailable(reason) {
+    const error = new Error('The local knowledge index is not available on this Host.');
+    error.name = 'KbIndexServiceError';
+    error.code = 'KB_INDEX_UNAVAILABLE';
+    error.reason = reason;
+    return error;
+  }
+
+  /**
+   * `src/kb/index-service.mjs` is loaded on demand, not at plugin load.
+   *
+   * It imports `node:sqlite`; a Host whose Sessions never ask a knowledge question
+   * must not pay for that (the same reason `KB_CITATION_PARSER_VERSION` is repeated
+   * instead of imported above). The first `kb_search` is what loads it — and even
+   * then only to *open* an index that already exists.
+   */
+  async function localIndexModule() {
+    if (typeof dataDir !== 'string' || dataDir.trim() === '') throw indexUnavailable('data-dir-unknown');
+    return import('./kb/index-service.mjs');
+  }
+
+  /**
+   * The index service of one granted root, constructed lazily and cached by key.
+   *
+   * Construction alone opens nothing: the space key needs the four isolation axes,
+   * and a missing one is `KB_INDEX_SPACE_KEY_INCOMPLETE` rather than a default (a
+   * default would merge two accounts' corpora into one file).
+   */
+  async function indexServiceFor({ grant, root }) {
+    const account = accountOperation === null ? null : await accountOperation({ providerId: grant.providerId });
+    const cloudSubject = typeof account?.cloudSubject === 'string' && account.cloudSubject !== ''
+      ? account.cloudSubject
+      : undefined;
+    const module = await localIndexModule();
+    const opened = await module.openKnowledgeIndexForRoot({
+      root,
+      dataDir,
+      space: { providerId: grant.providerId, cloudSubject, accountEpoch: grant.accountEpoch },
+      now,
+    });
+    const existing = indexServices.get(opened.spaceKey);
+    if (existing !== undefined) {
+      // Two Grants over one space: the second service is construction-only, so
+      // closing it costs nothing and keeps one handle per space.
+      opened.close();
+      return existing;
+    }
+    indexServices.set(opened.spaceKey, opened);
+    return opened;
+  }
+
   /**
    * The local full-text pass.
    *
-   * `index-store.mjs` has no production producer wired to a crawler in this install, so
-   * this *throws by name* instead of resolving `[]`: an empty result would let
-   * `coverageOf` claim a corpus was consulted, which is exactly the "green but never
-   * ran" shape this task exists to remove. `createKbSearch` catches it and reports
-   * narrowed recall, which is the truth.
+   * Only cloud-disk group spaces are indexed (the crawl and the extractor are that
+   * plane's), and only the roots this Host's Grants authorize — a requested
+   * `rootIds` narrows that set but can never widen it. A space that has never been
+   * crawled is *skipped*, and if no space could be consulted at all the pass throws
+   * {@link indexUnavailable}: one missing space narrows recall, no space at all is
+   * not a search. `ingestKnowledgeRootOnce` below is what fills the index; this
+   * function never starts a crawl (a search must not fire hundreds of requests).
+   *
+   * @param {{rootIds?: string[], query: string, limit?: number}} input
+   * @returns {Promise<object[]>} local hits, `createKbSearch`'s `readIndex` shape
    */
-  async function readIndex() {
-    const error = new Error('The local knowledge index is not wired on this Host.');
-    error.code = 'KB_INDEX_UNAVAILABLE';
-    throw error;
+  async function readIndex({ rootIds, query, limit = KB_INDEX_DEFAULT_LIMIT } = {}) {
+    const requested = Array.isArray(rootIds) && rootIds.length > 0
+      ? new Set(rootIds.map((rootId) => String(rootId)))
+      : null;
+    const hits = [];
+    let answered = 0;
+    let firstError = null;
+    for (const grant of knowledgeGrantsOf(service)) {
+      for (const root of knowledgeRootsFromGrant(grant)) {
+        if (root.resource?.kind !== 'group-disk') continue;
+        if (requested !== null && !requested.has(root.rootId)) continue;
+        let opened;
+        try {
+          opened = await indexServiceFor({ grant, root });
+        } catch (error) {
+          firstError ??= error;
+          continue;
+        }
+        try {
+          const found = await opened.search({
+            query,
+            limit,
+            ...(requested === null ? {} : { rootIds: [...requested] }),
+          });
+          answered += 1;
+          for (const hit of found) hits.push(hit);
+        } catch (error) {
+          firstError ??= error;
+        }
+      }
+    }
+    if (answered === 0) throw firstError ?? indexUnavailable('no-indexed-root');
+    return hits;
   }
 
   /** The citation path: decode → parserVersion → local verdict → fetch. */
@@ -953,6 +1074,16 @@ export function installKbTools({
     } catch {
       // Disposing a gate twice is not a reason to skip closing the stores.
     }
+    // The index handles are this install's own resources: a reload that left a
+    // SQLite file open would keep a lock on the next install's index.
+    for (const opened of indexServices.values()) {
+      try {
+        opened.close();
+      } catch {
+        // A handle that is already gone needs no second failure.
+      }
+    }
+    indexServices.clear();
     for (const disposeTool of toolDisposers.reverse()) {
       try {
         disposeTool();
@@ -975,6 +1106,198 @@ export function installKbTools({
     }),
     dispose,
   });
+}
+
+/**
+ * The Grant root an explicit crawl may run under.
+ *
+ * Authorization is the Grant's, never the argument's: a caller may name a root id
+ * or a group id, and the crawl uses the matching **Grant root** — so a directory-
+ * scoped Grant stays directory-scoped no matter what the caller typed. A root no
+ * enabled Grant covers is `KB_INGEST_ROOT_NOT_GRANTED`; nothing is guessed from the
+ * signed-in account.
+ *
+ * @returns {{grant: object, root: {rootId: string, resource: object}, groupId: string|undefined}}
+ */
+function grantedRootFor(service, root, module) {
+  if (root === undefined || root === null) {
+    throw new module.KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'missing-root');
+  }
+  const bare = typeof root === 'string' || typeof root === 'number';
+  const text = bare ? String(root) : '';
+  const bareGroup = bare && /^[0-9]{1,32}$/u.test(text) ? text : undefined;
+  // A bare string may be either spelling: a numeric group id, or a full root id
+  // (`group-disk-<groupId>[-<dirId>]`). Only the second one is a stated root.
+  const statedRootId = bare
+    ? (bareGroup === undefined ? (text === '' ? undefined : text) : undefined)
+    : (isObjectLike(root) ? kbIdOf(root.rootId) : undefined);
+  const statedGroupId = isObjectLike(root)
+    ? (kbIdOf(root.resource?.groupId) ?? kbIdOf(root.groupId) ?? (typeof root.resource?.id === 'string' ? kbIdOf(root.resource.id) : undefined))
+    : undefined;
+  const fromRootId = typeof statedRootId === 'string' ? /^group-disk-([0-9]{1,32})(?:-|$)/u.exec(statedRootId)?.[1] : undefined;
+  const wantedGroup = statedGroupId ?? fromRootId;
+
+  for (const grant of knowledgeGrantsOf(service)) {
+    for (const entry of knowledgeRootsFromGrant(grant)) {
+      if (entry.resource?.kind !== 'group-disk') continue;
+      const groupId = kbIdOf(entry.resource.groupId);
+      const matchesRoot = typeof statedRootId === 'string' && entry.rootId === statedRootId;
+      const matchesGroup = wantedGroup !== undefined && groupId === wantedGroup;
+      if (matchesRoot || (statedRootId === undefined && matchesGroup)) {
+        return { grant, root: entry, groupId };
+      }
+    }
+  }
+  throw new module.KbIndexServiceError('KB_INGEST_ROOT_NOT_GRANTED', 'root-not-in-any-grant');
+}
+
+/**
+ * One **explicit** crawl of one group space into its local index.
+ *
+ * ## Why this is not called from `apply`
+ * Filling the index means walking a whole space and downloading every text file in
+ * it — measured in hundreds of provider requests. A plugin that did that at load
+ * (or on the first search) would be spending the user's account, quota and time
+ * without ever being asked, and the failure mode is invisible: a slow Host that
+ * looks like a broken one. So the crawl is an explicit act (`ingestKnowledgeRootOnce`
+ * is exported for an operator command, a scheduled warm-up or a Host action), while
+ * `kb_search` only ever *opens* an index that already exists.
+ *
+ * ## What it returns
+ * `src/kb/ingest.mjs`'s own result, verbatim: `{ documents, filesSeen, bytesRead,
+ * skipped, truncated, stopReason, failures }`. Nothing is re-shaped here — the
+ * counts a caller sees are the counts the pipeline reported.
+ *
+ * The index handle is closed before this resolves: the file lives under
+ * `<dataDir>/kb-index/`, so the lazily-opened handle of the next `kb_search` reads
+ * exactly what this crawl wrote, with nothing held open in between.
+ *
+ * @param {object} options
+ * @param {object} [options.ctx] the Cordis context the caller owns (accepted so a
+ *   Host can hand its own context through; this function does not read it)
+ * @param {object} options.service the cloud facade (`knowledge`, `grants`, `account`, `transport`)
+ * @param {string|number|object} options.root the granted group space: a root id, a
+ *   group id, `{ groupId, startParentId }`, or a Grant root `{ rootId, resource }`
+ * @param {string} [options.dataDir] defaults to the configured data directory
+ * @param {{maxFiles?: number, maxBytes?: number, maxDepth?: number}} [options.limits]
+ * @param {object} [options.config] plugin config (`citationDownloadHosts`, `citationMaxBytes`)
+ * @param {object} [options.env] environment fallback for the config
+ * @param {() => number} [options.now] injected clock
+ * @param {AbortSignal} [options.signal] cancels the crawl; an abort throws
+ * @param {(body: object) => Promise<object>} [options.fetchGroupList] the page transport, when the caller has one
+ * @param {Function} [options.readFile] the byte reader, when the caller has one
+ * @param {string|number} [options.createdByUsn] the space creator's USN, when known
+ * @returns {Promise<object>} the ingest result (see above)
+ */
+export async function ingestKnowledgeRootOnce({
+  ctx = null,
+  service,
+  root,
+  dataDir,
+  limits,
+  config = null,
+  env = process.env,
+  now = Date.now,
+  signal,
+  fetchGroupList: fetchGroupListOverride,
+  readFile: readFileOverride,
+  createdByUsn,
+} = {}) {
+  // Loaded here (not at plugin load) for the same reason `readIndex` loads it on
+  // demand: `node:sqlite` is only needed by a process that really indexes something.
+  const module = await import('./kb/index-service.mjs');
+  const settings = readConfig(config);
+  const directory = typeof dataDir === 'string' && dataDir.trim() ? dataDir.trim() : settings.dataDir;
+  if (typeof directory !== 'string' || directory === '') {
+    throw new module.KbIndexServiceError('KB_INDEX_SERVICE_INVALID_ARGUMENT', 'invalid-data-dir');
+  }
+  const target = grantedRootFor(service, root, module);
+  const account = typeof service?.account === 'function'
+    ? await service.account({ providerId: target.grant.providerId })
+    : null;
+  const cloudSubject = typeof account?.cloudSubject === 'string' && account.cloudSubject !== ''
+    ? account.cloudSubject
+    : undefined;
+
+  // The page transport: what the caller injected, else the cloud-disk listing the
+  // service itself uses (`groupDisk.list`). A transport that does not publish that
+  // domain is a named refusal, not a silent zero-file crawl.
+  let pageTransport = typeof fetchGroupListOverride === 'function' ? fetchGroupListOverride : null;
+  if (pageTransport === null) {
+    let listOperation = null;
+    try {
+      listOperation = typeof service?.transport?.fn === 'function' ? service.transport.fn('groupDisk.list') : null;
+    } catch (error) {
+      throw new module.KbIndexServiceError(
+        'KB_INGEST_CRAWLER_UNAVAILABLE',
+        typeof error?.code === 'string' ? error.code : 'group-disk-transport-unavailable',
+      );
+    }
+    if (typeof listOperation !== 'function') {
+      throw new module.KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'missing-fetch-group-list');
+    }
+    pageTransport = (body) => listOperation({ providerId: target.grant.providerId, body });
+  }
+
+  // The byte reader: `knowledge.read` re-runs its own Grant/epoch/ancestry checks for
+  // every file, and hands back a leased artifact path (never the bytes of a 100 MB
+  // attachment in memory). `dirId` is the directory the file was listed in, which is
+  // what the cloud-disk arm needs to locate it again.
+  const download = {
+    allowedHosts: settings.citationDownloadHosts ?? [],
+    ...(settings.citationMaxBytes === null ? {} : { maxBytes: settings.citationMaxBytes }),
+  };
+  const readOperation = typeof service?.knowledge?.read === 'function'
+    ? (call, input) => service.knowledge.read(call, input)
+    : null;
+  const readFile = typeof readFileOverride === 'function' ? readFileOverride : async ({ appFileId, dirId }) => {
+    if (readOperation === null) {
+      throw new module.KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'missing-knowledge-read');
+    }
+    const envelope = await readOperation(callContextFor(target.grant, KB_READ_REASON), {
+      providerId: target.grant.providerId,
+      rootId: target.root.rootId,
+      resource: {
+        kind: 'group-disk-file',
+        id: appFileId,
+        ...(target.groupId === undefined ? {} : { groupId: target.groupId }),
+        ...(dirId === undefined ? {} : { dirId }),
+        diskType: 2,
+      },
+      download,
+    });
+    const data = isObjectLike(envelope?.data) ? envelope.data : {};
+    const metadata = isObjectLike(data.metadata) ? data.metadata : {};
+    const artifactPath = typeof data.artifact?.path === 'string' ? data.artifact.path : undefined;
+    return {
+      ...(typeof metadata.fileName === 'string' ? { name: metadata.fileName } : {}),
+      ...(artifactPath === undefined ? {} : { path: artifactPath }),
+      ...(typeof metadata.mimeType === 'string' ? { mimeType: metadata.mimeType } : {}),
+      ...(typeof metadata.fileMd5 === 'string' ? { fileMd5: metadata.fileMd5 } : {}),
+      ...(metadata.version === undefined || metadata.version === null ? {} : { version: metadata.version }),
+    };
+  };
+
+  const opened = await module.openKnowledgeIndexForRoot({
+    root: target.root,
+    dataDir: directory,
+    space: {
+      providerId: target.grant.providerId,
+      cloudSubject,
+      accountEpoch: target.grant.accountEpoch,
+    },
+    fetchGroupList: pageTransport,
+    ...(createdByUsn === undefined ? {} : { createdByUsn }),
+    readFile,
+    ...(limits === undefined ? {} : { limits }),
+    now,
+    ...(signal === undefined ? {} : { signal }),
+  });
+  try {
+    return await opened.ingest();
+  } finally {
+    opened.close();
+  }
 }
 
 /**
@@ -1158,6 +1481,10 @@ export async function installEcpanCloud(ctx, options = {}) {
       env,
       logger,
       now,
+      // The local index lives in the same plugin data directory as the stores, so a
+      // Host that configured one automatically gets body search; one that did not
+      // keeps the named `KB_INDEX_UNAVAILABLE` instead of a silent empty result.
+      dataDir,
       projectionHandle: kbOptions.projectionHandle ?? kbProjection ?? null,
       ...(typeof kbOptions.readLatest === 'function' ? { readLatest: kbOptions.readLatest } : {}),
     });

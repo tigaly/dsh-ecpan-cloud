@@ -1,0 +1,681 @@
+/**
+ * The wiring between one cloud-disk group space and its local index.
+ *
+ * ## Why this module exists
+ * `./ingest.mjs` can walk a space and fill an index, `./index-store.mjs` can open
+ * and query one, and `./tools-impl.mjs` `createKbSearch` already takes a
+ * `readIndex` collaborator — but nothing in the Host ever called the first two
+ * with the third. `kb_search` therefore answered from file **names** only, and a
+ * body hit was impossible. This module is the one place that decides *which* index
+ * a space reads, *when* it is opened, and what a hit carries.
+ *
+ * ## The space key is derived, never defaulted
+ * One index file per space, named `sha256(providerId:cloudSubject:accountEpoch:rootId)`
+ * (`index-store.mjs` `spaceKeyOf`). The four axes are exactly the ones a Grant is
+ * authorized under plus the root it names, so an index built while account A was
+ * signed in can never answer a search made under account B, nor a reuse of A's id
+ * in a later generation. Every part must be stated: a missing one is
+ * `KB_INDEX_SPACE_KEY_INCOMPLETE` **before** any file is created, because a default
+ * here would silently merge two corpora — and a merged corpus cites documents the
+ * caller cannot open.
+ *
+ * ## Lazy open, explicit crawl
+ * Constructing the service touches nothing: no directory, no SQLite handle, no
+ * request. The index is opened by the first `ingest()` or the first `search()`, so
+ * a Host that installs the tools pays nothing until a Session asks a question.
+ * `search()` additionally refuses to *create* an index: an unbuilt space answers
+ * `KB_INDEX_UNAVAILABLE` instead of pretending "no document matched", because a
+ * silent empty result is indistinguishable from an index that can never answer.
+ * The crawl itself is never triggered by a search: it runs only when a caller
+ * explicitly asks for `ingest()` (a search must not fire hundreds of requests).
+ *
+ * ## Bytes: the reader's shapes, and the one it may not answer
+ * `readFile({ appFileId, dirId, ... })` is injected by the Host (it is the thing
+ * that holds a Grant and can fetch a lease). It may answer the bytes directly, or
+ * an artifact `{ path }` — the cloud service leases a hash-checked local file, and
+ * reading a 2 MiB prefix of it is how a 100 MB attachment is indexed without being
+ * materialized. A reader that answers neither is `KB_READ_BYTES_UNAVAILABLE`: a
+ * *named* refusal for that one file, which the ingest records in `failures` and
+ * carries on from.
+ *
+ * ## Excerpts, and why they need their own little store
+ * `index-store.mjs` stores tokenized chunks (space-separated CJK bigrams) and its
+ * `search()` returns no body text at all — by design, the body is searched, never
+ * re-published. A result without an excerpt still cites a document nothing can
+ * vouch for, so each indexed document keeps a bounded preview (first
+ * {@link KB_INDEX_SERVICE_LIMITS.excerptSourceChars} characters, flattened to one
+ * line) in a subtitle file beside the index, keyed by `documentId`. On search the
+ * best 200-character window around the query is cut from it. The preview is a
+ * *decoration*: a store that cannot be read narrows nothing, it only leaves
+ * `excerpt` out, and a write failure there never fails an index write.
+ *
+ * Deliberately separate from `index-store.mjs`: that file owns the searchable
+ * corpus and its schema, and a preview column would have made every future index
+ * migration carry display text it never searches.
+ */
+
+import { existsSync, mkdirSync } from 'node:fs';
+import { open as openFile, stat as statFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import { resolveCreatorUsn } from '../cloud/group-disk-lister.mjs';
+import { KB_EXTRACT_LIMITS, extractText, toByteView } from './extract.mjs';
+import { KB_INGEST_LIMITS, ingestKnowledgeRoot } from './ingest.mjs';
+import { kbIndexPath, openKbIndex, spaceKeyOf } from './index-store.mjs';
+
+/** The failure vocabulary of this module. */
+export const KB_INDEX_SERVICE_ERROR_CODES = Object.freeze([
+  'KB_INDEX_SPACE_KEY_INCOMPLETE',
+  'KB_INDEX_UNAVAILABLE',
+  'KB_READ_BYTES_UNAVAILABLE',
+  'KB_INDEX_SERVICE_INVALID_ARGUMENT',
+  'KB_INGEST_CRAWLER_UNAVAILABLE',
+  'KB_INGEST_ROOT_NOT_GRANTED',
+  'KB_INDEX_SERVICE_CLOSED',
+]);
+
+const ERROR_MESSAGES = Object.freeze({
+  KB_INDEX_SPACE_KEY_INCOMPLETE:
+    'A knowledge index service needs providerId, cloudSubject, accountEpoch and rootId; no default is used.',
+  KB_INDEX_UNAVAILABLE: 'The local knowledge index for this space has not been built yet.',
+  KB_READ_BYTES_UNAVAILABLE: 'The document bytes could not be read, and no local artifact path was offered.',
+  KB_INDEX_SERVICE_INVALID_ARGUMENT: 'The knowledge index service arguments are invalid.',
+  KB_INGEST_CRAWLER_UNAVAILABLE: 'An ingest needs a group-space root, a page transport and a byte reader.',
+  KB_INGEST_ROOT_NOT_GRANTED: 'No enabled Service Grant authorizes the knowledge root that was named.',
+  KB_INDEX_SERVICE_CLOSED: 'The knowledge index service is closed.',
+});
+
+/** The excerpt window: what a card shows, and how much text it is cut from. */
+export const KB_INDEX_SERVICE_LIMITS = Object.freeze({
+  excerptChars: 200,
+  excerptSourceChars: 2_048,
+});
+
+const MAX_REASON_LENGTH = 64;
+
+/** A failure with a stable, non-secret code; messages never carry corpus text. */
+export class KbIndexServiceError extends Error {
+  #code;
+  #reason;
+
+  constructor(code, reason, message) {
+    if (!KB_INDEX_SERVICE_ERROR_CODES.includes(code)) {
+      throw new TypeError(`Unknown knowledge index service error code: ${String(code)}`);
+    }
+    super(typeof message === 'string' && message ? message : ERROR_MESSAGES[code]);
+    this.name = 'KbIndexServiceError';
+    this.#code = code;
+    this.#reason = typeof reason === 'string' && reason ? reason.slice(0, MAX_REASON_LENGTH) : null;
+  }
+
+  get code() { return this.#code; }
+
+  get reason() { return this.#reason; }
+
+  toJSON() {
+    return {
+      name: 'KbIndexServiceError',
+      code: this.#code,
+      reason: this.#reason,
+      message: ERROR_MESSAGES[this.#code],
+    };
+  }
+}
+
+function invalidArgument(reason, message) {
+  return new KbIndexServiceError('KB_INDEX_SERVICE_INVALID_ARGUMENT', reason, message);
+}
+
+/** A provider id (`string` or non-negative integer), or `undefined`. */
+function optionalId(value) {
+  if (Number.isSafeInteger(value) && value >= 0) return String(value);
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim();
+  return text === '' ? undefined : text;
+}
+
+function requireId(value, field) {
+  const id = optionalId(value);
+  if (id === undefined) throw invalidArgument(`invalid-${field}`, `${field} must be a non-empty id.`);
+  return id;
+}
+
+/** `group-disk-<groupId>[-<dirId>]`, the root id `cloud/knowledge.mjs` mints. */
+const GROUP_DISK_ROOT_ID = /^group-disk-([0-9]{1,32})(?:-(.+))?$/u;
+const GROUP_SPACE_ROOT_ID = /^group-([0-9]{1,32})(?:-(.+))?$/u;
+const DIGITS = /^[0-9]{1,20}$/u;
+
+/**
+ * Normalize the `root` argument into the three facts this service needs.
+ *
+ * Accepted spellings, because the callers that exist have different things in
+ * hand:
+ * - `{ rootId, resource: { kind, groupId, dirId } }` — a Grant root, the shape
+ *   `knowledgeRootsFromGrant` produces (what `src/index.mjs` passes);
+ * - `{ kind, groupId, dirId }` — the resource alone;
+ * - `{ groupId, startParentId }` / a bare group id — what `ingest.mjs` accepts.
+ *
+ * `rootId` is part of the space key, so it is never invented from the signed-in
+ * account: it is stated, or derived from the resource the caller named.
+ *
+ * @returns {{rootId: string, kind: string|undefined, groupId: string|undefined,
+ *   startParentId: string|undefined}}
+ */
+function rootOf(root) {
+  if (root === null || root === undefined) {
+    throw invalidArgument('missing-root', 'A group-space root is required.');
+  }
+  if (typeof root === 'string' || typeof root === 'number') {
+    const rootId = requireId(root, 'root');
+    const disk = GROUP_DISK_ROOT_ID.exec(rootId);
+    if (disk) {
+      return {
+        rootId,
+        kind: 'group-disk',
+        groupId: disk[1],
+        startParentId: disk[2] === undefined ? undefined : requireId(disk[2], 'root.startParentId'),
+      };
+    }
+    const space = GROUP_SPACE_ROOT_ID.exec(rootId);
+    if (space) {
+      return {
+        rootId,
+        kind: 'group-space',
+        groupId: space[1],
+        startParentId: space[2] === undefined ? undefined : requireId(space[2], 'root.startParentId'),
+      };
+    }
+    // A bare id is the group id itself: `ingest.mjs` accepts that spelling, and the
+    // index key then reads `<providerId>:<subject>:<epoch>:<groupId>`. The Host path
+    // always names the full root id, so the two never disagree inside one install.
+    return {
+      rootId,
+      kind: DIGITS.test(rootId) ? 'group-disk' : undefined,
+      groupId: DIGITS.test(rootId) ? rootId : undefined,
+      startParentId: undefined,
+    };
+  }
+  if (typeof root !== 'object' || Array.isArray(root)) {
+    throw invalidArgument('invalid-root', 'The root must be a group-space id or an object naming one.');
+  }
+  const resource = root.resource !== null && typeof root.resource === 'object' ? root.resource : root;
+  const kind = typeof resource.kind === 'string' ? resource.kind : undefined;
+  const groupId = optionalId(resource.groupId ?? root.groupId);
+  const startId = optionalId(resource.dirId ?? root.startParentId ?? root.dirId);
+  const stated = optionalId(root.rootId);
+  let rootId = stated;
+  if (rootId === undefined) {
+    if (kind === 'group-disk' && groupId !== undefined) {
+      rootId = `group-disk-${groupId}${startId === undefined ? '' : `-${startId}`}`;
+    } else if (kind === 'group-space' && groupId !== undefined && startId !== undefined) {
+      rootId = `group-${groupId}-${startId}`;
+    } else if (groupId !== undefined) {
+      rootId = groupId;
+    }
+  }
+  if (rootId === undefined) {
+    throw invalidArgument('missing-root-id', 'The root carries no rootId and no group space to derive one from.');
+  }
+  return { rootId, kind, groupId, startParentId: startId };
+}
+
+/**
+ * The four space-key parts, from an explicit `space` object or the flat options.
+ *
+ * Missing parts are collected (not filled in) so the refusal can name every one of
+ * them: a caller that forgot `accountEpoch` should not have to discover the second
+ * missing axis on the next run.
+ */
+function spacePartsOf({ space, providerId, cloudSubject, accountEpoch } = {}) {
+  const source = space !== null && typeof space === 'object' ? space : {};
+  const parts = {
+    providerId: optionalId(source.providerId) ?? optionalId(providerId),
+    cloudSubject: optionalId(source.cloudSubject) ?? optionalId(cloudSubject),
+    accountEpoch: source.accountEpoch ?? accountEpoch,
+  };
+  const missing = [];
+  if (parts.providerId === undefined) missing.push('providerId');
+  if (parts.cloudSubject === undefined) missing.push('cloudSubject');
+  const epoch = parts.accountEpoch;
+  const epochUsable = (Number.isSafeInteger(epoch) && epoch >= 0)
+    || (typeof epoch === 'string' && DIGITS.test(epoch));
+  if (!epochUsable) missing.push('accountEpoch');
+  if (missing.length > 0) {
+    throw new KbIndexServiceError('KB_INDEX_SPACE_KEY_INCOMPLETE', `missing-${missing.join('-')}`);
+  }
+  return parts;
+}
+
+/** Read at most `length + 1` bytes from the start of a local artifact. */
+async function readBytesAtFile(path, maxBytes) {
+  const ceiling = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : KB_EXTRACT_LIMITS.maxTextBytes;
+  try {
+    const info = await statFile(path);
+    const length = Math.min(info.size, ceiling + 1);
+    if (length <= 0) return Buffer.alloc(0);
+    const handle = await openFile(path, 'r');
+    try {
+      const buffer = Buffer.alloc(length);
+      const result = await handle.read(buffer, 0, length, 0);
+      return result.bytesRead === length ? buffer : buffer.subarray(0, result.bytesRead);
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    // The artifact path came from a lease the Host already verified; a failure to read
+    // it is still this file's problem, so it stays the named per-file refusal.
+    throw new KbIndexServiceError(
+      'KB_READ_BYTES_UNAVAILABLE',
+      typeof error?.code === 'string' ? error.code : 'artifact-path-unreadable',
+    );
+  }
+}
+
+/**
+ * Normalize what the injected reader answered into bytes.
+ *
+ * Those are the shapes a Host naturally produces: bytes, `{ bytes }`, or the leased
+ * `{ path }` of a downloaded artifact. Anything else is the named refusal.
+ */
+async function bytesOfAnswer(answer, maxBytes) {
+  if (answer === null || answer === undefined) {
+    throw new KbIndexServiceError('KB_READ_BYTES_UNAVAILABLE', 'read-answered-nothing');
+  }
+  if (answer instanceof Uint8Array || answer instanceof ArrayBuffer || ArrayBuffer.isView(answer)) {
+    return toByteView(answer);
+  }
+  if (typeof answer === 'object') {
+    if (answer.bytes !== undefined && answer.bytes !== null) return bytesOfAnswer(answer.bytes, maxBytes);
+    if (typeof answer.path === 'string' && answer.path !== '') return readBytesAtFile(answer.path, maxBytes);
+  }
+  throw new KbIndexServiceError('KB_READ_BYTES_UNAVAILABLE', 'unsupported-read-result');
+}
+
+/** One line, bounded: what an excerpt is cut from. */
+function excerptSourceOf(text) {
+  if (typeof text !== 'string' || text === '') return '';
+  const flattened = text.replace(/\s+/gu, ' ').trim();
+  const max = KB_INDEX_SERVICE_LIMITS.excerptSourceChars;
+  return flattened.length > max ? flattened.slice(0, max) : flattened;
+}
+
+/** The query, and its words, as lower-case needles for the excerpt window. */
+function needlesOf(query) {
+  if (typeof query !== 'string') return Object.freeze([]);
+  const needles = [];
+  const whole = query.trim().toLowerCase();
+  if (whole !== '') needles.push(whole);
+  for (const word of whole.split(/\s+/u)) {
+    if (word.length >= 2 && !needles.includes(word)) needles.push(word);
+  }
+  return needles.slice(0, 8);
+}
+
+/**
+ * Cut the window of `excerptChars` around the first needle found.
+ *
+ * No need configured? The query is an AND over every token, so the full phrase is
+ * the first thing to look for; a phrase that is present always yields a window
+ * containing it. A query whose phrase is absent (the index matched its tokens in a
+ * different order) falls back to the head of the document, which is still a true
+ * preview of a document that matched.
+ */
+function excerptOf(source, query) {
+  const max = KB_INDEX_SERVICE_LIMITS.excerptChars;
+  if (typeof source !== 'string' || source === '') return '';
+  const haystack = source.toLowerCase();
+  let at = -1;
+  for (const needle of needlesOf(query)) {
+    const found = haystack.indexOf(needle);
+    if (found === -1) continue;
+    if (at === -1 || found < at) at = found;
+  }
+  const start = at > 40 ? at - 40 : 0;
+  const slice = source.slice(start, start + max);
+  return start > 0 ? `…${slice.slice(0, max - 1)}` : slice;
+}
+
+const EXCERPT_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS excerpts (
+  documentId TEXT PRIMARY KEY NOT NULL,
+  excerpt TEXT NOT NULL,
+  updatedAt INTEGER NOT NULL
+);
+`;
+
+/** The preview file belonging to one index: `<hash>.excerpts.sqlite` beside it. */
+function excerptPathOf(indexFilePath) {
+  return indexFilePath.endsWith('.sqlite')
+    ? `${indexFilePath.slice(0, -'.sqlite'.length)}.excerpts.sqlite`
+    : `${indexFilePath}.excerpts.sqlite`;
+}
+
+/**
+ * Open (or create) one group space's index service.
+ *
+ * Nothing is opened or crawled here: construction only validates the address
+ * (space key, root, data directory) and computes the index path, so the returned
+ * object is the same value whether or not the space was ever ingested. The work
+ * starts at `ingest()` (build) or `search()` (query an existing index).
+ *
+ * @param {object} options
+ * @param {string|number|object} options.root the group space (or `{ groupId, startParentId }`)
+ * @param {string} options.dataDir the plugin data directory
+ * @param {object} [options.space] `{ providerId, cloudSubject, accountEpoch }`
+ * @param {string} [options.providerId] flat spelling of `space.providerId`
+ * @param {string} [options.cloudSubject] flat spelling of `space.cloudSubject`
+ * @param {number|string} [options.accountEpoch] flat spelling of `space.accountEpoch`
+ * @param {(body: object) => Promise<object>} [options.fetchGroupList] page transport
+ * @param {string|number} [options.createdByUsn] the **space creator's** USN
+ * @param {(input: {appFileId: string, dirId: string|undefined, name?: string,
+ *   fileSize?: number|null, fileMd5?: string|null, maxBytes?: number}) =>
+ *   (Promise<object>|object)} [options.readFile]
+ * @param {{maxFiles?: number, maxBytes?: number, maxDepth?: number}} [options.limits]
+ * @param {(input: object) => object} [options.extract] defaults to `extractText`
+ * @param {AbortSignal} [options.signal]
+ * @param {() => number} [options.now] injected clock (epoch ms)
+ * @returns {Promise<object>} `{ spaceKey, rootId, filePath, index, ingest, search,
+ *   progress, close }`
+ */
+export async function openKnowledgeIndexForRoot({
+  root,
+  dataDir,
+  space,
+  providerId,
+  cloudSubject,
+  accountEpoch,
+  fetchGroupList,
+  createdByUsn,
+  readFile,
+  limits = KB_INGEST_LIMITS,
+  extract = extractText,
+  signal,
+  now = Date.now,
+} = {}) {
+  if (typeof dataDir !== 'string' || dataDir === '' || dataDir !== dataDir.trim()) {
+    throw invalidArgument('invalid-data-dir', 'dataDir must be a non-empty path string.');
+  }
+  if (typeof now !== 'function') throw invalidArgument('invalid-now', 'now must be a function.');
+
+  const target = rootOf(root);
+  const parts = spacePartsOf({ space, providerId, cloudSubject, accountEpoch });
+  const spaceKey = spaceKeyOf({
+    providerId: parts.providerId,
+    cloudSubject: parts.cloudSubject,
+    accountEpoch: parts.accountEpoch,
+    rootId: target.rootId,
+  });
+  const filePath = kbIndexPath({ dataDir, spaceKey });
+
+  let indexHandle = null;
+  let excerptStore = null;
+  let closed = false;
+
+  function assertOpen() {
+    if (closed) throw new KbIndexServiceError('KB_INDEX_SERVICE_CLOSED');
+  }
+
+  function clock() {
+    try {
+      const value = now();
+      return Number.isSafeInteger(value) && value >= 0 ? value : Date.now();
+    } catch {
+      return Date.now();
+    }
+  }
+
+  /**
+   * Open the index — but only when someone actually needs it.
+   *
+   * `create: false` (search) refuses to bring the file into being: "the space was
+   * never crawled" is a fact a caller must be able to see, and an empty SQLite file
+   * on disk would erase it.
+   */
+  function openIndex({ create }) {
+    assertOpen();
+    if (indexHandle !== null) return indexHandle;
+    if (!create && !existsSync(filePath)) {
+      throw new KbIndexServiceError('KB_INDEX_UNAVAILABLE', 'index-not-built');
+    }
+    indexHandle = openKbIndex({ dataDir, spaceKey, now });
+    return indexHandle;
+  }
+
+  /** The preview store, opened on demand; `null` only for a read of a missing file. */
+  function openExcerpts({ create }) {
+    if (excerptStore !== null) return excerptStore;
+    const excerptPath = excerptPathOf(indexHandle === null ? filePath : indexHandle.filePath);
+    if (!create && !existsSync(excerptPath)) return null;
+    mkdirSync(dirname(excerptPath), { recursive: true });
+    const db = new DatabaseSync(excerptPath);
+    try {
+      db.exec(EXCERPT_SCHEMA_SQL);
+    } catch (error) {
+      try {
+        db.close();
+      } catch {
+        // The open failure is the one worth reporting.
+      }
+      throw error;
+    }
+    excerptStore = {
+      db,
+      read: db.prepare('SELECT excerpt FROM excerpts WHERE documentId = ?'),
+      write: db.prepare(`
+        INSERT INTO excerpts (documentId, excerpt, updatedAt) VALUES (?, ?, ?)
+        ON CONFLICT(documentId) DO UPDATE SET excerpt = excluded.excerpt, updatedAt = excluded.updatedAt
+      `),
+    };
+    return excerptStore;
+  }
+
+  /** Remember one document's preview. Never fails the index write it follows. */
+  function rememberExcerpt(documentId, text) {
+    try {
+      const store = openExcerpts({ create: true });
+      if (store === null) return;
+      store.write.run(String(documentId), excerptSourceOf(text), clock());
+    } catch {
+      // The preview is decoration for a card; the searchable corpus is the product.
+    }
+  }
+
+  function excerptFor(documentId, query) {
+    let store;
+    try {
+      store = openExcerpts({ create: false });
+    } catch {
+      return undefined;
+    }
+    if (store === null) return undefined;
+    try {
+      const row = store.read.get(String(documentId));
+      return row === undefined || row === null ? undefined : excerptOf(row.excerpt, query);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The directory→file map learned from the walk's own requests.
+   *
+   * `ingest.mjs` calls `readFile(item)` with the lister's entry, which carries no
+   * `dirId`; a cloud-disk read needs the directory the file lives in (the provider's
+   * `parentId`), and every listing the walk performs names that `parentId` in its
+   * request body. Recording `appFileId → parentId` from the responses costs no extra
+   * request and is the only way a nested file can be read at all.
+   *
+   * Best effort by design: a response shape this does not recognize leaves the map
+   * empty, and the read then falls back to the directory the Grant names.
+   */
+  function trackDirectories(fetchGroupList) {
+    const directoryOfFile = new Map();
+    const tracked = async (body) => {
+      const response = await fetchGroupList(body);
+      try {
+        const parentId = typeof body?.parentId === 'string' ? body.parentId : '';
+        const list = response?.var?.resultList;
+        if (parentId !== '' && Array.isArray(list)) {
+          for (const entry of list) {
+            const id = entry?.appFileId;
+            if (Number.isSafeInteger(id)) directoryOfFile.set(String(id), parentId);
+            else if (typeof id === 'string' && id !== '') directoryOfFile.set(id, parentId);
+          }
+        }
+      } catch {
+        // Tracking must never turn a good listing into a failed one.
+      }
+      return response;
+    };
+    return { tracked, directoryOfFile };
+  }
+
+  /**
+   * Walk the space and fill the index. The result is `ingest.mjs`'s own, verbatim:
+   * `{ documents, filesSeen, bytesRead, skipped, truncated, stopReason, failures }`.
+   */
+  async function ingest(options = {}) {
+    assertOpen();
+    if (target.kind !== undefined && target.kind !== 'group-disk') {
+      throw new KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'unsupported-root-kind');
+    }
+    if (target.groupId === undefined) {
+      throw new KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'missing-group-id');
+    }
+    if (typeof fetchGroupList !== 'function') {
+      throw new KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'missing-fetch-group-list');
+    }
+    if (typeof readFile !== 'function') {
+      throw new KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'missing-read-file');
+    }
+    const active = openIndex({ create: true });
+    const { tracked, directoryOfFile } = trackDirectories(fetchGroupList);
+    const creatorUsn = createdByUsn === undefined || createdByUsn === null
+      ? await resolveCreatorUsn({ fetchGroupList: tracked, groupId: target.groupId })
+      : createdByUsn;
+    const runSignal = options?.signal ?? signal;
+
+    // The read adapter is the only place a lister entry becomes a document address:
+    // `appFileId` is the id the provider lists, `dirId` the directory it was listed in.
+    const readDocument = async (item, context = {}) => {
+      const appFileId = requireId(item?.id, 'item.id');
+      const maxBytes = Number.isSafeInteger(context?.maxBytes) && context.maxBytes > 0
+        ? context.maxBytes
+        : KB_EXTRACT_LIMITS.maxTextBytes;
+      const answer = await readFile({
+        appFileId,
+        dirId: item?.dirId ?? directoryOfFile.get(appFileId),
+        name: typeof item?.name === 'string' ? item.name : undefined,
+        fileSize: Number.isSafeInteger(item?.fileSize) ? item.fileSize : undefined,
+        fileMd5: typeof item?.fileMd5 === 'string' ? item.fileMd5 : undefined,
+        maxBytes,
+      });
+      const bytes = await bytesOfAnswer(answer, maxBytes);
+      return typeof answer?.name === 'string' && answer.name !== '' ? { name: answer.name, bytes } : { bytes };
+    };
+
+    return ingestKnowledgeRoot({
+      root: { groupId: target.groupId, startParentId: target.startParentId },
+      fetchGroupList: tracked,
+      createdByUsn: creatorUsn,
+      readFile: readDocument,
+      index: {
+        hasDocument: (input) => active.hasDocument(input),
+        upsertDocument: (input) => {
+          const written = active.upsertDocument(input);
+          // Only a document the store actually rewrote is worth remembering: the
+          // resume path (`hasDocument` true) never reaches here, and its preview is
+          // already on disk from the run that stored it.
+          if (written?.indexed === true) rememberExcerpt(input.documentId, input.text);
+          return written;
+        },
+      },
+      extract,
+      limits,
+      ...(runSignal === undefined || runSignal === null ? {} : { signal: runSignal }),
+      now,
+    });
+  }
+
+  /**
+   * Query the index of this space.
+   *
+   * Hits carry exactly what `createKbSearch` needs to accept one: `documentId`,
+   * `title`, `path`, `score`, `excerpt`, plus the address (`rootId`, `groupId`,
+   * `kind`) its scope filter re-checks. `KB_INDEX_UNAVAILABLE` when the space has
+   * never been indexed — never `[]`, which would claim "the corpus says no".
+   *
+   * @param {{query: string, limit?: number, rootIds?: string[], mode?: 'all'|'any'}} input
+   */
+  async function search({ query, limit, rootIds, mode } = {}) {
+    assertOpen();
+    if (Array.isArray(rootIds) && rootIds.length > 0) {
+      const ids = rootIds.map(String);
+      if (!ids.includes(target.rootId)) return [];
+    }
+    if (mode !== undefined && mode !== 'all' && mode !== 'any') {
+      throw new KbIndexServiceError('KB_INDEX_SERVICE_INVALID_ARGUMENT', 'invalid-mode');
+    }
+    const active = openIndex({ create: false });
+    const rows = active.search({
+      query,
+      ...(limit === undefined ? {} : { limit }),
+      ...(mode === undefined ? {} : { mode }),
+    });
+    const hits = [];
+    for (const row of rows) {
+      const hit = {
+        documentId: row.documentId,
+        title: row.title,
+        path: row.path,
+        score: row.score,
+        rootId: target.rootId,
+        bodyIndexed: true,
+      };
+      if (target.kind !== undefined) hit.kind = target.kind;
+      if (target.groupId !== undefined) hit.groupId = target.groupId;
+      const excerpt = excerptFor(row.documentId, query);
+      if (excerpt !== undefined) hit.excerpt = excerpt;
+      hits.push(hit);
+    }
+    return hits;
+  }
+
+  function progress() {
+    return indexHandle === null ? null : indexHandle.progress();
+  }
+
+  /** Really close both handles: a caller that is done must release the file locks. */
+  function close() {
+    closed = true;
+    if (excerptStore !== null) {
+      try {
+        excerptStore.db.close();
+      } catch {
+        // A store that is already gone is unusable, which is all close promises.
+      }
+      excerptStore = null;
+    }
+    if (indexHandle !== null) {
+      try {
+        indexHandle.close();
+      } catch {
+        // ditto
+      }
+      indexHandle = null;
+    }
+  }
+
+  return Object.freeze({
+    get spaceKey() { return spaceKey; },
+    get rootId() { return target.rootId; },
+    get filePath() { return filePath; },
+    /** The open handle, or `null` before the first ingest/search. Never opens by itself. */
+    get index() { return indexHandle; },
+    ingest,
+    search,
+    progress,
+    close,
+  });
+}

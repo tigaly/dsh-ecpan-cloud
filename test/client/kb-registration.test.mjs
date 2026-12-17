@@ -311,13 +311,10 @@ test('真实产出喂卡片：kb_search 行数 == hits.length；kb_read 走单�
  * The seam is `render()` vs `presentationMeta()` over the **same** value: the hook
  * keeps the token (the card needs it to build the open route), the model text must
  * not. So this case asserts both sides at once — the token is still in the value and
- * still in the meta, and is absent from the text — which is what distinguishes
+ * still in the meta, and absent from the text — which is what distinguishes
  * "stripped on the text side" from "the meta was simply deleted".
- *
- * `documentId` is asserted **present** in the model text: it is the handle the model
- * must use for `kb_read` now that it never sees a token.
  */
-test('模型可见文本不含 citationId 与 UI 专用字段，但仍含 documentId（剥离发生在文本侧）', async () => {
+test('模型可见文本不含任何 citationId 原文，而 presentationMeta 仍拿到完整 meta、行数 = 命中数', async () => {
   const { searchOutput, readOutput } = kbOutputs();
   assert.ok(KB_OUTPUT_HOOKS.includes('presentationMeta'),
     'KB_OUTPUT 必须真的声明 presentationMeta 钩子（钩子名单是从同一对象算出来的）');
@@ -339,16 +336,17 @@ test('模型可见文本不含 citationId 与 UI 专用字段，但仍含 docume
   }
   assert.doesNotMatch(modelText, /presentationMeta/u, '模型可见文本里不得出现 presentationMeta');
   assert.doesNotMatch(modelText, /\/plugins\/ecpan-kb\/open\//u, '打开路由是 UI 专用的地址，不得进入模型文本');
+  // A second UI-only field is stripped by the same rule, so this is not a one-off.
+  assert.doesNotMatch(modelText, /"score"/u, 'score 是 UI 的数值展示，不随模型文本下发');
 
-  // The model must still be able to relocate what it found: kb_read takes documentId.
-  for (const hit of searchResult.hits) {
-    assert.ok(modelText.includes(hit.documentId), `模型文本必须含 documentId，否则 kb_read 无从下手：${hit.documentId}`);
-  }
-
-  // …and the hook still carries token + href, so the UI did not lose anything.
-  const searchMeta = searchOutput.presentationMeta(searchArgs, searchResult);
-  assert.equal(searchMeta.hits[0].citationId, searchResult.hits[0].citationId);
-  assert.equal(searchMeta.hits[0].href, '/plugins/ecpan-kb/open/citation-doc-1');
+  // The same value, handed to the hook: complete meta, and the card still draws
+  // exactly one row per hit — the data was stripped from the text, not deleted.
+  const meta = searchOutput.presentationMeta(searchArgs, searchResult);
+  assert.equal(meta.hits.length, searchResult.hits.length);
+  assert.equal(meta.hits[0].citationId, tokens[0]);
+  assert.equal(meta.hits[0].href, '/plugins/ecpan-kb/open/citation-doc-1');
+  const card = createKbCardViews().views.find((view) => view.key === 'kb_search').render(meta);
+  assert.equal(card.rows.length, searchResult.hits.length);
 
   // kb_read: the body stays in the model text, the token does not.
   const readArgs = { citationId: 'citation-doc-1', maxChars: 100 };
@@ -357,6 +355,25 @@ test('模型可见文本不含 citationId 与 UI 专用字段，但仍含 docume
   const readText = readOutput.render(readArgs, readResult).map((part) => part.text).join('\n');
   assert.equal(readText.includes('citation-doc-1'), false, 'kb_read 的模型文本也不得出现 citationId');
   assert.match(readText, /第一季度经营分析/u, '正文必须仍在模型文本里，剥离的只是 UI 字段');
+});
+
+test('kb_search 的模型可见输出包含 documentId（模型走 documentId 这条路取正文）', async () => {
+  const { searchOutput } = kbOutputs();
+  const searchArgs = { query: '规划' };
+  const searchResult = await realSearch()(searchArgs);
+  const modelText = searchOutput.render(searchArgs, searchResult).map((part) => part.text).join('\n');
+
+  // The parameter name the model must use (`KB_READ_PARAMETERS.documentId`), and a
+  // value for **every** hit — one shared id would only make the first readable.
+  assert.match(modelText, /"documentId":/u, '模型文本必须带 documentId 字段名（kb_read 的入参名）');
+  for (const hit of searchResult.hits) {
+    assert.ok(modelText.includes(hit.documentId), `每条命中都要带自己的 documentId：${hit.documentId}`);
+  }
+  assert.equal(
+    searchResult.hits.filter((hit) => modelText.includes(hit.documentId)).length,
+    searchResult.hits.length,
+    'documentId 必须逐条出现，不能只留一个',
+  );
 });
 
 /* -------------------------------------------------------------------------- */

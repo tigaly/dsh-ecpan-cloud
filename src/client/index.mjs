@@ -123,14 +123,17 @@ function releaseCells(disposers) {
  * 1. `block.meta` — the kernel's persisted `output.presentationMeta(args, value)`
  *    (`ToolResultNode.meta`; `ToolOutputDefinition` declares the hook).
  * 2. `block.presentationMeta` — a Host that attaches it to the node itself.
- * 3. the JSON text this plugin's own `KB_OUTPUT.render` emits (`../kb/tools.mjs`),
- *    which serializes the returned `presentationMeta` verbatim, and the raw value
- *    itself — a hit list, or a flat `kb_read` body the card already understands.
+ * 3. the JSON text this plugin's own `KB_OUTPUT.render` emits (`../kb/tools.mjs`) —
+ *    the value minus its UI-only fields (`citationId`, `score`, route, icons). That
+ *    view never contains the hook's meta, so this fallback can only rebuild the card
+ *    from the value itself (a hit list, or a flat `kb_read` body the card already
+ *    understands): rows render, links do not, because the token was stripped.
  *
- * The third fallback is what makes the cards work before the Host adopts the hook:
- * the value's `presentationMeta` is part of what `render` already prints. Returning
- * `undefined` (rather than an empty `{ hits: [] }`) is deliberate — the caller then
- * says "no presentation data", never 「没有命中」.
+ * The primary path is 1 — the kernel persists the hook's result on the result node as
+ * `meta`; `block.presentationMeta` does not exist on a kernel node and is tolerated
+ * only so an off-kernel Host cannot blank the card. Returning `undefined` (rather
+ * than an empty `{ hits: [] }`) is deliberate — the caller then says "no presentation
+ * data", never 「没有命中」.
  *
  * @param {{ block?: object }} props the tool view's owner props
  * @returns {object|undefined}

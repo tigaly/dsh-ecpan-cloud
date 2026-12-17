@@ -692,10 +692,12 @@ export function kbPresentationMeta(value) {
  * The fields that exist **for the UI only** and must not reach the model.
  *
  * `citationId` is the signed handle: the card needs it to build the open route, but
- * a token in the model's context is a token it can be talked into repeating. The
- * rest are presentation shapes (`url`/`linkWithheld` are the read body's stable-link
- * verdict, `pageIconPath`/`pageIcon` are pure decoration), so the model is kept to
- * the facts it can act on: `documentId` + title/path/revision/evidenceState/coverage.
+ * a token in the model's context is a token it can be talked into repeating. `score`
+ * is the numeric ordering the UI shows; the model reads the hits **in result order**
+ * (this file deliberately does not re-rank across sources), so the number adds
+ * nothing it can act on. `url`/`linkWithheld` are the read body's stable-link verdict,
+ * and `pageIconPath`/`pageIcon` are pure decoration. What the model keeps is the set
+ * it can act on: `documentId` + title/path/revision/`evidenceState`/`coverage`.
  *
  * This is a **denylist on purpose**: an allowlist here would silently drop a field a
  * future result adds, and the failure mode we must avoid is "the model lost the
@@ -706,6 +708,7 @@ const MODEL_HIDDEN_FIELDS = Object.freeze([
   'href',
   'url',
   'linkWithheld',
+  'score',
   'pageIconPath',
   'pageIcon',
 ]);

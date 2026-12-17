@@ -30,8 +30,10 @@
  *
  * Where the meta comes from: `render(meta)` is handed the kernel's persisted
  * `output.presentationMeta(args, value)` for this call (`block.meta` on the result
- * node — see `./index.mjs`). The model-visible text of a call is `render()`'s
- * output and carries none of these card fields; this file never parses that text.
+ * node — see `./index.mjs`). The model-visible text is `KB_OUTPUT.render`'s **stripped**
+ * view (`../kb/tools.mjs`): it never carries `citationId`, `score` or the route, which
+ * is why this file has no business parsing that text — and why a row's link and score
+ * can only ever come from the meta it was handed.
  *
  * The Host adapts these descriptions to React `h()` or the DOM; this file imports
  * nothing, holds no state, and never touches `window`.

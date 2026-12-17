@@ -197,12 +197,12 @@ const KB_OUTPUT = Object.freeze({
   /**
    * What the **model** reads.
    *
-   * Prints `kbModelView(value)` — the result minus its UI-only fields — not the raw
-   * value. The token (`citationId`) and the read body's stable-link verdict stay in
-   * the value for the hook, but a signed handle in the model's context is a handle it
-   * can be talked into repeating, so it is stripped on this side of the seam. The
-   * model keeps what it can act on: `documentId`, title, path, revision,
-   * `evidenceState` and `coverage`.
+   * Prints `kbModelView(value)` — the result minus its UI-only fields (`citationId`,
+   * `score`, the read body's stable-link verdict, icon paths) — not the raw value.
+   * Those fields stay in the value for the hook, but a signed handle in the model's
+   * context is a handle it can be talked into repeating, and the score is already
+   * expressed by the result order. The model keeps what it can act on: `documentId`,
+   * title, path, revision, `evidenceState` and `coverage`.
    */
   render(_args, value) {
     const view = kbModelView(value);

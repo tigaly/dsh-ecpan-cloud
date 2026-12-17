@@ -1169,7 +1169,10 @@ export class EcpanCloudService {
       operation: async ({ input: value, handle, resource }) => {
         const getFile = this.transport.fn('groups.getFile');
         const result = await getFile({
-          ...value,
+          // 身份不进 provider 参数：`actor` 已由 #execute 校验过，provider 不需要它。
+          // 这里曾用 `...value`，于是调用方一传 actor 就会把它带上线——只是因为
+          // vendored 适配器丢弃未知键才没报错，属于"靠下游宽容活着"。
+          ...providerArguments(value),
           providerId: handle.providerId,
           groupId: resource.groupId,
           dirId: resource.dirId,
@@ -1217,7 +1220,7 @@ export class EcpanCloudService {
         await this.#assertDriveReferenceInRoot(handle, reference, resource);
         const getPermissions = this.transport.fn('collaboration.permissions');
         return {
-          data: await getPermissions({ ...reference, providerId: handle.providerId }),
+          data: await getPermissions({ ...providerArguments(reference), providerId: handle.providerId }),
           coverage: { complete: true },
         };
       },
@@ -1232,7 +1235,7 @@ export class EcpanCloudService {
         const reference = value.reference ?? value;
         await this.#assertDriveReferenceInRoot(handle, reference, resource);
         const getFileInfo = this.transport.fn('collaboration.info');
-        const metadata = await getFileInfo({ ...reference, providerId: handle.providerId });
+        const metadata = await getFileInfo({ ...providerArguments(reference), providerId: handle.providerId });
         return {
           data: { ...publicDriveItem(metadata), resource: metadata.resource ?? null, live: false },
           coverage: { complete: true },

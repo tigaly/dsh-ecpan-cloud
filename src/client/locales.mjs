@@ -3,6 +3,8 @@ export const NS = 'ecpanCloud';
 export const en = Object.freeze({
   title: 'Cloud Space content and Grants',
   description: 'Configure the cloud content boundary and exact Service Grants without leaving this plugin page. Changes are validated again by the Host.',
+  spacePageTitle: 'Cloud Space',
+  spacePageDescription: 'Configure the Cloud Space connection and the knowledge-base sources here.',
   remoteMissingTitle: 'The Host does not expose the cloud management Remote.',
   remoteMissingBody: 'The Host cloud service can still serve existing callers, but this page cannot read or change settings. Enable @tigaly/dsh-ecpan-cloud and check that this DSH release provides the Typert Gateway.',
   providerLabel: 'Provider / bot',
@@ -232,6 +234,8 @@ export const en = Object.freeze({
 export const zh = Object.freeze({
   title: '云空间内容与访问授权',
   description: '在插件详情页直接配置云内容边界与精确 Service Grant；每次修改仍由 Host 重新校验，不在浏览器里绕过授权。',
+  spacePageTitle: '云空间',
+  spacePageDescription: '在这里配置云空间接入与知识库来源。',
   remoteMissingTitle: 'Host 未暴露云内容管理 Remote。',
   remoteMissingBody: 'Host 云服务仍可服务既有调用方，但本页无法读写设置。请启用 @tigaly/dsh-ecpan-cloud，并确认当前 DSH 提供 Typert Gateway。',
   providerLabel: 'Provider / 机器人',

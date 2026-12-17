@@ -400,3 +400,198 @@ test('损坏的 Grant 存储在 settingsGet 具名失败，不能显示为空列
     (error) => error.code === 'ecpan-cloud-grant-store-corrupt');
   await service.close();
 });
+
+/**
+ * 「知识库来源」：用户只该看到"空间 + 可选目录"，Grant 是这一层后面的实现。
+ *
+ * 这几条钉住的是真会出事的地方：一次添加是否真的同时落地（白名单 + 建 Grant +
+ * 启用）、同坐标重入会不会堆 Grant、两个数字命名空间会不会串、以及账号没就绪时
+ * 是否**一个字节都不写**（最后一条是安全红线，不是健壮性修饰）。
+ */
+test('sourcesAdd 在空间未授权时写白名单并建启用 Grant，同坐标重入不新建', async (t) => {
+  const { management, configStore, grantStore } = await fixture(t, { prefix: 'management-sources-' });
+  const added = await management.sourcesAdd('bot-1', { spaceId: '750780' });
+  assert.equal(added.created, true);
+  assert.equal(added.spaceId, '750780');
+  assert.equal(added.dirId, null);
+  assert.equal(added.sourceId, added.grantId);
+
+  assert.deepEqual(configStore.get('bot-1').groupDisks.authorizedSpaceIds, ['750780']);
+  const grant = grantStore.getGrant(added.grantId);
+  assert.equal(grant.callerId, 'iface:ecpan-cloud:kb');
+  assert.equal(grant.providerId, 'bot-1');
+  assert.equal(grant.cloudSubject, 'u-alpha');
+  assert.equal(grant.accountEpoch, 1);
+  assert.equal(grant.enabled, true);
+  assert.deepEqual(grant.scopes, ['knowledge.read']);
+  // 空间根以**省略键**表达（不是 `{dirId: null}`）：Grant 资源按逐键严格相等匹配，
+  // 两种拼法会变成两个资源。
+  assert.deepEqual(grant.resources, [{ kind: 'group-disk', groupId: '750780', diskType: 2 }]);
+
+  const again = await management.sourcesAdd('bot-1', { spaceId: '750780' });
+  assert.equal(again.created, false);
+  assert.equal(again.grantId, added.grantId);
+  assert.equal(grantStore.listGrants().length, 1);
+  assert.deepEqual(configStore.get('bot-1').groupDisks.authorizedSpaceIds, ['750780']);
+
+  // 同一空间的子目录是**另一个**来源；白名单里同一个空间只出现一次。
+  const dirId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  const dir = await management.sourcesAdd('bot-1', { spaceId: '750780', dirId });
+  assert.equal(dir.created, true);
+  assert.equal(dir.dirId, dirId);
+  assert.deepEqual(grantStore.getGrant(dir.grantId).resources,
+    [{ kind: 'group-disk', groupId: '750780', diskType: 2, dirId }]);
+  assert.deepEqual(configStore.get('bot-1').groupDisks.authorizedSpaceIds, ['750780']);
+
+  // 列表只投影用户需要的坐标与生效状态，Grant 的身份字段一个都不出现。
+  assert.deepEqual(await management.sourcesList('bot-1'), [
+    { sourceId: added.grantId, spaceId: '750780', dirId: null, enabled: true, grantId: added.grantId },
+    { sourceId: dir.grantId, spaceId: '750780', dirId, enabled: true, grantId: dir.grantId },
+  ]);
+});
+
+test('sourcesAdd 只动 groupDisks 白名单，不碰 groups.authorizedGroupIds 与全局开关', async (t) => {
+  const { management, configStore } = await fixture(t, { prefix: 'management-sources-ns-' });
+  await configStore.save('bot-1', {
+    enabled: true,
+    domains: { knowledge: true },
+    groups: { authorizedGroupIds: ['123'] },
+  });
+  await management.sourcesAdd('bot-1', { spaceId: '750780' });
+  const config = configStore.get('bot-1');
+  // 两个命名空间都是数字串，但 IM 群 123 与云盘空间 750780 互不授权。
+  assert.deepEqual(config.groups.authorizedGroupIds, ['123']);
+  assert.deepEqual(config.groupDisks.authorizedSpaceIds, ['750780']);
+  // 添加来源不替用户打开/关闭域开关：它只授权"这个空间"。
+  assert.equal(config.enabled, true);
+  assert.equal(config.domains.knowledge, true);
+  assert.equal(config.domains.drive, false);
+  assert.equal(config.domains.groups, false);
+});
+
+test('白名单被人工删掉后，再次 sourcesAdd 会补回授权而不再新建 Grant', async (t) => {
+  const { management, configStore, grantStore } = await fixture(t, { prefix: 'management-sources-repair-' });
+  const added = await management.sourcesAdd('bot-1', { spaceId: '750780' });
+  await configStore.save('bot-1', { ...configStore.get('bot-1'), groupDisks: { authorizedSpaceIds: [] } });
+  const repaired = await management.sourcesAdd('bot-1', { spaceId: '750780' });
+  assert.equal(repaired.created, false);
+  assert.equal(repaired.grantId, added.grantId);
+  assert.deepEqual(configStore.get('bot-1').groupDisks.authorizedSpaceIds, ['750780']);
+  assert.equal(grantStore.listGrants().length, 1);
+});
+
+test('sourcesRemove 撤 Grant；该空间再无来源时移除白名单，仍在用时保留', async (t) => {
+  const { management, configStore, grantStore } = await fixture(t, { prefix: 'management-sources-remove-' });
+  const root = await management.sourcesAdd('bot-1', { spaceId: '750780' });
+  const dir = await management.sourcesAdd('bot-1', { spaceId: '750780', dirId: 'abc123' });
+
+  const first = await management.sourcesRemove('bot-1', root.sourceId);
+  assert.deepEqual(first, {
+    removed: true, spaceId: '750780', dirId: null, spaceUnlisted: false, grantId: root.grantId,
+  });
+  assert.equal(grantStore.getGrant(root.grantId).enabled, false);
+  assert.deepEqual(configStore.get('bot-1').groupDisks.authorizedSpaceIds, ['750780'],
+    '同一空间还有另一个来源在用，白名单不能收');
+
+  const second = await management.sourcesRemove('bot-1', dir.sourceId);
+  assert.equal(second.spaceUnlisted, true);
+  assert.equal(grantStore.getGrant(dir.grantId).enabled, false);
+  assert.deepEqual(configStore.get('bot-1').groupDisks.authorizedSpaceIds, []);
+
+  // "撤销"是停用而不是删除行：两张 Grant 仍在（审计与迁移都依赖它们可见）……
+  assert.equal(grantStore.listGrants().length, 2);
+  // ……但它们已经不是"来源"了：列表必须让撤掉的来源消失，而不是留两行"未启用"。
+  assert.deepEqual(await management.sourcesList('bot-1'), []);
+});
+
+test('sourcesRemove 只撤本插件创建的来源，陌生 Grant 与未知 id 具名拒绝且不写', async (t) => {
+  const { management, configStore, grantStore } = await fixture(t, { prefix: 'management-sources-foreign-' });
+  const foreign = await management.grantsCreate('bot-1', {
+    callerId: 'iface:test',
+    scopes: ['knowledge.read'],
+    resources: [{ kind: 'group-disk', groupId: '750780', diskType: 2 }],
+  });
+  await assert.rejects(() => management.sourcesRemove('bot-1', foreign.grantId),
+    (error) => error.code === 'RESOURCE_NOT_FOUND' && error.reason === 'not-a-knowledge-source');
+  await assert.rejects(() => management.sourcesRemove('bot-1', 'grant_missing'),
+    (error) => error.code === 'RESOURCE_NOT_FOUND' && error.reason === 'source-not-found');
+  await assert.rejects(() => management.sourcesRemove('bot-1', '*'),
+    (error) => error.code === 'INVALID_ARGUMENT');
+  assert.equal(grantStore.getGrant(foreign.grantId).revision, 1);
+  assert.equal(grantStore.getGrant(foreign.grantId).enabled, false);
+  assert.deepEqual(configStore.list(), []);
+});
+
+test('账号未就绪时 sourcesList/sourcesAdd/sourcesRemove 拒绝，且两个 store 都没变', async (t) => {
+  const client = createFakeClient({ bots: [] });
+  const { management, configStore, grantStore } = await fixture(t, {
+    client, prefix: 'management-sources-offline-',
+  });
+  await assert.rejects(() => management.sourcesList('bot-1'),
+    (error) => error.code === 'ecpan-cloud-unavailable');
+  await assert.rejects(() => management.sourcesAdd('bot-1', { spaceId: '750780' }),
+    (error) => error.code === 'ecpan-cloud-unavailable');
+  await assert.rejects(() => management.sourcesRemove('bot-1', 'grant_any'),
+    (error) => error.code === 'ecpan-cloud-unavailable');
+  // 红线：账号校验失败时不仅不能建 Grant，连白名单都不许写。
+  assert.deepEqual(configStore.list(), []);
+  assert.deepEqual(grantStore.listGrants(), []);
+});
+
+test('sourcesAdd 拒绝非数字 spaceId、非法 dirId 与夹带身份字段的输入', async (t) => {
+  const { management, configStore, grantStore } = await fixture(t, {
+    prefix: 'management-sources-invalid-',
+  });
+  for (const value of [
+    { spaceId: 'g750780' },
+    { spaceId: '75a780' },
+    { spaceId: 750780.5 },
+    { spaceId: '' },
+    { spaceId: '__proto__' },
+  ]) {
+    await assert.rejects(() => management.sourcesAdd('bot-1', value),
+      (error) => error.code === 'INVALID_ARGUMENT');
+  }
+  for (const value of [
+    { spaceId: '750780', dirId: 5 },
+    { spaceId: '750780', dirId: '' },
+    { spaceId: '750780', dirId: '*' },
+    { spaceId: '750780', callerId: 'iface:other' },
+    { spaceId: '750780', accountEpoch: 2 },
+    { spaceId: '750780', cloudSubject: 'u-attacker' },
+  ]) {
+    await assert.rejects(() => management.sourcesAdd('bot-1', value),
+      (error) => error.code === 'INVALID_ARGUMENT');
+  }
+  assert.deepEqual(configStore.list(), []);
+  assert.deepEqual(grantStore.listGrants(), []);
+});
+
+test('A→B→A 后旧来源显示为未启用，重新添加只新增一张当前代际的 Grant', async (t) => {
+  const client = createFakeClient({ bots: [bot()] });
+  const { management, grantStore } = await fixture(t, { client, prefix: 'management-sources-aba-' });
+  const first = await management.sourcesAdd('bot-1', { spaceId: '750780' });
+  const originalEpoch = (await management.account('bot-1')).accountEpoch;
+  client.setBot('bot-1', {
+    identity: { accountId: 'u-beta', displayName: 'Account B' },
+    channel: createFakeChannel({ accountId: 'u-beta' }),
+  });
+  await management.account('bot-1');
+  client.setBot('bot-1', {
+    identity: { accountId: 'u-alpha', displayName: 'Account A' },
+    channel: createFakeChannel({ accountId: 'u-alpha' }),
+  });
+  const account = await management.account('bot-1');
+  assert.equal(account.cloudSubject, 'u-alpha');
+  assert.notEqual(account.accountEpoch, originalEpoch, 'A→B→A 必须产生新代际');
+
+  // 旧 Grant 文件里仍是 enabled:true，但对当前账号永远不会再生效——列表不能撒谎。
+  assert.equal(grantStore.getGrant(first.grantId).enabled, true);
+  assert.deepEqual((await management.sourcesList('bot-1')).map((source) => source.enabled), [false]);
+
+  const second = await management.sourcesAdd('bot-1', { spaceId: '750780' });
+  assert.equal(second.created, true);
+  assert.notEqual(second.grantId, first.grantId);
+  assert.deepEqual((await management.sourcesList('bot-1')).map((source) => [source.grantId, source.enabled]),
+    [[second.grantId, true]], '同一坐标仍是一个来源，取对当前账号生效的那张');
+});

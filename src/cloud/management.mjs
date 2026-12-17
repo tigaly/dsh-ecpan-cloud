@@ -1,5 +1,10 @@
 import { CloudError } from '../contract/index.mjs';
-import { GRANT_PATCH_KEYS, NEEDS_ACCOUNT_CONFIRMATION } from './grants.mjs';
+import {
+  GRANT_PATCH_KEYS,
+  NEEDS_ACCOUNT_CONFIRMATION,
+  cloudResourceEquals,
+  normalizeCloudResource,
+} from './grants.mjs';
 import { GROUP_DISK_LIMITS, groupDiskSpaceListBody } from './group-disk-lister.mjs';
 import { validateScopeResources } from './scope-resources.mjs';
 
@@ -117,6 +122,125 @@ function publicGroup(group, fallbackId = null) {
  * 无界请求。
  */
 const SPACE_PICKER_LIMIT = 200;
+
+/**
+ * 「知识库来源」这一层存在的理由，以及它必须复用哪条既有路径。
+ *
+ * 用户的心智是"把哪个空间接进来当知识库"，而不是"callerId + scopes + 资源 +
+ * accountEpoch + 启用/确认"。Grant 是插件间的授权原语，把它原样摆在用户面前，等于
+ * 要求用户手工拼一张精确到 dirId 的授权；真实使用里这几乎必然拼错，或者拼出一个
+ * 比预期宽/窄的授权。所以这里把 Grant **降为后台实现**：`sourcesAdd` 一次完成
+ * "白名单 + 建 Grant + 启用"，`sourcesList` 只投影 `{sourceId, spaceId, dirId,
+ * enabled, grantId}`，`sourcesRemove` 只撤本插件创建的那张 Grant。
+ *
+ * 关键：这层**不是**一条新的授权捷径。它写的是同一个 `configStore`、同一张
+ * `grantStore`，每次写前都 `await currentAccount(providerId)`（实时账号校验），
+ * Grant 的启用仍走 `service.grants.update({enabled:true})` 的 provider/epoch
+ * 校验，撤销仍带 `expectedRevision`。任何"跳过校验"的路径都没有新增。
+ */
+const KB_SOURCE_CALLER_ID = 'iface:ecpan-cloud:kb';
+
+/**
+ * 一个知识库来源真正需要的权限，仅此一项。
+ *
+ * 来源只用于"搜索 + 读回文档"，而 `knowledge.read` 的下载分支（
+ * `service.mjs#materialize`）自己按 Grant 根复核空间，不再要求 `drive.read`。
+ * 多写一个 scope 就是无谓的扩大授权面，所以这里不写。
+ */
+const KB_SOURCE_SCOPES = Object.freeze(['knowledge.read']);
+
+/** `sourcesAdd` 接受的输入字段；`callerId`/`accountEpoch` 等身份字段不在其中。 */
+const SOURCE_KEYS = Object.freeze(['spaceId', 'dirId']);
+
+const SPACE_ID_PATTERN = /^[0-9]{1,32}$/u;
+
+/**
+ * `identifier()` 在 `grants.mjs` 里拒绝的那些形状。
+ *
+ * `sourceId` 会被原样交给 `grants.get`（它内部再走一遍同一套 identifier 规则），
+ * 所以这里先按同样的形状拒绝，错误码才是 `INVALID_ARGUMENT`，而不是让一次"删来源"
+ * 以一个 Grant 词表里的 `INVALID_GRANT` 收场。
+ */
+const UNSAFE_SOURCE_ID = /\b[a-z][a-z\d+.-]*:\/\/|\/\/|^(?:[a-z]:[\\/]|\\\\|\/)|\b(?:bearer\s+|token=|signature=)/iu;
+
+/**
+ * 空间 id 归一化：只接受 1–32 位纯数字。
+ *
+ * 与 `config.mjs` 的 `spaceIdentifier` 和 `grants.mjs` 的 `group-disk.groupId`
+ * 是同一条规则：带 `g` 前缀的是 IM 群，属于**另一个**数字命名空间，在这里
+ * "顺手去掉 g" 就会把一个 IM 群授权成一个云盘空间。
+ */
+function sourceSpaceIdOf(value) {
+  const normalized = Number.isSafeInteger(value)
+    ? String(value)
+    : typeof value === 'string' ? value.trim() : '';
+  if (!SPACE_ID_PATTERN.test(normalized)) {
+    throw new CloudError('INVALID_ARGUMENT', 'source.spaceId must be 1 to 32 digits.');
+  }
+  return normalized;
+}
+
+/**
+ * 来源坐标 → Grant 资源。
+ *
+ * 归一化交给 `normalizeCloudResource`，而不是在这里重写一遍 `dirId` 的规则：
+ * Grant 的去重与匹配是逐键严格相等，两个地方各写一份规则，就会造出"面板认为
+ * 是同一个来源、Grant 认为是两个资源"的分叉。`diskType: 2` 由它强制，缺省
+ * `dirId` 则以**省略键**表达（空间根），与 `grants.mjs` 的既有拼写一致。
+ */
+function sourceResourceOf(spaceId, dirId) {
+  return normalizeCloudResource({
+    kind: 'group-disk',
+    groupId: spaceId,
+    diskType: 2,
+    ...(dirId === undefined ? {} : { dirId }),
+  }, { code: 'INVALID_ARGUMENT' });
+}
+
+/** 本插件创建的知识库来源 Grant：固定 callerId + 恰好一个云盘空间资源。 */
+function sourceGrantsOf(grants, providerId) {
+  return grants.filter((grant) => grant?.callerId === KB_SOURCE_CALLER_ID
+    && grant.providerId === providerId
+    && Array.isArray(grant.resources)
+    && grant.resources.length === 1
+    && grant.resources[0]?.kind === 'group-disk');
+}
+
+/**
+ * 这张 Grant 现在能否真的授权给当前账号。
+ *
+ * 只看 `enabled` 是不够的：A→B→A 之后，一张 `enabled: true` 但属于旧 epoch 的
+ * Grant 永远不会再通过 `evaluateServiceGrant`。面板把这种来源显示成"启用"就是
+ * 在撒谎，所以 `sourcesList` 的 `enabled` 是"此刻对这个账号生效"，而不是
+ * "文件里写着 enabled"。
+ */
+function sourceBoundTo(grant, account) {
+  return grant.enabled === true
+    && grant.cloudSubject === account.cloudSubject
+    && grant.accountEpoch === account.accountEpoch;
+}
+
+/**
+ * `sourceId` 就是 Grant id。
+ *
+ * 用户眼里"一个来源"由它对应的 Grant 承载，`sourcesRemove` 的撤销、审计里的
+ * grantId、以及 citation 里携带的 grantId 都指向同一个字符串。再包一层不透明
+ * 编码只会让"删掉的到底是哪张授权"变得需要反解。
+ */
+function sourceIdOf(value) {
+  const sourceId = typeof value === 'string' ? value.trim() : '';
+  if (!sourceId || sourceId.length > 512 || /[\s*]/u.test(sourceId) || UNSAFE_SOURCE_ID.test(sourceId)
+    || /[\u0000-\u001f\u007f]/u.test(sourceId)) {
+    throw new CloudError('INVALID_ARGUMENT', 'sourceId must be a non-empty, wildcard-free identifier.');
+  }
+  return sourceId;
+}
+
+function compareSources(left, right) {
+  const bySpace = left.spaceId.localeCompare(right.spaceId, 'en', { numeric: true });
+  if (bySpace !== 0) return bySpace;
+  return String(left.dirId ?? '').localeCompare(String(right.dirId ?? ''), 'en');
+}
 
 function spaceListPayload(response) {
   if (response === null || typeof response !== 'object' || Array.isArray(response)) {
@@ -328,6 +452,192 @@ export function createEcpanCloudManagement(service) {
       .slice(0, SPACE_PICKER_LIMIT));
   };
 
+  /**
+   * 列本插件创建的「知识库来源」。
+   *
+   * 识别依据是固定 `callerId`（`iface:ecpan-cloud:kb`）而不是名字或位置：Grant 没有
+   * label 字段，来源的名字由面板用 `groupDisksList` 的 `{spaceId,name}` 解开；在此
+   * 臆造一个 `name` 只会造出第二份需要同步的真相。
+   *
+   * 为什么按坐标去重：A→B→A 之后旧 epoch 的 Grant 不能被重新确认（"必须重新审阅"），
+   * 用户重新添加同一空间时会新增一张 Grant。把两张都列出来，面板上就是同一个空间出现
+   * 两行；这里保留"对当前账号真正生效"的那张（其次 enabled、其次 revision 更高），
+   * 让列表仍然是一个来源一行。
+   *
+   * 为什么跳过已停用的 Grant：`sourcesRemove` 的表达方式就是停用（Grant 行永不删除，
+   * 审计与迁移都需要它们可见），所以"停用"在这个 API 里只有一个含义——用户已经把它
+   * 移除了。把停用行也列出来，等于"删掉的来源还挂在列表上"，用户会以为删除失败。
+   * 旧 epoch 的 Grant 仍是 `enabled: true`，因此照样列出、由 `enabled: false` 提示
+   * "需要重新添加"，那是"来源还在、但此刻不生效"，与"已移除"是两回事。
+   */
+  const listSources = async (providerValue) => {
+    const providerId = providerIdOf(providerValue);
+    await service._internals.ready;
+    // 读也要先实时校验账号：`enabled` 的含义是"此刻对这个账号生效"，没有账号就没有
+    // 可回答的 epoch。
+    const account = await currentAccount(providerId);
+    const best = new Map();
+    for (const grant of sourceGrantsOf(service.grants.list(), providerId)) {
+      if (grant.enabled !== true) continue;
+      const resource = grant.resources[0];
+      const key = `${resource.groupId}:${resource.dirId ?? ''}`;
+      const candidate = { grant, spaceId: resource.groupId, dirId: resource.dirId ?? null, effective: sourceBoundTo(grant, account) };
+      const current = best.get(key);
+      if (current === undefined
+        || (candidate.effective !== current.effective ? candidate.effective
+          : candidate.grant.enabled !== current.grant.enabled ? candidate.grant.enabled
+            : candidate.grant.revision > current.grant.revision)) {
+        best.set(key, candidate);
+      }
+    }
+    return Object.freeze([...best.values()]
+      .map((candidate) => Object.freeze({
+        sourceId: sourceIdOf(candidate.grant.grantId),
+        spaceId: candidate.spaceId,
+        dirId: candidate.dirId,
+        enabled: candidate.effective,
+        grantId: candidate.grant.grantId,
+      }))
+      .sort(compareSources));
+  };
+
+  /**
+   * 添加一个知识库来源：白名单 + Grant + 启用，一次完成。
+   *
+   * 顺序是刻意的：**先**把 spaceId 写进 `groupDisks.authorizedSpaceIds`，**再**判断
+   * 是否已有同坐标 Grant。原因是两步的失败语义不同——只有白名单的中间态授权不了任何
+   * 东西（`evaluateCloudAccess` 放行的空间仍要被 Grant 检查），而"Grant 已启用但空间
+   * 不在白名单"的来源则会在面板上显示为可用、实际每次读都被 `GROUP_NOT_AUTHORIZED`
+   * 拒绝。先写白名单，任何时刻的中断都停在"无害"那一侧。
+   *
+   * 幂等条件是"同坐标 + 已启用 + 绑定当前账号和 epoch"，不是"同坐标"：旧 epoch 的
+   * Grant 即使文件里写着 enabled 也永远不会再生效，把它当成"已存在"就是给用户一个
+   * 看着成功、实际读不到的来源。
+   *
+   * 不调用 `grantsConfirm`：那是历史 Grant 迁移到当前账号的唯一通道（要求
+   * `migrationState === needs-account-confirmation`），一张刚由本方法创建、身份直接
+   * 取自当前连接的 Grant 不存在需要确认的迁移状态。启用走 `grants.update`，provider
+   * 与 epoch 校验因此仍然生效。
+   */
+  const addSource = async (providerValue, value) => {
+    const providerId = providerIdOf(providerValue);
+    const input = objectArgument(value, 'source', 'INVALID_ARGUMENT');
+    await service._internals.ready;
+    assertKeys(input, SOURCE_KEYS, 'source', 'INVALID_ARGUMENT');
+    const spaceId = sourceSpaceIdOf(input.spaceId);
+    // `null` 与缺省同义：都是"空间根"。资源里以**省略键**表达根，所以这里归一成
+    // `undefined`，避免 `{dirId:null}` 与 `{}` 变成两个不同的资源。
+    const dirId = input.dirId === undefined || input.dirId === null ? undefined : input.dirId;
+    const resource = sourceResourceOf(spaceId, dirId);
+    // 红线：账号不实时就绪就一个字节都不写，白名单也不例外。
+    const account = await currentAccount(providerId);
+    const config = service.settings.get(providerId);
+    const authorizedSpaceIds = config.groupDisks.authorizedSpaceIds;
+    if (!authorizedSpaceIds.includes(spaceId)) {
+      // 写回完整配置（而不是只回传 groupDisks）：`settings.set` 是整份替换，漏掉
+      // enabled/domains/groups 就是静默关掉用户的其它开关。
+      await service.settings.set(providerId, {
+        ...config,
+        groupDisks: { authorizedSpaceIds: [...authorizedSpaceIds, spaceId] },
+      });
+    }
+    const existing = sourceGrantsOf(service.grants.list(), providerId)
+      .find((grant) => sourceBoundTo(grant, account) && cloudResourceEquals(grant.resources[0], resource));
+    if (existing) {
+      return Object.freeze({
+        sourceId: sourceIdOf(existing.grantId),
+        spaceId,
+        dirId: dirId ?? null,
+        grantId: existing.grantId,
+        created: false,
+      });
+    }
+    const draft = await service.grants.create({
+      callerId: KB_SOURCE_CALLER_ID,
+      scopes: [...KB_SOURCE_SCOPES],
+      resources: [resource],
+      enabled: false,
+    }, { providerId });
+    const enabled = await service.grants.update(draft.grantId, { enabled: true }, {
+      providerId, expectedRevision: draft.revision,
+    });
+    return Object.freeze({
+      sourceId: sourceIdOf(enabled.grantId),
+      spaceId,
+      dirId: dirId ?? null,
+      grantId: enabled.grantId,
+      created: true,
+    });
+  };
+
+  /**
+   * 移除一个知识库来源：撤掉它那张 Grant，并在该空间已无来源时把白名单条目也去掉。
+   *
+   * 只接受本插件创建的 Grant（固定 callerId + 属于当前 provider + 恰好一个云盘空间
+   * 资源），其余一律按 `RESOURCE_NOT_FOUND` 拒绝：这条路径存在的意义就是"用户删掉
+   * 自己加进来的知识库"，不能顺手变成"按 id 撤任何授权"的通用入口。
+   *
+   * 白名单只在 `spaceId` **再无**生效来源时移除：同一空间可以同时有"空间根"和某个
+   * 子目录两个来源，删掉其中一个就把空间从白名单摘掉，会让另一个来源只剩 Grant、
+   * 每次读都被 `evaluateCloudAccess` 拒绝。判定复用 `sourceBoundTo`，所以旧 epoch
+   * 的死来源不算"仍在用"。
+   *
+   * 已经停用的来源不重复 revoke（那只会白白 +1 revision）；但白名单清理照样执行，
+   * 否则"删掉一个早已停用的来源"会留下一个没人使用的空间条目。
+   */
+  const removeSource = async (providerValue, sourceIdValue) => {
+    const providerId = providerIdOf(providerValue);
+    const sourceId = sourceIdOf(sourceIdValue);
+    await service._internals.ready;
+    // 红线：撤销同样是写，先做实时账号校验。
+    const account = await currentAccount(providerId);
+    const grant = service.grants.get(sourceId);
+    if (!grant) {
+      throw new CloudError('RESOURCE_NOT_FOUND', 'No knowledge source exists for this id.', {
+        reason: 'source-not-found',
+      });
+    }
+    if (grant.callerId !== KB_SOURCE_CALLER_ID
+      || grant.providerId !== providerId
+      || !Array.isArray(grant.resources)
+      || grant.resources.length !== 1
+      || grant.resources[0]?.kind !== 'group-disk') {
+      // 不区分"别人的 Grant"与"不存在的来源"：调用方没有资格知道另一个 caller 的
+      // 授权存在与否。
+      throw new CloudError('RESOURCE_NOT_FOUND', 'No knowledge source created by this plugin exists for this id.', {
+        reason: 'not-a-knowledge-source',
+      });
+    }
+    const resource = grant.resources[0];
+    const spaceId = resource.groupId;
+    const dirId = resource.dirId ?? null;
+    if (grant.enabled === true) {
+      await service.grants.revoke(grant.grantId, { providerId, expectedRevision: grant.revision });
+    }
+    const stillUsed = sourceGrantsOf(service.grants.list(), providerId)
+      .some((other) => other.grantId !== grant.grantId
+        && other.resources[0].groupId === spaceId
+        && sourceBoundTo(other, account));
+    const config = service.settings.get(providerId);
+    let spaceUnlisted = false;
+    if (!stillUsed && config.groupDisks.authorizedSpaceIds.includes(spaceId)) {
+      await service.settings.set(providerId, {
+        ...config,
+        groupDisks: {
+          authorizedSpaceIds: config.groupDisks.authorizedSpaceIds.filter((entry) => entry !== spaceId),
+        },
+      });
+      spaceUnlisted = true;
+    }
+    return Object.freeze({
+      removed: true,
+      spaceId,
+      dirId,
+      spaceUnlisted,
+      grantId: grant.grantId,
+    });
+  };
+
   return Object.freeze({
     status() {
       const status = service.status();
@@ -422,5 +732,9 @@ export function createEcpanCloudManagement(service) {
     groupsSearch: searchGroups,
     groupsResolve: resolveGroups,
     groupDisksList: listGroupDisks,
+    // 面向"添加一个知识库来源"的三步；Grant 细节留在这一层后面。
+    sourcesList: listSources,
+    sourcesAdd: addSource,
+    sourcesRemove: removeSource,
   });
 }

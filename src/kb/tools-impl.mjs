@@ -1056,7 +1056,18 @@ export function createKbIndex({ runIndex, now = Date.now } = {}) {
       // The pipeline's stable code is kept (`KB_INGEST_CRAWLER_UNAVAILABLE`,
       // `KB_INDEX_SERVICE_INVALID_ARGUMENT`, …); its message is not, because a
       // provider message can carry a path, an id or a signed address.
-      throw new KbToolImplError(codeOf(error), 'index-run-threw');
+      //
+      // 但**我们自己的** `KbIndexServiceError` 的 reason 不是 provider 文本，而是一个
+      // 写死的枚举（`missing-fetch-group-list` / `missing-group-id` / …）。把它丢掉等于
+      // 让人只看到 `KB_INGEST_CRAWLER_UNAVAILABLE` 却无法知道哪根线没接——这条错误码
+      // 存在的全部意义就是排障。所以：自己人留 reason，别人的错误仍然只留 code。
+      throw new KbToolImplError(
+        codeOf(error),
+        error?.name === 'KbIndexServiceError'
+          && typeof error?.reason === 'string' && STABLE_CODE.test(error.reason)
+          ? error.reason
+          : 'index-run-threw',
+      );
     }
     if (!isObjectLike(envelope) || !Array.isArray(envelope.results)) {
       throw new KbToolImplError(KB_UPSTREAM_INVALID, 'index-run-envelope');

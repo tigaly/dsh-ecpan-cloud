@@ -154,3 +154,49 @@ node -e "const s=require('node:fs').readFileSync('lib/index.js','utf8');for(cons
    （为 `false` 说明索引没建成，`code` 会写明原因）；
 4. `kb_read({documentId, mode:"latest"})` → 正文能读回；撤掉 Grant 后再用旧 `citationId` 读 → 必须被拒且 provider 0 调用；
 5. 命中卡片应能点开（依赖 `citationSecret` 已配 + 下载白名单已配）。
+
+## 9. 交互重构（用户反馈驱动的改动，2026-12-18）
+
+用户原话的两条批评都成立：**Grant 这种运维概念不该出现在用户主路径上**；**让用户手填数字 id
+等于不让他用**。据此重做两件事。
+
+### 9.1 入口：从"插件详情页"搬到左侧一级入口
+
+- 用 `sidebar.panellist`（侧栏条目）+ `main`（主区域按条目 id 选中的页面）两个 slot 注册
+  **「云空间」** 入口，与「研发管理」「免费搜索」同一机制（`ctx.inject(['layout'], …)`，
+  已从运行中的 `dsh-workbench` 核实形状，并确认 `sidebar.panellist` 在活体 slot 目录中存在）。
+- 插件详情页的面板**保留**（老入口不破坏），但不再是唯一入口。
+- 已知边界：`@tigaly/dsh-ecpan-policy` 的策略编辑器是它自己的 client bundle（`window.__ModuleLoader__`
+  自注册），不能简单 import 复用，所以「策略」暂以**指路卡**形式呈现，不做半吊子嵌入。
+
+### 9.2 Grant 降为后台实现：用户只添加"知识库来源"
+
+新增三个 Host 方法（`src/cloud/management.mjs`，全部进 `ECPAN_CLOUD_REMOTE_METHODS`）：
+
+| 方法 | 语义 |
+|---|---|
+| `sourcesList(providerId)` | 列出**此刻对该账号生效**的来源（`sourceId` 就是后台 Grant id） |
+| `sourcesAdd(providerId, { spaceId, dirId? })` | 一步完成：补 `groupDisks.authorizedSpaceIds` → 幂等判断 → 建 Grant（停用）→ 启用；返回 `created` |
+| `sourcesRemove(providerId, sourceId)` | 撤该 Grant（`enabled→false`，行保留给审计）；该空间再无生效来源时同步收回白名单 |
+
+关键设计决定（写下来是为了以后不要再争）：
+
+1. **`sourceId === grantId`**：引用与审计都以 grantId 为轴，再包一层不透明编码只会让"删的是哪张授权"需要反解。
+2. **顺序：先白名单、再幂等、最后建 Grant**。中断时落在"空间已授权但无 Grant"——安全方向（授权不了任何东西）；
+   反过来会得到"Grant 已启用但空间未授权"，面板看着可用、每次读都 `GROUP_NOT_AUTHORIZED`。
+3. **`sourcesAdd` 不替用户打开全局开关**（`enabled` / `domains.knowledge`）：静默改全局开关属于越权。
+   UI 必须在添加前引导用户明确开启，否则会得到"来源加好了但读不到"。
+4. **不调 `grantsConfirm`**：它只服务 `needs-account-confirmation` 的历史迁移；新建 Grant 的身份直接取自当前连接。
+5. **`sourcesRemove` 只认"固定 callerId + 当前 provider + 恰好一个 `group-disk` 资源"**，其余一律 `RESOURCE_NOT_FOUND`
+   （不区分"别人的 Grant"和"不存在"，避免泄露他人授权的存在性）。
+
+顺带修掉一个会**静默失效**的既有缺口：Client `CONFIG` codec 没声明 `groupDisks`，投影时被剥掉，
+面板拿到的快照不含白名单，下一次保存把 `authorizedSpaceIds` 整份覆盖成 `[]`——`sourcesAdd` 写进去的
+授权空间会被静默清空。现已声明为 optional 并用真实 Gateway 的 e2e 钉住"不被剥离"。
+
+### 9.3 已知边界（未做，别当成已做）
+
+- `sourcesAdd` 不开全局开关（见上，属设计而非缺陷）；
+- `remote.mjs#countAuthorizedRoots`（`kbStatus.roots`）只按 `grant.enabled` 计数、不比对 `accountEpoch`，
+  换号后旧代际来源会短暂计进 roots；
+- 「策略」tab 是指路卡，不是内嵌编辑器。

@@ -87,12 +87,29 @@ function createFakeHost({ enabled = false, agents = [] } = {}) {
   const logs = [];
   const state = { enabled: enabled === true };
   const tools = createFakeToolRegistry();
+  /**
+   * The command registry double: `/kb` is registered here or nowhere. Before this
+   * existed the install never called `installKbCommand` at all, so the pill's click
+   * (`remote.commands.execute(…, '/kb on')`) and every typed `/kb on` landed on a
+   * command that did not exist — a switch with a projection but no way to move it.
+   */
+  const commands = {
+    registered: new Map(),
+    register(definition) {
+      if (commands.registered.has(definition.name)) {
+        throw new Error(`duplicate command registration: ${definition.name}`);
+      }
+      commands.registered.set(definition.name, definition);
+      return () => { commands.registered.delete(definition.name); };
+    },
+  };
   const projection = {
     stateOf: () => ({ enabled: state.enabled, rulesVersion: 1, settledSeq: 0, pending: {} }),
   };
   const ctx = {
     services,
     tools,
+    commands,
     logs,
     listeners,
     state,
@@ -243,6 +260,37 @@ test('R12: both tools are really registered, and the install disposer removes th
   // The parser version repeated in this module must be the one the index layer
   // really uses, or a minted citation would name a parser nobody ran.
   assert.equal(KB_CITATION_PARSER_VERSION, KB_PARSER_VERSION);
+});
+
+test('R1: the `/kb` command is registered, and its index verb fails by name', async () => {
+  const dataDir = await tempDir('host-wiring-command-');
+  const ctx = createFakeHost({ enabled: false });
+
+  const installed = await installEcpanCloud(ctx, {
+    config: { dataDir, citationSecret: SECRET },
+    remote: false,
+  });
+
+  // Without this registration the pill's click and every typed `/kb on` reach an
+  // unknown command: the switch has a projection and no way to move it.
+  assert.ok(ctx.commands.registered.has('kb'), 'the /kb command must be registered');
+  assert.equal(installed.kbCommand === null || installed.kbCommand === undefined, false);
+
+  const definition = ctx.commands.registered.get('kb');
+  assert.equal(definition.handler({ rawInput: 'on' }).kind, 'success');
+  assert.equal(definition.handler({ rawInput: 'off' }).kind, 'success');
+  assert.equal(definition.handler({ rawInput: 'maybe' }).kind, 'error',
+    'an unknown verb must be refused, not treated as "off"');
+
+  // `/kb index` is wired to the same crawl the tool uses. This Host has no granted
+  // cloud-disk root, so the honest answer is a named failure — never a silent
+  // "success" that would read as "the corpus is already indexed".
+  const indexed = await definition.handler({ rawInput: 'index' });
+  assert.equal(indexed.kind, 'error');
+  assert.match(indexed.text, /^索引失败：KB_INDEX_ROOT_UNAVAILABLE/u);
+
+  await installed.close();
+  assert.equal(ctx.commands.registered.has('kb'), false, 'close must release the command');
 });
 
 test('R13: kb_read({documentId, mode:"latest"}) goes through the Host resolver and succeeds', async () => {

@@ -339,9 +339,12 @@ async function confirmDurability({ session, seq, flush }) {
  * @param {object} options.ctx - the host context providing `commands` (and `on`).
  * @param {{ stateOf: (session: object) => object }} options.projectionHandle - the registered unit.
  * @param {(session: object) => Promise<boolean>} [options.flush] - `ctx.sessions.flush`.
+ * @param {(invocation: object) => Promise<{kind: 'success'|'error', text: string}>} [options.index]
+ *   the `/kb index` processor: the Host's crawl entry point. Omitted, the verb
+ *   says so instead of pretending to have indexed anything.
  * @returns {Promise<{ dispose: () => void }>} one disposer for both registrations.
  */
-export async function installKbCommand({ ctx, projectionHandle, flush } = {}) {
+export async function installKbCommand({ ctx, projectionHandle, flush, index } = {}) {
   if (!ctx || typeof ctx.commands?.register !== 'function') {
     throw new TypeError('installKbCommand requires a Cordis-like context with commands.register()');
   }
@@ -351,21 +354,54 @@ export async function installKbCommand({ ctx, projectionHandle, flush } = {}) {
   if (flush !== undefined && typeof flush !== 'function') {
     throw new TypeError('installKbCommand flush must be a function when given');
   }
+  if (index !== undefined && typeof index !== 'function') {
+    throw new TypeError('installKbCommand index must be a function when given');
+  }
+
+  /**
+   * The one verb that does work instead of deciding a value.
+   *
+   * It resolves to a settle this handler's caller can fold, and it **never** claims a
+   * crawl it did not run: an unwired Host says it has no crawl, a thrown processor is
+   * reported by its stable code (a provider message may carry a path), and a
+   * processor that answers with neither `success` nor `error` is reported as
+   * unusable rather than passed through as success. The switch itself is untouched
+   * here — `apply()` decides that a successful non-`on`/`off` settle moves nothing.
+   */
+  async function runIndexVerb(invocation) {
+    if (typeof index !== 'function') return { kind: 'error', text: KB_INDEX_UNWIRED_TEXT };
+    let outcome;
+    try {
+      outcome = await index(invocation);
+    } catch (error) {
+      const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/u.test(error.code)
+        ? error.code
+        : 'UNKNOWN';
+      return { kind: 'error', text: `${KB_INDEX_FAILED_TEXT}${code}` };
+    }
+    if ((outcome?.kind === 'success' || outcome?.kind === 'error') && typeof outcome.text === 'string') {
+      return { kind: outcome.kind, text: outcome.text };
+    }
+    return { kind: 'error', text: KB_INDEX_UNUSABLE_TEXT };
+  }
 
   const handler = (invocation) => {
     const argument = typeof invocation?.rawInput === 'string'
       ? invocation.rawInput.trim().toLowerCase()
       : '';
     if (argument === KB_ON_ARGUMENT) return { kind: 'success', text: KB_ON_TEXT };
-    if (argument === 'off') return { kind: 'success', text: KB_OFF_TEXT };
+    if (argument === KB_OFF_ARGUMENT) return { kind: 'success', text: KB_OFF_TEXT };
+    // A promise here is fine: `commands.execute` settles on whatever the handler
+    // returns, and the projection folds `command/done` when it lands.
+    if (argument === KB_INDEX_ARGUMENT) return runIndexVerb(invocation);
     return { kind: 'error', text: KB_USAGE };
   };
 
   const disposeCommand = ctx.commands.register(Object.freeze({
     name: KB_COMMAND_NAME,
     definitionId: 'ecpan-cloud.kb',
-    description: '开关本会话的知识库检索（/kb on | /kb off）',
-    input: Object.freeze({ hint: 'on|off' }),
+    description: '开关本会话的知识库检索，或显式建立/推进本地正文索引（/kb on | /kb off | /kb index [根]）',
+    input: Object.freeze({ hint: 'on|off|index' }),
     handler,
   }));
 

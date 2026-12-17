@@ -54,9 +54,15 @@ import { TransportRegistry } from './cloud/transport.mjs';
 import { provideEcpanCloudRemote } from './remote.mjs';
 import { decodeCitation } from './kb/citation.mjs';
 import { mintKnowledgeCitation, requireCitationSecret } from './kb/mint.mjs';
-import { createKbProjection, readKbEnabled } from './kb/state.mjs';
+import { createKbProjection, installKbCommand, readKbEnabled } from './kb/state.mjs';
 import { registerKbOpenRoute } from './kb/open-route.mjs';
-import { KbToolImplError, KB_READ_LATEST_UNAVAILABLE, createKbRead, createKbSearch } from './kb/tools-impl.mjs';
+import {
+  KbToolImplError,
+  KB_READ_LATEST_UNAVAILABLE,
+  createKbIndex,
+  createKbRead,
+  createKbSearch,
+} from './kb/tools-impl.mjs';
 import { createKbToolDefinitions, createKbToolGate, syncExistingAgents } from './kb/tools.mjs';
 
 export const name = 'ecpan-cloud';
@@ -129,6 +135,24 @@ const KB_READ_DEFAULT_MAX_CHARS = 40_000;
 
 /** The local index pass's default page size (`src/kb/index-store.mjs` caps at 200). */
 const KB_INDEX_DEFAULT_LIMIT = 20;
+
+/**
+ * How many documents one `kb_index` call admits when the caller names no `chunk`.
+ *
+ * The crawl is bounded on purpose: filling an index means walking a whole space and
+ * downloading every text file in it (hundreds of provider requests for a small
+ * corpus, thousands for a large one). A single tool call has to be short enough to
+ * finish inside a turn, so it advances by a *chunk* and says whether another call
+ * will add more. `src/kb/index-service.mjs` makes that resumable by treating the
+ * count already in the index as the budget's baseline (`progress().documents`), so
+ * repeated calls walk forward instead of re-counting the same prefix.
+ *
+ * The command surface (`/kb index`) uses a smaller chunk: a human waits for it, and
+ * an interrupted crawl is only worth its cost if the result comes back soon enough
+ * to try again.
+ */
+const KB_INDEX_DEFAULT_CHUNK = 120;
+const KB_INDEX_COMMAND_CHUNK = 50;
 
 /** The service's own scan ceilings (`KNOWLEDGE_LIMITS`), applied where the walk starts. */
 const KB_MAX_DEPTH = 6;
@@ -843,6 +867,16 @@ export function installKbTools({
    * not a search. `ingestKnowledgeRootOnce` below is what fills the index; this
    * function never starts a crawl (a search must not fire hundreds of requests).
    *
+   * ## A body hit must become readable
+   * The local pass is the only producer of hits for a document the provider's *name*
+   * search does not return — which is exactly the corpus this whole index exists for.
+   * `kb_read({documentId, mode:'latest'})` is answered from the `addresses` register,
+   * and only `searchKnowledge`'s metadata loop used to write to it, so a body-only
+   * hit was findable and then permanently unopenable (`KB_READ_LATEST_UNAVAILABLE`).
+   * The address is remembered here for the same reason it is remembered there: the
+   * Host may only read a document it has itself handed out, and the index hit carries
+   * the address (root, space, folder) the crawl stored it under.
+   *
    * @param {{rootIds?: string[], query: string, limit?: number}} input
    * @returns {Promise<object[]>} local hits, `createKbSearch`'s `readIndex` shape
    */
@@ -871,7 +905,15 @@ export function installKbTools({
             ...(requested === null ? {} : { rootIds: [...requested] }),
           });
           answered += 1;
-          for (const hit of found) hits.push(hit);
+          for (const hit of found) {
+            // Registration, not decoration: without this row `kb_read` refuses the
+            // hit it just showed the model. A hit whose address cannot be built is
+            // still returned (searching works without reading), exactly as an
+            // unaddressable metadata hit is.
+            const address = addressOfHit(hit, grant);
+            if (address !== null) remember(address);
+            hits.push(hit);
+          }
         } catch (error) {
           firstError ??= error;
         }
@@ -948,6 +990,30 @@ export function installKbTools({
     return decodeCitation({ token, secret: key, now: clock ?? now });
   }
 
+  /**
+   * The explicit crawl behind the `kb_index` tool.
+   *
+   * `kb_search` only ever *opens* an index that exists (a search must not fire
+   * hundreds of requests), so something has to be allowed to fill one. That something
+   * is this call, and it is reachable only through an explicit act: the model calling
+   * `kb_index`, a human running `/kb index`, or an operator's own scheduled warm-up.
+   * Nothing here runs at load, on a timer, or on the first miss.
+   */
+  async function runIndex({ rootIds, chunk } = {}) {
+    return ingestGrantedRoots({
+      ctx,
+      service,
+      config: settings,
+      env,
+      dataDir,
+      now,
+      ...(Array.isArray(rootIds) ? { rootIds } : {}),
+      ...(Number.isSafeInteger(chunk) ? { chunk } : {}),
+    });
+  }
+
+  const indexBody = createKbIndex({ runIndex, now });
+
   const searchBody = createKbSearch({
     searchKnowledge,
     readIndex,
@@ -967,6 +1033,7 @@ export function installKbTools({
   const definitions = createKbToolDefinitions({
     search: searchBody,
     read: readBody,
+    index: indexBody,
     // A definition may only carry a static hint (the kernel projects it per
     // registration), and `rootsHint` swallows a throwing probe.
     describeRoots: () => knowledgeGrantsOf(service)
@@ -1157,6 +1224,175 @@ function grantedRootFor(service, root, module) {
 }
 
 /**
+ * A stable upper-snake code for a refusal, or `UNKNOWN`.
+ *
+ * The crawl's own errors carry `code` (`KB_INGEST_*`, `KB_INDEX_*`, the service's
+ * `CloudError` codes); anything else is reported by class name so a command answer
+ * never becomes an empty "failed".
+ */
+function errorCodeOf(error) {
+  if (typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/u.test(error.code)) return error.code;
+  const name = typeof error?.name === 'string' ? error.name : '';
+  if (/^[A-Z][A-Za-z0-9]{1,63}$/u.test(name)) return name;
+  return 'UNKNOWN';
+}
+
+/** Bytes as a short human string: a command's answer is read at a glance. */
+function formatBytes(bytes) {
+  if (!Number.isSafeInteger(bytes) || bytes < 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB'];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${units[unit]}`;
+}
+
+/**
+ * One `/kb index` answer, stated in the terms the crawl itself reported.
+ *
+ * The numbers are `src/kb/ingest.mjs`'s own: `documents` counts documents accounted
+ * for (freshly indexed **and** already unchanged), so "本次处理 N 个文档，其中未变 M"
+ * is the honest reading of a resumable pass rather than a download count. A
+ * truncated pass says so and says what to do about it: silently reporting a partial
+ * corpus as done is the failure this line exists to prevent.
+ */
+function formatIndexSummary(results) {
+  const lines = [];
+  let continues = false;
+  for (const entry of results) {
+    const result = entry.result;
+    if (result.truncated === true) continues = true;
+    const parts = [
+      `本次处理 ${result.documents} 个文档`,
+      `其中未变 ${result.skipped?.unchanged ?? 0}`,
+      `共见 ${result.filesSeen} 个文件`,
+      `读 ${formatBytes(result.bytesRead)}`,
+    ];
+    if (result.truncated === true) parts.push(`未扫完（${result.stopReason ?? 'truncated'}）`);
+    if (Array.isArray(result.failures) && result.failures.length > 0) {
+      // The codes, not the count: "失败 3" leaves the operator guessing whether the
+      // transport is down or three attachments are PDFs.
+      const codes = [...new Set(result.failures.map((failure) => failure.code))];
+      parts.push(`失败 ${result.failures.length}（${codes.join('/')}）`);
+    }
+    lines.push(`${entry.rootId}：${parts.join('，')}`);
+  }
+  if (continues) lines.push('还有未入库的文件：再执行一次 /kb index 继续。');
+  return lines.join('\n');
+}
+
+/** Whether any granted root is on the plane this package can crawl at all. */
+function hasIndexableRoot(service) {
+  return knowledgeGrantsOf(service).some((grant) => knowledgeRootsFromGrant(grant)
+    .some((root) => root.resource?.kind === 'group-disk'));
+}
+
+/**
+ * Run one bounded crawl over the granted cloud-disk roots the caller named.
+ *
+ * This is the single producer both trigger surfaces share (`kb_index` and
+ * `/kb index`), so a model and a human act on exactly the same authorization rules:
+ *
+ * - only roots a Grant already covers are crawled, and a requested `rootIds` may
+ *   **narrow** that set but never widen it; a request that matches nothing is a
+ *   refusal, never a silent fallback to "crawl everything";
+ * - an IM `group-space` root is skipped by design — the crawler and the extractor
+ *   are the cloud-disk plane's, and pretending otherwise would index nothing while
+ *   reporting success;
+ * - one failing root does not cancel the others (the same rule
+ *   `searchKnowledge` follows), but every root failing **does** throw, so a caller
+ *   cannot mistake "the provider is down" for "nothing new to index".
+ *
+ * A root that fails while another succeeds is reported **as a crawl result that
+ * crawled nothing and says why** (`documents: 0`, one `failures[]` entry carrying the
+ * stable code), because that is the shape every consumer of this function reads:
+ * `createKbIndex` reduces `failures` to codes and sums the counts, and the `/kb index`
+ * text prints them. A second `{ error }` shape would have meant two readers agreeing
+ * about one result, which is how a silent zero gets in.
+ *
+ * @param {object} options
+ * @param {object} options.service the cloud facade
+ * @param {string[]} [options.rootIds] roots to crawl; omitted means every granted one
+ * @param {number} [options.chunk] documents this run may add (`kb_index`'s bound)
+ * @returns {Promise<{results: readonly {rootId: string, result: object}[]}>}
+ */
+async function ingestGrantedRoots({
+  ctx = null,
+  service,
+  config = null,
+  env = process.env,
+  dataDir = null,
+  now = Date.now,
+  rootIds,
+  chunk,
+} = {}) {
+  const requested = Array.isArray(rootIds) && rootIds.length > 0
+    ? new Set(rootIds.map((rootId) => String(rootId)))
+    : null;
+  const results = [];
+  let attempted = 0;
+  let firstError = null;
+  for (const grant of knowledgeGrantsOf(service)) {
+    for (const root of knowledgeRootsFromGrant(grant)) {
+      if (root.resource?.kind !== 'group-disk') continue;
+      if (requested !== null && !requested.has(root.rootId)) continue;
+      attempted += 1;
+      try {
+        const result = await ingestKnowledgeRootOnce({
+          ctx,
+          service,
+          root,
+          ...(typeof dataDir === 'string' && dataDir.trim() ? { dataDir } : {}),
+          config,
+          env,
+          now,
+          ...(Number.isSafeInteger(chunk) ? { chunk } : {}),
+        });
+        results.push(Object.freeze({ rootId: root.rootId, result }));
+      } catch (error) {
+        firstError ??= error;
+        const code = errorCodeOf(error);
+        results.push(Object.freeze({
+          rootId: root.rootId,
+          // The pipeline's own result shape, with nothing crawled: `truncated: false`
+          // is true (this run did not stop early, it never started) and `continues`
+          // therefore stays false — the failure is visible in `failures`, not as a
+          // promise of more work.
+          result: Object.freeze({
+            documents: 0,
+            filesSeen: 0,
+            bytesRead: 0,
+            skipped: Object.freeze({ unsupported: 0, tooLarge: 0, unchanged: 0 }),
+            truncated: false,
+            stopReason: null,
+            failures: Object.freeze([Object.freeze({ code })]),
+          }),
+        }));
+      }
+    }
+  }
+  if (attempted === 0) {
+    // Two different facts, two different answers: "there is no cloud-disk root here"
+    // is a deployment shape, "you named a root you are not granted" is a refusal.
+    throw new KbToolImplError(
+      hasIndexableRoot(service) ? 'SCOPE_NOT_GRANTED' : 'KB_INDEX_ROOT_UNAVAILABLE',
+      hasIndexableRoot(service) ? 'requested-roots-not-granted' : 'no-group-disk-root-granted',
+    );
+  }
+  if (results.every((entry) => entry.result.documents === 0
+    && entry.result.filesSeen === 0
+    && entry.result.failures.length > 0) && firstError !== null) {
+    // Every root failed: a result of zeros and codes would let a caller report
+    // "checked, nothing to index" for a provider that never answered.
+    throw firstError;
+  }
+  return Object.freeze({ results: Object.freeze(results) });
+}
+
+/**
  * One **explicit** crawl of one group space into its local index.
  *
  * ## Why this is not called from `apply`
@@ -1185,6 +1421,10 @@ function grantedRootFor(service, root, module) {
  *   group id, `{ groupId, startParentId }`, or a Grant root `{ rootId, resource }`
  * @param {string} [options.dataDir] defaults to the configured data directory
  * @param {{maxFiles?: number, maxBytes?: number, maxDepth?: number}} [options.limits]
+ * @param {number} [options.chunk] documents this run may add **beyond what the index
+ *   already holds** (`src/kb/index-service.mjs` derives the budget's baseline from
+ *   `progress().documents`). This is what makes repeated calls walk forward instead
+ *   of re-counting the same unchanged prefix forever.
  * @param {object} [options.config] plugin config (`citationDownloadHosts`, `citationMaxBytes`)
  * @param {object} [options.env] environment fallback for the config
  * @param {() => number} [options.now] injected clock
@@ -1200,6 +1440,7 @@ export async function ingestKnowledgeRootOnce({
   root,
   dataDir,
   limits,
+  chunk,
   config = null,
   env = process.env,
   now = Date.now,
@@ -1299,7 +1540,10 @@ export async function ingestKnowledgeRootOnce({
     ...(signal === undefined ? {} : { signal }),
   });
   try {
-    return await opened.ingest();
+    // `chunk` is handed to `ingest()` (not to the constructor) because that is where
+    // the index handle already exists and its `progress()` can be read: the budget's
+    // baseline is "what is already in this index", and the service owns that fact.
+    return await opened.ingest(Number.isSafeInteger(chunk) ? { chunk } : {});
   } finally {
     opened.close();
   }
@@ -1432,6 +1676,56 @@ export async function installEcpanCloud(ctx, options = {}) {
       error?.code ?? 'kb-projection-failed');
   }
 
+  // ------------------------------------------------ the `/kb` command (R1)
+  // `installKbCommand` had **no production caller** until this line: the projection
+  // was registered (so `kbStatus` and the gate read a real fold) but nothing ever
+  // wrote a `command/run` for it, so the pill's click and every typed `/kb on` would
+  // have hit an unknown command. A switch nothing can move is not a switch.
+  //
+  // The `index` verb is wired here rather than inside `state.mjs` because starting a
+  // crawl needs the cloud facade, the data directory and the same authorization
+  // rules the tools use; the command handler therefore delegates to the one
+  // `ingestGrantedRoots` the `kb_index` tool also calls.
+  let kbCommand = null;
+  if (isObjectLike(kbProjection)) {
+    try {
+      kbCommand = await installKbCommand({
+        ctx,
+        projectionHandle: kbProjection,
+        ...(typeof ctx.sessions?.flush === 'function'
+          ? { flush: (session) => ctx.sessions.flush(session) }
+          : {}),
+        index: async (invocation) => {
+          // `/kb index [rootId...]`: extra words narrow the crawl to those roots,
+          // exactly as `kb_index`'s `rootIds` does. An empty argument means every
+          // granted cloud-disk root.
+          const argument = typeof invocation?.rawInput === 'string' ? invocation.rawInput.trim() : '';
+          const rootIds = argument ? argument.split(/\s+/u).filter(Boolean) : undefined;
+          try {
+            const outcome = await ingestGrantedRoots({
+              ctx,
+              service,
+              config,
+              env,
+              dataDir,
+              now,
+              ...(rootIds === undefined ? {} : { rootIds }),
+              chunk: KB_INDEX_COMMAND_CHUNK,
+            });
+            return { kind: 'success', text: formatIndexSummary(outcome.results) };
+          } catch (error) {
+            // A failed crawl is an error settle, so the projection keeps the previous
+            // `/kb on|off` value instead of reading this as "the user turned it off".
+            return { kind: 'error', text: `索引失败：${errorCodeOf(error)}` };
+          }
+        },
+      });
+    } catch (error) {
+      logger?.warn?.('[ecpan-cloud] the /kb command could not be registered',
+        error?.code ?? 'kb-command-failed');
+    }
+  }
+
   let unwatch = () => undefined;
   if (config.watchConnection) {
     try {
@@ -1523,8 +1817,15 @@ export async function installEcpanCloud(ctx, options = {}) {
             try {
               openRoute?.dispose?.();
             } finally {
-              if (isObjectLike(kbProjection) && typeof kbProjection.dispose === 'function') {
-                await kbProjection.dispose();
+              try {
+                // The command goes before the projection it reads: a handler that
+                // outlived its fold would answer `/kb index` by crawling under a
+                // switch no one can read any more.
+                kbCommand?.dispose?.();
+              } finally {
+                if (isObjectLike(kbProjection) && typeof kbProjection.dispose === 'function') {
+                  await kbProjection.dispose();
+                }
               }
             }
           }
@@ -1582,6 +1883,10 @@ export async function installEcpanCloud(ctx, options = {}) {
     // "the model has no knowledge tool" reading.
     kbProjection,
     kbTools,
+    // The `/kb` command registration: `null` when this Host has no command surface
+    // (or no projection to read), which is the honest "the pill cannot switch
+    // anything here" reading rather than a silent no-op.
+    kbCommand,
     openRoute,
   });
 }

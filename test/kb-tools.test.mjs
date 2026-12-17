@@ -199,11 +199,12 @@ test('a command/done in the same turn swaps the pair once, and unrelated events 
   assert.equal(Number.isFinite(KB_PROMPT_SECTION.order), true);
 });
 
-test('the tool body re-checks the switch before it delegates, so a closed switch never reaches search/read', async () => {
-  const calls = { search: [], read: [] };
+test('the tool body re-checks the switch before it delegates, so a closed switch never reaches search/read/index', async () => {
+  const calls = { search: [], read: [], index: [] };
   const closed = createKbToolDefinitions({
     search: async (args, context) => { calls.search.push({ args, context }); return { hits: [] }; },
     read: async (args, context) => { calls.read.push({ args, context }); return { excerpt: '' }; },
+    index: async (args, context) => { calls.index.push({ args, context }); return { roots: [] }; },
     isEnabledForSession: () => false,
   });
   const byName = new Map(closed.map((definition) => [definition.name, definition]));
@@ -220,7 +221,14 @@ test('the tool body re-checks the switch before it delegates, so a closed switch
     byName.get('kb_read').execute({ citationId: 'citation-1' }, exec),
     (error) => error instanceof KbToolError && error.code === KB_DISABLED,
   );
-  assert.deepEqual(calls, { search: [], read: [] }, 'a closed switch must never reach the implementation');
+  // The crawl is the most expensive thing this plugin can do, so it is gated by the
+  // same switch: a closed Session must not be able to start one.
+  await assert.rejects(
+    byName.get('kb_index').execute({ chunk: 10 }, exec),
+    (error) => error instanceof KbToolError && error.code === KB_DISABLED,
+  );
+  assert.deepEqual(calls, { search: [], read: [], index: [] },
+    'a closed switch must never reach the implementation');
 
   // Agent first, then the switch: a call with no Agent cannot be judged at all.
   await assert.rejects(
@@ -234,11 +242,22 @@ test('the tool body re-checks the switch before it delegates, so a closed switch
     () => createKbToolDefinitions({ search: async () => ({}), read: async () => ({}) }),
     TypeError,
   );
+  // Nor without a body behind a declared name: a schema the model can call and
+  // nothing can serve is the same defect as a missing tool, one layer quieter.
+  assert.throws(
+    () => createKbToolDefinitions({
+      search: async () => ({}),
+      read: async () => ({}),
+      isEnabledForSession: () => true,
+    }),
+    /requires index to be a function/u,
+  );
 
   // The very same execution passes once the Session reads open.
   const open = createKbToolDefinitions({
     search: async (args, context) => { calls.search.push({ args, context }); return { hits: [{ documentId: 'doc-1' }] }; },
     read: async (args, context) => { calls.read.push({ args, context }); return { excerpt: '正文' }; },
+    index: async (args, context) => { calls.index.push({ args, context }); return { roots: [] }; },
     isEnabledForSession: (session) => session === agent.session,
   });
   const openSearch = open.find((definition) => definition.name === 'kb_search');

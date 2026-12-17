@@ -4,7 +4,7 @@ import React from 'react';
 import TestRenderer from 'react-test-renderer';
 
 import { KB_TOOLVIEW_SLOT, KB_TOGGLE_SLOT, registerKbSurfaces } from '../../src/client/index.mjs';
-import { createKbCardViews } from '../../src/client/kb-card.mjs';
+import { KB_CARD_TOOL_NAMES, createKbCardViews } from '../../src/client/kb-card.mjs';
 import {
   KB_READ_LATEST_UNAVAILABLE,
   KbToolImplError,
@@ -105,6 +105,10 @@ function kbOutputs() {
   const definitions = createKbToolDefinitions({
     search: async () => ({}),
     read: async () => ({}),
+    // `kb_index` is one of the three names, so its body is required too. This file
+    // only ever registers the two card surfaces, and the stub is enough to build the
+    // definitions: what is asserted here is each definition's `output`, not its body.
+    index: async () => ({ roots: [], totals: {}, continues: false }),
     isEnabledForSession: () => true,
   });
   const from = (name) => definitions.find((definition) => definition.name === name).output;
@@ -193,9 +197,22 @@ test('注册存在：conversation.input.left 有 kb-toggle，tool.call.toolview 
     ['kb_read', 'kb_search'],
     'tool.call.toolview 必须按 wire 工具名注册两个 key',
   );
-  // The same two names the tool definitions publish: a key drift would make the
-  // card silently unrenderable (a keyed slot renders nothing for an unknown key).
-  assert.deepEqual(viewCells.map((cell) => cell.spec.key).sort(), [...KB_TOOL_NAMES].sort());
+  // The card surfaces are the two **hit-bearing** tools, and that pair must stay
+  // inside the wire names: a key drift would make the card silently unrenderable (a
+  // keyed slot renders nothing for an unknown key, and nothing for a name no
+  // definition publishes either).
+  //
+  // `kb_index` deliberately has no card: its answer is a crawl receipt
+  // (`roots`/`totals`/`continues`), not a hit list, so the generic tool view is the
+  // honest rendering — a "no matches" card for a successful crawl would be a lie.
+  const cardNames = viewCells.map((cell) => cell.spec.key).sort();
+  assert.deepEqual(cardNames, [...KB_CARD_TOOL_NAMES].sort(),
+    'the registered keys and the card module must name the same tools');
+  for (const name of cardNames) {
+    assert.ok(KB_TOOL_NAMES.includes(name), `${name} must be a published wire tool name`);
+  }
+  assert.equal(KB_TOOL_NAMES.includes('kb_index'), true, 'the index trigger is a wire tool');
+  assert.equal(cardNames.includes('kb_index'), false, 'and it is not a card');
   for (const cell of viewCells) assert.equal(typeof cell.Component, 'function');
 
   // The pill is not just a name: it renders a reading, and an unready reading stays

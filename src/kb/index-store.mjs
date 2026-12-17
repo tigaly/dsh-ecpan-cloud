@@ -45,10 +45,29 @@ import { DatabaseSync } from 'node:sqlite';
  * error ({@link KB_INDEX_SPACE_KEY_INCOMPLETE}) — falling back to a default would
  * merge two accounts (or two generations of one account) into one index, and a
  * knowledge hit would then cite a document the caller cannot open.
+ *
+ * ## The address is part of a row, not decoration
+ * A cloud-disk read needs the provider directory a file is **listed in**
+ * (`resource.dirId`), and the read refuses to guess: with no declared directory it
+ * falls back to the Grant's directory, so a file in a subdirectory answers
+ * `RESOURCE_NOT_FOUND` (measured end to end: a body-only hit was searchable and
+ * permanently unopenable). `title`/`path` cannot stand in for that — `path` is the
+ * provider's breadcrumb string, not an id, and the lister's breadcrumb is absent
+ * for exactly the entries this plane reports loosely. So `documents.dirId` stores
+ * the walker's `parentId` and {@link openKbIndex}'s `search()` republishes it when
+ * it is known. That is why {@link KB_INDEX_VERSION} moved: see its note.
  */
 
-/** On-disk schema revision, stored in SQLite's own `PRAGMA user_version`. */
-export const KB_INDEX_VERSION = 1;
+/**
+ * On-disk schema revision, stored in SQLite's own `PRAGMA user_version`.
+ *
+ * 2 — `documents.dirId`. A version 1 file is **refused**, not upgraded in place:
+ * the stored address is part of what a row means, so a v1 row would keep answering
+ * searches with a document its reader cannot locate. Admission by `PRAGMA
+ * user_version` is what forces the rebuild, and a rebuild is the correct repair
+ * (the chunks do not change; only the missing address does).
+ */
+export const KB_INDEX_VERSION = 2;
 
 /**
  * Revision of the text-preparation rules (chunking + {@link toSearchTokens}).
@@ -91,6 +110,7 @@ const IDENTIFIER_MAX_LENGTH = 512;
 const SPACE_KEY_MAX_LENGTH = 1_024;
 const TITLE_MAX_LENGTH = 512;
 const PATH_MAX_LENGTH = 4_096;
+const DIR_ID_MAX_LENGTH = 200;
 const QUERY_MAX_LENGTH = 1_024;
 const REVISION_TEXT_MAX_LENGTH = 512;
 
@@ -457,6 +477,30 @@ function labelOf(value, field, max) {
   return value.replace(CONTROL_CHARACTER, ' ');
 }
 
+/**
+ * Canonicalize the provider directory a document was *listed in*.
+ *
+ * `''` means "this caller did not state it", never "the space root". That
+ * distinction is the whole point of the column: a real directory id is what a
+ * cloud-disk read needs, and substituting the root here is precisely the defect
+ * this field exists to close. An omitted value therefore keeps whatever is stored
+ * (see `upsertDocument`), while a stated one always overwrites — the escalation
+ * from "unknown" to "known" has to be able to happen on a row whose body never
+ * changed, because a document does not get re-extracted just because it moved.
+ *
+ * Trimmed because the id arrives from a provider page and a padded id names a
+ * directory that does not exist; bounded at 200 because every id this plane
+ * returns is numeric or a short opaque token, so a longer value is a caller bug
+ * that would otherwise sit in the index as an unusable address.
+ */
+function dirIdOf(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw invalidDocument('dirId must be a string.');
+  const text = value.trim();
+  if (text.length > DIR_ID_MAX_LENGTH) throw invalidDocument('dirId is too long.');
+  return text;
+}
+
 function parserVersionOf(value) {
   if (value === undefined || value === null) return KB_PARSER_VERSION;
   if (!Number.isSafeInteger(value) || value < 0) {
@@ -572,6 +616,7 @@ CREATE TABLE IF NOT EXISTS documents (
   revision TEXT NOT NULL,
   title TEXT NOT NULL,
   path TEXT NOT NULL,
+  dirId TEXT NOT NULL DEFAULT '',
   parserVersion INTEGER NOT NULL,
   updatedAt INTEGER NOT NULL
 );
@@ -631,6 +676,7 @@ const SEARCH_SQL = `
     documents.revision AS revision,
     documents.title AS title,
     documents.path AS path,
+    documents.dirId AS dirId,
     MIN(ranked.rank) AS rank
   FROM (
     SELECT rowid AS rid, bm25(chunks_fts) AS rank
@@ -659,7 +705,7 @@ const SEARCH_SQL = `
  *   filePath: string,
  *   spaceKey: string,
  *   upsertDocument: (input: object) => {documentId: string, changed: boolean, indexed: boolean, chunks: number},
- *   search: (input: object) => {documentId: string, revision: any, title: string, path: string, score: number}[],
+ *   search: (input: object) => {documentId: string, revision: any, title: string, path: string, dirId?: string, score: number}[],
  *   hasDocument: (input: object) => boolean,
  *   progress: () => {documents: number, chunks: number, updatedAt: number|null},
  *   close: () => void,
@@ -705,18 +751,19 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
 
   const statements = {
     getDocument: db.prepare(
-      'SELECT documentId, revision, title, path, parserVersion, updatedAt FROM documents WHERE documentId = ?',
+      'SELECT documentId, revision, title, path, dirId, parserVersion, updatedAt FROM documents WHERE documentId = ?',
     ),
     touchDocument: db.prepare(
-      'UPDATE documents SET title = ?, path = ?, updatedAt = ? WHERE documentId = ?',
+      'UPDATE documents SET title = ?, path = ?, dirId = ?, updatedAt = ? WHERE documentId = ?',
     ),
     upsertDocument: db.prepare(`
-      INSERT INTO documents (documentId, revision, title, path, parserVersion, updatedAt)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO documents (documentId, revision, title, path, dirId, parserVersion, updatedAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(documentId) DO UPDATE SET
         revision = excluded.revision,
         title = excluded.title,
         path = excluded.path,
+        dirId = excluded.dirId,
         parserVersion = excluded.parserVersion,
         updatedAt = excluded.updatedAt
     `),
@@ -763,17 +810,20 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
    * @param {string|{md5?: string, version?: number|string}} input.revision
    * @param {string} [input.title] display title (not searched: the corpus is searched by body)
    * @param {string} [input.path] display path inside the space (not searched)
+   * @param {string} [input.dirId] the provider directory the file is listed in;
+   *   omit it to keep whatever was stored, state it to move the row's address
    * @param {string} input.text the extracted plain text
    * @param {number} [input.parserVersion] defaults to {@link KB_PARSER_VERSION}
    * @returns {{documentId: string, changed: boolean, indexed: boolean, chunks: number}}
    */
-  function upsertDocument({ documentId, revision, title, path, text, parserVersion } = {}) {
+  function upsertDocument({ documentId, revision, title, path, dirId, text, parserVersion } = {}) {
     assertOpen();
     const id = documentIdOf(documentId);
     const canonical = canonicalRevision(revision);
     const version = parserVersionOf(parserVersion);
     const label = labelOf(title, 'title', TITLE_MAX_LENGTH);
     const location = labelOf(path, 'path', PATH_MAX_LENGTH);
+    const directory = dirIdOf(dirId);
     let textValue = '';
     if (typeof text === 'string') {
       textValue = text;
@@ -787,7 +837,20 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
     // The no-op fast path is checked *before* the text is cut, so a full re-scan
     // of an unchanged corpus does no string work at all.
     if (existing && existing.revision === canonical && existing.parserVersion === version) {
-      statements.touchDocument.run(label || existing.title, location || existing.path, stamp, id);
+      // The address is refreshed here even though nothing else changed, and that is
+      // deliberate: a document whose *content* did not move but whose directory did
+      // (a file moved between folders, or the same bytes listed under another
+      // `parentId`) must not keep pointing at the old directory. `unchanged` is a
+      // statement about the bytes, not about where they live — leaving the old
+      // `dirId` here would reproduce the unopenable-hit defect on the one path that
+      // is easiest to hit, the daily re-scan of an unchanged corpus.
+      statements.touchDocument.run(
+        label || existing.title,
+        location || existing.path,
+        directory || existing.dirId || '',
+        stamp,
+        id,
+      );
       return Object.freeze({
         documentId: id,
         changed: false,
@@ -813,6 +876,10 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
         canonical,
         label || existing?.title || '',
         location || existing?.path || '',
+        // Same rule as the labels: an omitted address keeps the previous one, so a
+        // re-index that cannot learn the directory cannot blank the one already
+        // known. A stated address always wins, including over a stored one.
+        directory || existing?.dirId || '',
         version,
         stamp,
       );
@@ -866,11 +933,17 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
    * corpus, so in a very small index every score collapses towards zero: the order
    * is meaningful, the magnitude is not.
    *
+   * A hit carries the document's stored address as `dirId` **only when one is
+   * known**: the field is absent rather than `''` so a caller can tell "the walk
+   * never reported the directory" from "the directory is the empty id", and so a
+   * reader that is given the hit does not mistake a blank field for an address.
+   *
    * @param {object} input
    * @param {string} input.query
    * @param {number} [input.limit] default 20, capped at 200
    * @param {'all'|'any'} [input.mode] default `'all'`
-   * @returns {{documentId: string, revision: any, title: string, path: string, score: number}[]}
+   * @returns {{documentId: string, revision: any, title: string, path: string,
+   *   dirId?: string, score: number}[]}
    */
   function search({ query, limit, mode = 'all' } = {}) {
     assertOpen();
@@ -895,13 +968,15 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
     const results = rows.map((row) => {
       const rank = typeof row.rank === 'number' && Number.isFinite(row.rank) ? row.rank : 0;
       const score = rank === 0 ? 0 : -rank;
-      return {
+      const hit = {
         documentId: row.documentId,
         revision: revisionFromStored(row.revision),
         title: row.title,
         path: row.path,
         score,
       };
+      if (typeof row.dirId === 'string' && row.dirId !== '') hit.dirId = row.dirId;
+      return hit;
     });
     // The SQL already sorts, but the contract is the return value: sorting here
     // keeps "descending score" true even if a future SQL change reorders rows.

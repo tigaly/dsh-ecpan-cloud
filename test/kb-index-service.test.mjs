@@ -622,3 +622,123 @@ test('显式爬取入口 ingestKnowledgeRootOnce：走 Grant 的 groupDisk.list 
     },
   );
 });
+
+// ---------------------------------------------------------------------------
+// Case 9: a body hit carries the directory a cloud-disk read has to open it by.
+// ---------------------------------------------------------------------------
+
+test('正文命中的 doc 带上所在目录 dirId：根目录是 groupId，子目录是子目录 id', async (t) => {
+  const dataDir = await tempDataDir('dirid-');
+  const { service } = await openService(t, {
+    dataDir,
+    layout: {
+      [GROUP]: [
+        diskItem({ id: '9101', name: '根目录.txt' }),
+        diskDirectory({ id: '9100', name: '研发' }),
+      ],
+      '9100': [diskItem({ id: '9102', name: '子目录.txt' })],
+    },
+    files: {
+      '9101': { text: '根目录正文：台风路径复盘。' },
+      '9102': { text: '子目录正文：雨季施工安排。' },
+    },
+  });
+  assert.equal((await service.ingest()).documents, 2);
+
+  const rootHit = (await service.search({ query: '台风路径' }))[0];
+  // A root-level file's directory is the space id itself, not "no directory": that
+  // is the id the provider's own listing was made under.
+  assert.equal(rootHit.dirId, GROUP);
+
+  const nestedHit = (await service.search({ query: '雨季施工' }))[0];
+  // This is the id `#readGroupDiskKnowledge` needs (`resource.dirId`). Without it the
+  // read falls back to the Grant's directory and a nested file answers
+  // RESOURCE_NOT_FOUND — searchable and unopenable.
+  assert.equal(nestedHit.dirId, '9100');
+  assert.equal(nestedHit.documentId, '9102');
+});
+
+// ---------------------------------------------------------------------------
+// Case 10: a chunked build advances instead of re-counting the same prefix.
+// ---------------------------------------------------------------------------
+
+test('chunk 续跑：每次从已入库数为基线前进，第二轮必须覆盖到第 3 个文件', async (t) => {
+  const dataDir = await tempDataDir('chunk-');
+  const layout = {
+    [GROUP]: [
+      diskItem({ id: '9201', name: '甲.txt' }),
+      diskItem({ id: '9202', name: '乙.md' }),
+      diskItem({ id: '9203', name: '丙.csv' }),
+    ],
+  };
+  const files = {
+    '9201': { text: '第一份：索引管线的第一次入库。' },
+    '9202': { text: '第二份：抽取失败的隔离。' },
+    '9203': { text: '第三份：双水位的边界。' },
+  };
+  const { service, reader } = await openService(t, { dataDir, layout, files });
+  const readIds = () => reader.calls.map((call) => call.appFileId);
+
+  // First chunk: the file level is `0 + 2`, so the run stops with the third file
+  // never read. This is the state that used to be permanent — the next run would
+  // count the same two documents as unchanged, hit the level again and break.
+  const first = await service.ingest({ chunk: 2 });
+  assert.equal(first.documents, 2);
+  assert.equal(first.truncated, true);
+  assert.equal(first.stopReason, 'max-files');
+  assert.deepEqual(readIds(), ['9201', '9202']);
+
+  // Second chunk: the baseline is the two rows already stored, so the level is 4 and
+  // the walk reaches file 3. `documents` is coverage (2 unchanged + 1 new), not the
+  // work this call did — that is why it may exceed the chunk.
+  const second = await service.ingest({ chunk: 2 });
+  assert.equal(second.documents, 3, '第二轮必须覆盖到第 3 个文件');
+  assert.deepEqual(second.skipped, { unsupported: 0, tooLarge: 0, unchanged: 2 });
+  assert.equal(second.truncated, false, '语料已经走完，不再截断');
+  assert.equal(second.bytesRead > 0, true, '新文件是真的被读了');
+  assert.deepEqual(readIds(), ['9201', '9202', '9203'], '续跑只下载那个新文件');
+
+  // The advance is monotonic: a third chunk finds everything unchanged and reads
+  // nothing, and the whole corpus is searchable.
+  const third = await service.ingest({ chunk: 2 });
+  assert.equal(third.documents, 3);
+  assert.deepEqual(third.skipped, { unsupported: 0, tooLarge: 0, unchanged: 3 });
+  assert.equal(third.bytesRead, 0);
+  assert.equal(readIds().length, 3);
+  assert.equal((await service.search({ query: '双水位' })).length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Case 11: an out-of-range chunk is refused, never clamped.
+// ---------------------------------------------------------------------------
+
+test('chunk 非法值具名拒绝：不夹紧、不建库、不读文件', async (t) => {
+  const dataDir = await tempDataDir('chunk-invalid-');
+  const { service, reader } = await openService(t, {
+    dataDir,
+    layout: { [GROUP]: [diskItem({ id: '9301', name: '甲.txt' })] },
+    files: { '9301': { text: '正文：退火温度曲线。' } },
+  });
+
+  for (const chunk of [0, -1, 501, 2.5, '2', Number.NaN, {}]) {
+    await assert.rejects(
+      () => service.ingest({ chunk }),
+      (error) => {
+        assert.equal(error.code, 'KB_INDEX_SERVICE_INVALID_ARGUMENT', `chunk ${String(chunk)} 必须被拒绝`);
+        assert.equal(error.reason, 'invalid-chunk');
+        return true;
+      },
+    );
+  }
+  // A refused argument has no side effects: no index file to be mistaken for "built
+  // but empty", and not one byte downloaded.
+  assert.equal(existsSync(join(dataDir, 'kb-index')), false);
+  assert.equal(reader.calls.length, 0);
+
+  // The bounds themselves are legitimate, and each call still advances from what the
+  // index holds — `chunk: 1` over one file is one document, not a truncation.
+  const run = await service.ingest({ chunk: 1 });
+  assert.equal(run.documents, 1);
+  assert.equal(run.truncated, false);
+  assert.equal((await service.search({ query: '退火温度' })).length, 1);
+});

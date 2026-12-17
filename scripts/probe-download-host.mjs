@@ -377,6 +377,38 @@ async function probe() {
 }
 
 async function main() {
+  /**
+   * `--list-spaces`：把「云盘群组空间」的 `groupId → 空间名` 打出来。
+   *
+   * 存在的理由：面板的授权与 Grant 都只接受**数字空间 id**，而这里没有"按名字搜空间"的
+   * API（IM 群那条线能按名字搜，是因为走 IM 通道；云盘群组空间是另一套命名空间）。于是
+   * "用哪个数字"只能靠列一次空间列表来确定。只列 id 与名字，不打印任何文件、URL 或 token。
+   */
+  if (process.argv.includes('--list-spaces')) {
+    let client = null;
+    try {
+      const page = await CdpClient.pickPortalPage();
+      client = await CdpClient.connect(page);
+      const spaceList = await portalPost(client, SPACE_LIST_PATH, spaceListBody());
+      requireUpstreamOk(spaceList, 'group:groupList (space list)');
+      const spaces = resultListOf(spaceList, 'space list');
+      for (const entry of spaces) {
+        if (entry === null || typeof entry !== 'object') continue;
+        const id = cleanId(entry.groupId);
+        if (id === null) continue;
+        const name = typeof entry.groupName === 'string' ? entry.groupName.trim().slice(0, 120) : '';
+        process.stdout.write(`${id}\t${name}\n`);
+      }
+      return 0;
+    } catch (error) {
+      const code = error instanceof ProbeFailure ? error.code : 'UNEXPECTED_ERROR';
+      const detail = error instanceof ProbeFailure ? error.message.slice(code.length + 2) : String(error?.message ?? error);
+      process.stderr.write(`PROBE_FAILED ${code}: ${detail}\n`);
+      return 1;
+    } finally {
+      if (client !== null) await client.close();
+    }
+  }
   try {
     const hostname = await probe();
     process.stdout.write(`${hostname}\n`);

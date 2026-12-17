@@ -1,5 +1,6 @@
 import { CloudError } from '../contract/index.mjs';
 import { GRANT_PATCH_KEYS, NEEDS_ACCOUNT_CONFIRMATION } from './grants.mjs';
+import { GROUP_DISK_LIMITS, groupDiskSpaceListBody } from './group-disk-lister.mjs';
 import { validateScopeResources } from './scope-resources.mjs';
 
 /** Fields accepted by the browser when a Grant is created. */
@@ -106,6 +107,64 @@ function publicGroup(group, fallbackId = null) {
     base: name ?? groupId,
     deptName: memberCount === null ? null : `${memberCount} 人`,
   });
+}
+
+/**
+ * 面板「按名字选空间」的返回上界。
+ *
+ * 它是一个防御上界，不是产品目标：P0 实测这个账号有 108 个云盘群组空间，`maxPageSize`
+ * 是 50，所以真正需要的只是翻页；200 让"空间数量再翻一倍"也不会把一次面板读取变成
+ * 无界请求。
+ */
+const SPACE_PICKER_LIMIT = 200;
+
+function spaceListPayload(response) {
+  if (response === null || typeof response !== 'object' || Array.isArray(response)) {
+    throw new CloudError('UPSTREAM_REJECTED', 'The group disk space list returned a non-object response.', {
+      reason: 'invalid-response',
+    });
+  }
+  if (response.code !== 'S_OK') {
+    // 上游的错误码原样进 reason，稳定可断言；原始 message 不进 CloudError，
+    // 它会一路被 Remote 传给浏览器，而面板只需要知道"哪一类失败"。
+    const reason = typeof response.code === 'string' && response.code.trim() !== ''
+      ? response.code.trim().slice(0, 64)
+      : 'upstream-code-missing';
+    throw new CloudError('UPSTREAM_REJECTED', 'The group disk endpoint rejected the space list request.', { reason });
+  }
+  const payload = response.var;
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)
+    || !Array.isArray(payload.resultList)) {
+    throw new CloudError('UPSTREAM_REJECTED', 'The group disk space list carries no result list.', {
+      reason: 'missing-result-list',
+    });
+  }
+  return payload;
+}
+
+/**
+ * 把一条上游空间记录收敛成面板需要的两个字段。
+ *
+ * 非法条目返回 `null` 而不是抛错：这是**选择列表**，一条脏行不该让整个列表变成错误；
+ * 与 `group-disk-lister.mjs`（遍历语料，一条坏行会改变"读到了什么"的判断）语义不同。
+ * 但 `code !== 'S_OK'` 与信封缺失仍然是错误——"上游拒绝"和"没有空间"必须可区分。
+ */
+function publicGroupDiskSpace(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rawId = Number.isSafeInteger(raw.groupId) ? String(raw.groupId) : raw.groupId;
+  const spaceId = typeof rawId === 'string' ? rawId.trim() : '';
+  if (!/^[0-9]{1,32}$/u.test(spaceId)) return null;
+  const name = typeof raw.groupName === 'string' ? raw.groupName.trim() : '';
+  if (!name) return null;
+  return Object.freeze({ spaceId, name });
+}
+
+function compareGroupDiskSpaces(left, right) {
+  // 按名称排序，并给同名项一个 id 的次序：排序必须是全序，否则两次读取的列表顺序可能
+  // 不同，用户按位置点选就会点到别的空间。
+  const byName = left.name.localeCompare(right.name, 'zh-Hans-CN');
+  if (byName !== 0) return byName;
+  return left.spaceId.localeCompare(right.spaceId, 'en', { numeric: true });
 }
 
 /**
@@ -223,6 +282,52 @@ export function createEcpanCloudManagement(service) {
     return Object.freeze(resolved);
   };
 
+  /**
+   * 列当前账号可见的云盘群组空间，供面板**按名字**选择授权。
+   *
+   * 为什么必须由 Host 提供：云盘群组空间没有按名字搜索的接口。IM 群能搜，是因为
+   * `groupsSearch` 走 IM 通道（`/webaace/GroupSpace/getData`），那是另一个命名空间；
+   * 云盘空间只能枚举 `parentId: ''` 的空间列表。面板此前只收手敲的数字 id（如 750780），
+   * 而用户通常不知道那个数字——于是"授权一个云盘空间"在真实使用中等于不可用。
+   *
+   * 为什么要翻页：该列表一页最多 50 条（`GROUP_DISK_LIMITS.maxPageSize`），而实测账号
+   * 有 108 个空间。只读第一页会让第 51 个之后的空间永远选不到，正好复现这个功能要修的
+   * 缺口。每页请求体仍然是 `groupDiskSpaceListBody` 生成的实测形状。
+   *
+   * 为什么只返回白名单字段：上游条目带 `createdByUsn` 等与选择无关的信息；把原始条目
+   * 交给浏览器既无必要，也把"谁创建了这个空间"这种无关身份带出了 Host。
+   */
+  const listGroupDisks = async (providerValue) => {
+    const providerId = providerIdOf(providerValue);
+    await service._internals.ready;
+    // 与其它方法同一道前置校验：账号没就绪时先具名失败，而不是发一个注定被拒的请求。
+    await currentAccount(providerId);
+    // 传输层挂在 `_internals` 上（`createEcpanCloudService` 的门面把它从消费者表面
+    // 移走了），与管理层的其它内部依赖同一来源。
+    const operation = service._internals.transport.fn('groupDisk.list');
+    const pageSize = GROUP_DISK_LIMITS.maxPageSize;
+    const spaces = new Map();
+    for (let page = 1; page <= GROUP_DISK_LIMITS.maxPage; page += 1) {
+      const payload = spaceListPayload(await operation({
+        providerId,
+        body: groupDiskSpaceListBody({ page, pageSize }),
+      }));
+      for (const raw of payload.resultList) {
+        const space = publicGroupDiskSpace(raw);
+        // 同一个空间在两页里各出现一次时保留第一条：后一条的重名不能让列表跳位。
+        if (space && !spaces.has(space.spaceId)) spaces.set(space.spaceId, space);
+      }
+      if (spaces.size >= SPACE_PICKER_LIMIT) break;
+      const pageCount = Number.isSafeInteger(payload.pageCount) ? payload.pageCount : null;
+      const exhausted = payload.resultList.length === 0
+        || (pageCount === null ? payload.resultList.length < pageSize : page >= pageCount);
+      if (exhausted) break;
+    }
+    return Object.freeze([...spaces.values()]
+      .sort(compareGroupDiskSpaces)
+      .slice(0, SPACE_PICKER_LIMIT));
+  };
+
   return Object.freeze({
     status() {
       const status = service.status();
@@ -316,5 +421,6 @@ export function createEcpanCloudManagement(service) {
 
     groupsSearch: searchGroups,
     groupsResolve: resolveGroups,
+    groupDisksList: listGroupDisks,
   });
 }

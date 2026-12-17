@@ -8,6 +8,7 @@ import { CloudAuditLog } from '../src/cloud/audit.mjs';
 import { CloudConfigStore } from '../src/cloud/config.mjs';
 import { CloudConnection } from '../src/cloud/connection.mjs';
 import { CloudGrantStore } from '../src/cloud/grants.mjs';
+import { groupDiskSpaceListBody } from '../src/cloud/group-disk-lister.mjs';
 import { createEcpanCloudManagement } from '../src/cloud/management.mjs';
 import { createEcpanCloudService } from '../src/cloud/service.mjs';
 import { TransportRegistry } from '../src/cloud/transport.mjs';
@@ -33,7 +34,11 @@ function draft(overrides = {}) {
   };
 }
 
-async function fixture(t, { client = createFakeClient({ bots: [bot()] }), prefix = 'management-' } = {}) {
+async function fixture(t, {
+  client = createFakeClient({ bots: [bot()] }),
+  prefix = 'management-',
+  transport = new TransportRegistry(() => createFakeTransport()),
+} = {}) {
   const dir = await tempDir(prefix);
   const epochStore = new AccountEpochStore({ dataDir: dir });
   const configStore = new CloudConfigStore({ dataDir: dir });
@@ -43,7 +48,7 @@ async function fixture(t, { client = createFakeClient({ bots: [bot()] }), prefix
   const connection = new CloudConnection({ client, epochStore });
   const service = createEcpanCloudService({
     connection, configStore, grantStore, auditLog,
-    transport: new TransportRegistry(() => createFakeTransport()),
+    transport,
     logger: { warn() {}, info() {} },
   });
   const management = createEcpanCloudManagement(service);
@@ -294,6 +299,85 @@ test('群搜索响应形状非法时具名失败，不伪造 hasMore=false 的�
   const { management } = await fixture(t, { client, prefix: 'management-group-invalid-' });
   await assert.rejects(() => management.groupsSearch('bot-1', '研发'),
     (error) => error.code === 'UPSTREAM_REJECTED' && error.reason === 'invalid-directory-response');
+});
+
+/**
+ * 面板「按名字选云盘群组空间」的数据源。
+ *
+ * 这一条要钉住的是三件在真实使用里会出事的事：
+ * 1. 请求体必须是 `groupDiskSpaceListBody` 生成的实测形状（自己拼字段就是重演 P0 的
+ *    `errors.findParentFolderNotExisted`）；
+ * 2. 返回的只能是 `{spaceId, name}`——上游条目的 `createdByUsn` 与其它字段一律不出 Host；
+ * 3. 一页只有 50 条而实测账号有 108 个空间，所以必须翻页，否则第 51 个之后永远选不到。
+ */
+test('groupDisksList 逐页枚举空间列表，只返回去重排序后的 {spaceId,name}', async (t) => {
+  const requests = [];
+  const pages = {
+    1: {
+      code: 'S_OK',
+      var: {
+        pageCount: 2,
+        recordCount: 6,
+        resultList: [
+          { groupId: 750782, groupName: 'Beta 空间', createdByUsn: 10054994, groupToken: 'not-public' },
+          { groupId: '750780', groupName: 'Alpha 空间', createdByUsn: 10054994 },
+          // 非法条目：非数字 id、空名称、非对象。一条脏行不能让整个选择列表变成错误。
+          { groupId: 'g123', groupName: 'IM 群 id 不是这里' },
+          { groupId: 750783, groupName: '   ' },
+          null,
+          // 同一空间重复出现：保留第一条，列表里只出现一次。
+          { groupId: 750780, groupName: 'Alpha 空间（重名）' },
+        ],
+      },
+    },
+    2: {
+      code: 'S_OK',
+      var: { pageCount: 2, recordCount: 6, resultList: [{ groupId: 750781, groupName: 'Gamma 空间' }] },
+    },
+  };
+  const transport = new TransportRegistry(() => ({
+    groupDisk: {
+      list: async (input) => {
+        requests.push(input);
+        return pages[input.body.reqPage];
+      },
+    },
+  }));
+  const { management } = await fixture(t, { transport, prefix: 'management-spaces-' });
+
+  const spaces = await management.groupDisksList('bot-1');
+  assert.deepEqual(spaces, [
+    { spaceId: '750780', name: 'Alpha 空间' },
+    { spaceId: '750782', name: 'Beta 空间' },
+    { spaceId: '750781', name: 'Gamma 空间' },
+  ]);
+  // 白名单字段：原始条目的 createdByUsn / groupToken 不得出现在返回值里。
+  for (const space of spaces) assert.deepEqual(Object.keys(space), ['spaceId', 'name']);
+  assert.equal(JSON.stringify(spaces).includes('createdByUsn'), false);
+  assert.equal(JSON.stringify(spaces).includes('not-public'), false);
+
+  // 请求体是实测形状，且第一页就是 brief 要求的 page 1 / pageSize 50。
+  assert.equal(requests.length, 2, '108 个空间需要翻页；只读第一页会丢掉第 51 个之后的空间');
+  assert.deepEqual(requests[0], {
+    providerId: 'bot-1',
+    body: groupDiskSpaceListBody({ page: 1, pageSize: 50 }),
+  });
+  assert.deepEqual(requests[1].body, groupDiskSpaceListBody({ page: 2, pageSize: 50 }));
+});
+
+test('groupDisksList 在上游非 S_OK 时具名失败，不返回空选择列表', async (t) => {
+  const transport = new TransportRegistry(() => ({
+    groupDisk: { list: async () => ({ code: 'errors.findParentFolderNotExisted', var: null }) },
+  }));
+  const { management } = await fixture(t, { transport, prefix: 'management-spaces-reject-' });
+  await assert.rejects(() => management.groupDisksList('bot-1'),
+    (error) => error.code === 'UPSTREAM_REJECTED' && error.reason === 'errors.findParentFolderNotExisted');
+});
+
+test('groupDisksList 在没有 groupDisk 传输时具名失败，不伪造空列表', async (t) => {
+  const { management } = await fixture(t, { prefix: 'management-spaces-missing-' });
+  await assert.rejects(() => management.groupDisksList('bot-1'),
+    (error) => error.code === 'ecpan-cloud-transport-unavailable' && error.reason === 'transport-method-missing');
 });
 
 test('损坏的 Grant 存储在 settingsGet 具名失败，不能显示为空列表', async (t) => {

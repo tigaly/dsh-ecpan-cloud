@@ -78,6 +78,15 @@ const GROUP = () => z.object({
   label: z.string(), base: z.string(), deptName: z.string().nullable(),
 });
 const GROUP_SEARCH = () => z.object({ items: z.array(GROUP()), hasMore: z.boolean() });
+// 云盘群组空间（`diskType=2`）的**选择用**投影：只有 `spaceId`（上游 `groupId`）与
+// `name`（上游 `groupName`）。Host 在 `management.mjs` 里就把条目收敛到这两个字段，
+// 所以这里绝不能再放宽成 `.passthrough()`——那会把 `createdByUsn` 之类的无关身份
+// 放行到浏览器。`spaceId` 必须是 1–32 位纯数字，与 `grant` 里 `group-disk.groupId`
+// 是同一条规则：带 `g` 前缀的是 IM 群，不属于这个命名空间。
+const GROUP_DISK_SPACE = () => z.object({
+  spaceId: z.string().regex(/^[0-9]{1,32}$/u),
+  name: z.string().min(1),
+});
 const CONFIRM_RESULT = () => z.object({
   grant: GRANT(),
   providerMapping: z.object({ from: z.string(), to: z.string() }).nullable(),
@@ -216,6 +225,11 @@ const methods = {
       parameter('providerId', '当前 provider 标识。', PROVIDER),
       parameter('groupIds', '最多 60 个精确群 ID。', () => z.array(z.string()).max(60)),
     ], result: () => z.array(GROUP()),
+  },
+  groupDisksList: {
+    description: '列出当前账号可见的云盘群组空间（名称 + 数字 id），供面板按名字选择授权。',
+    parameters: [parameter('providerId', '当前 provider 标识。', PROVIDER)],
+    result: () => z.array(GROUP_DISK_SPACE()),
   },
 };
 

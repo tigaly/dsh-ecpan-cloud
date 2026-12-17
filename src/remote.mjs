@@ -19,6 +19,9 @@ export const ECPAN_CLOUD_REMOTE_METHODS = Object.freeze([
   'grantsConfirm',
   'groupsSearch',
   'groupsResolve',
+  // 面板需要「按名字选云盘群组空间」：该空间没有名称搜索接口，只能由 Host 枚举后
+  // 收敛成 { spaceId, name }。见 `cloud/management.mjs` 的 `listGroupDisks`。
+  'groupDisksList',
 ]);
 
 function marker() {
@@ -284,6 +287,7 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
     }
     groupsSearch(providerId, keyword) { return this.invoke(() => this.management.groupsSearch(providerId, keyword)); }
     groupsResolve(providerId, groupIds) { return this.invoke(() => this.management.groupsResolve(providerId, groupIds)); }
+    groupDisksList(providerId) { return this.invoke(() => this.management.groupDisksList(providerId)); }
   }
 
   Object.defineProperty(EcpanCloudController.prototype, REMOTE_METHOD_DESCRIPTOR, {

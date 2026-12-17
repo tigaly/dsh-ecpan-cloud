@@ -294,6 +294,35 @@ test('开启总开关必须先确认，确认后才发送 settingsSet', async (t
   assert.match(JSON.stringify(tree.toJSON()), /云内容与授权群设置已保存/u);
 });
 
+test('云盘群组空间白名单：手输数字 id 进 groupDisks，g 前缀被拒，IM 群列表保持独立', async (t) => {
+  // 这条覆盖一个真实缺口：面板曾经能在 Grant 里选 group-disk 资源，却没有任何地方授权那个
+  // 空间，于是 evaluateCloudAccess 永远答 GROUP_NOT_AUTHORIZED；客户端 normalizer 也不认识
+  // groupDisks，面板一保存就把手改的授权抹掉。两者叠加等于"Grant 建得再对也读不到一个字"。
+  const { remote, calls } = fakeRemote({
+    config: baseConfig({
+      enabled: true,
+      domains: { drive: false, groups: false, collaboration: false, knowledge: true },
+    }),
+  });
+  const tree = await render(t, panel(remote));
+
+  assert.equal(byTestId(tree, 'group-disks-empty').length, 1, '默认是空列表，且要说明留空=不授权任何空间');
+  // `g750780` 是 IM 群 id 的写法：同一个数字在这条线上不是云盘空间，必须被拒而不是归一。
+  await act(() => one(tree, 'group-disk-input').props.onChange({ target: { value: 'g750780' } }));
+  await act(() => one(tree, 'group-disk-add').props.onClick());
+  assert.equal(byTestId(tree, 'group-disk-remove-750780').length, 0, 'g 前缀不得被接受');
+
+  await act(() => one(tree, 'group-disk-input').props.onChange({ target: { value: ' 750780 ' } }));
+  await act(() => one(tree, 'group-disk-add').props.onClick());
+  assert.equal(one(tree, 'group-disk-remove-750780').props['aria-label'], '移除空间 750780');
+
+  await act(() => one(tree, 'config-form').props.onSubmit({ preventDefault() {} }));
+  const saved = calls.find((call) => call[0] === 'settingsSet');
+  assert.deepEqual(saved[2].groupDisks, { authorizedSpaceIds: ['750780'] },
+    '空间授权必须真的提交上去，否则 Grant 永远过不了 GROUP_NOT_AUTHORIZED');
+  assert.deepEqual(saved[2].groups, { authorizedGroupIds: [] }, 'IM 群白名单与空间白名单互不影响');
+});
+
 test('授权群输入即搜、结果添加、名称解析与移除，不再渲染搜索/添加按钮组', async (t) => {
   const { remote, calls } = fakeRemote();
   const tree = await render(t, panel(remote));

@@ -55,6 +55,25 @@ export function normalizeEcpanGroupId(value) {
   return normalizeCloudIdentifier(normalized.startsWith('g') ? normalized.slice(1) : normalized);
 }
 
+/**
+ * 云盘「群组空间」id，**不剥 `g` 前缀**。
+ *
+ * 这是与 IM 群 id 完全不同的命名空间：`cloud/config.mjs` 的 group-disk 分支只读
+ * `groupDisks.authorizedSpaceIds`，并明确不读 `groups.authorizedGroupIds`，理由写在
+ * 那里——两个命名空间的 id 都是数字，共用一个列表或做任何前缀归一，就等于让一个 IM 群
+ * 的数字碰巧授权了一个云盘空间。所以这里只接受纯数字，`g123` 视为非法而不是归一成 123。
+ */
+export function normalizeEcpanSpaceId(value) {
+  const normalized = Number.isSafeInteger(value) ? String(value)
+    : typeof value === 'string' ? value.trim() : '';
+  if (!/^[0-9]{1,32}$/u.test(normalized)) {
+    const error = new Error('group space id');
+    error.code = 'INVALID_IDENTIFIER';
+    throw error;
+  }
+  return normalized;
+}
+
 export function normalizeCloudConfig(value = {}, providerId = '') {
   const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
   const domains = Object.fromEntries(DOMAIN_IDS.map((id) => [id, source.domains?.[id] === true]));
@@ -69,12 +88,27 @@ export function normalizeCloudConfig(value = {}, providerId = '') {
       // it is not allowed to disable the whole management panel.
     }
   }
+  // 云盘群组空间的白名单单独一条：面板以前只有 IM 群的编辑控件，于是能在面板里建
+  // group-disk Grant、却没有任何地方授权那个空间，`evaluateCloudAccess` 永远答
+  // GROUP_NOT_AUTHORIZED —— Grant 建得再对也读不到一个字。更糟的是这个字段被面板保存
+  // 时整条丢掉（客户端 normalizer 不认识它），手改 config.json 也会被下一次保存抹平。
+  const authorizedSpaceIds = [];
+  const spaceInput = Array.isArray(source.groupDisks?.authorizedSpaceIds) ? source.groupDisks.authorizedSpaceIds : [];
+  for (const candidate of spaceInput) {
+    try {
+      const id = normalizeEcpanSpaceId(candidate);
+      if (!authorizedSpaceIds.includes(id)) authorizedSpaceIds.push(id);
+    } catch {
+      // 与上面同一条原则：坏行不拖垮整个面板，Host 侧写入时会重新校验。
+    }
+  }
   return {
     ...(providerId || source.providerId ? { providerId: providerId || source.providerId } : {}),
     enabled: source.enabled === true,
     domains,
     personal: { mode: 'directOnly' },
     groups: { authorizedGroupIds },
+    groupDisks: { authorizedSpaceIds },
   };
 }
 

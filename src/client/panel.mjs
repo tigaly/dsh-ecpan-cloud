@@ -14,6 +14,7 @@ import {
   normalizeCloudConfig,
   normalizeCloudSnapshot,
   normalizeEcpanGroupId,
+  normalizeEcpanSpaceId,
   resourceKindLabel,
   scopeLabel,
   unwrapRemote,
@@ -376,6 +377,67 @@ function ResourceEditor({ resource, index, disabled, onChange, onRemove, removeD
           : h('div', { className: 'ecpan-cloud__resource-fields' },
             input('targetId', 'targetId', 'targetIdPlaceholder', `grant-resource-${index}-target`),
             h('p', { className: 'ecpan-cloud__help' }, t('targetHelp'))));
+}
+
+/**
+ * 云盘「群组空间」id 白名单编辑。
+ *
+ * 为什么手填而不是像 IM 群那样搜索选择：`groupsSearch` 走的是 IM 通道，返回的是 IM 群；
+ * 云盘群组空间是**另一个命名空间**（`cloud/config.mjs` 的 group-disk 分支明确不读
+ * `groups.authorizedGroupIds`）。拿 IM 的搜索结果去填这里就是直接串数据，所以这里只收
+ * 手输的纯数字 id，`g123` 会被 `normalizeEcpanSpaceId` 拒掉。
+ *
+ * 这个控件本身就是补的缺口：面板此前能在 Grant 里选 `group-disk` 资源，却没有任何地方
+ * 授权那个空间，于是 `evaluateCloudAccess` 永远答 `GROUP_NOT_AUTHORIZED`——Grant 可以
+ * 建得完全正确，一个字节也读不到。
+ */
+function SpaceIdList({ value, onChange, disabled, t }) {
+  const [draft, setDraft] = useState('');
+  const [note, setNote] = useState(null);
+  const inputId = useId();
+
+  const add = () => {
+    let id;
+    try {
+      id = normalizeEcpanSpaceId(draft);
+    } catch {
+      setNote({ tone: 'error', message: t('groupDisksInvalid') });
+      return;
+    }
+    if (value.includes(id)) {
+      setNote({ tone: 'warning', message: t('groupDisksDuplicate') });
+      return;
+    }
+    onChange([...value, id]);
+    setDraft('');
+    setNote(null);
+  };
+
+  return h('div', null,
+    h('div', { className: 'ecpan-cloud__chips', 'aria-label': t('groupDisksTitle'), 'data-testid': 'group-disks' },
+      value.length === 0
+        ? h('span', { className: 'ecpan-cloud__help', 'data-testid': 'group-disks-empty' }, t('groupDisksEmpty'))
+        : value.map((id) => h('span', { className: 'ecpan-cloud__chip', key: id, title: id },
+          h('span', null, h('code', null, id)),
+          h('button', {
+            type: 'button', disabled, onClick: () => onChange(value.filter((candidate) => candidate !== id)),
+            'aria-label': t('removeSpace', { id }), 'data-testid': `group-disk-remove-${id}`,
+          }, '×')))),
+    h('div', { className: 'ecpan-cloud__search' },
+      h('label', { className: 'ecpan-cloud__label', htmlFor: inputId }, t('groupDisksInputLabel')),
+      h('input', {
+        id: inputId, className: 'ecpan-cloud__input', value: draft, disabled, maxLength: 32,
+        inputMode: 'numeric', autoComplete: 'off', spellCheck: false,
+        placeholder: t('groupDisksPlaceholder'), 'data-testid': 'group-disk-input',
+        onChange: (event) => { setDraft(event.target.value); setNote(null); },
+        onKeyDown: (event) => {
+          if (event.key !== 'Enter') return;
+          event.preventDefault();
+          add();
+        },
+      }),
+      h(Button, { onClick: add, disabled, 'data-testid': 'group-disk-add' }, t('groupDisksAdd'))),
+    note ? h('p', { className: 'ecpan-cloud__help', 'data-tone': note.tone, role: note.tone === 'error' ? 'alert' : undefined }, note.message) : null);
 }
 
 function GrantEditor({ mode, grant, busy, writeDisabled, onCancel, onSave, onRefresh, t }) {
@@ -821,6 +883,14 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
         value: configDraft.groups.authorizedGroupIds, disabled: writeDisabled, search: searchGroups, resolve: resolveGroups, t,
         onChange: (authorizedGroupIds) => updateConfig({ groups: { authorizedGroupIds } }),
       })),
+      // 云盘群组空间是独立命名空间，必须单独授权；只建 Grant 不够（见 `SpaceIdList` 注释）。
+      h('section', null,
+        h('h5', { className: 'ecpan-cloud__label' }, t('groupDisksTitle')),
+        h('p', { className: 'ecpan-cloud__help' }, t('groupDisksHelp')),
+        h(SpaceIdList, {
+          value: configDraft.groupDisks.authorizedSpaceIds, disabled: writeDisabled, t,
+          onChange: (authorizedSpaceIds) => updateConfig({ groupDisks: { authorizedSpaceIds } }),
+        })),
       h('p', { className: anyDomainEnabled ? 'ecpan-cloud__message' : 'ecpan-cloud__help', 'data-tone': anyDomainEnabled ? 'warning' : undefined, role: 'note' },
         t(anyDomainEnabled ? 'expandWarning' : 'allOff')),
       confirmConfig ? h('div', { className: 'ecpan-cloud__confirm', role: 'alert', 'data-testid': 'config-confirm' },

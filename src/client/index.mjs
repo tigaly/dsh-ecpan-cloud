@@ -4,6 +4,7 @@ import { en, NS, zh } from './locales.mjs';
 import { TYPERT_REMOTE } from './remote-contribution.mjs';
 import { createKbToggle } from './kb-toggle.mjs';
 import { createKbCardViews } from './kb-card.mjs';
+import { registerEcpanSpacePage } from './space-page.mjs';
 
 export const inject = ['remote', 'slots', 'locale'];
 export const BUNDLE = '@tigaly/dsh-ecpan-cloud';
@@ -338,13 +339,53 @@ export function registerKbSurfaces(ctx, {
   };
 }
 
-function registerPanel(scope, remote, mounted) {
-  return scope.slots.inject('plugins.bundle.config', () => scope.slots.register({
+/**
+ * Whether this Context is a real Client one — one that can be asked about a
+ * service before the plugin providing it starts (`ctx.get`).
+ *
+ * The Cloud Space navigation entry needs `layout`: it registers into `main` and
+ * `sidebar.panellist`, both declared by that plugin. This package cannot list
+ * `layout` in the module's own `inject` (a headless Client would then never start
+ * at all), so the entry is registered from inside `ctx.inject(['layout'], …)` —
+ * the shape the shipped `dsh-workbench` entry uses. That call is only meaningful
+ * on a Context: a bare object can neither be asked about the service nor own the
+ * fiber, and its slots must not be touched, because the detail-page panel is the
+ * part that does not need `layout` and must survive.
+ */
+function canAwaitLayout(ctx) {
+  return ctx !== null && typeof ctx === 'object'
+    && typeof ctx.get === 'function'
+    && typeof ctx.inject === 'function';
+}
+
+/**
+ * Register the detail-page panel and the navigation entry, and return one
+ * disposer covering both.
+ *
+ * The panel is registered on `panelScope` — the Context that already resolved
+ * `remote.ecpanCloud`, so the registration lives and dies with that injection —
+ * while the entry is registered on `entryCtx`, the plugin's own Context: the row
+ * exists whether or not the cloud Remote mounted, and it never depends on the
+ * nested service.
+ *
+ * The entry is additive and its failure is refused at `info`: this Client's slot
+ * contract not being the one it expects costs a sidebar row, never the panel.
+ */
+function registerManagementSurfaces(panelScope, entryCtx, remote, mounted) {
+  const disposers = [panelScope.slots.inject('plugins.bundle.config', () => panelScope.slots.register({
     name: 'plugins.bundle.config',
     key: BUNDLE,
     locale: NS,
     inject: () => ({ remote, mounted }),
-  }, EcpanCloudPanel));
+  }, EcpanCloudPanel))];
+  if (canAwaitLayout(entryCtx)) {
+    try {
+      disposers.push(registerEcpanSpacePage(entryCtx, { remote, mounted }));
+    } catch (error) {
+      entryCtx.logger?.info?.('[ecpan-cloud] the Cloud Space navigation entry is unavailable in this Client', error);
+    }
+  }
+  return () => releaseCells(disposers);
 }
 
 /** Register the management panel without making a missing Remote fatal. */
@@ -378,7 +419,8 @@ export async function apply(ctx) {
     await ctx.inject(['remote.ecpanCloud', 'slots'], (scoped) => {
       const cloud = scoped.get('remote.ecpanCloud');
       if (!cloud || typeof cloud !== 'object') return;
-      registerPanel(scoped, { ecpanCloud: cloud }, true);
+      const dispose = registerManagementSurfaces(scoped, ctx, { ecpanCloud: cloud }, true);
+      ctx.effect(() => dispose, 'ecpan-cloud-ui: management surfaces');
       registered = true;
     });
     if (registered) return;
@@ -386,7 +428,8 @@ export async function apply(ctx) {
     ctx.logger?.warn?.('[ecpan-cloud] Remote mount failed; the panel will show an unavailable notice', error);
   }
 
-  registerPanel(ctx, {}, false);
+  const dispose = registerManagementSurfaces(ctx, ctx, {}, false);
+  ctx.effect(() => dispose, 'ecpan-cloud-ui: management surfaces');
 }
 
 export { EcpanCloudPanel } from './panel.mjs';

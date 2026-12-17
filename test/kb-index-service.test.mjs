@@ -485,7 +485,7 @@ test('Host：installKbTools 的 readIndex 接到本服务后，kb_search 返回�
 // Case 8: the explicit crawl entry point — the only path that spends requests.
 // ---------------------------------------------------------------------------
 
-test('显式爬取入口 ingestKnowledgeRootOnce：走 Grant 的 groupDisk.list + knowledge.read，写入后能查到正文', async (t) => {
+test('显式爬取入口 ingestKnowledgeRootOnce：走 Grant 的 groupDisk.list + knowledge.read，写入后能查到正文；文档的每种 root 拼写都落到同一个 Grant', async (t) => {
   const dataDir = await tempDataDir('crawl-');
   const artifactOne = join(dataDir, '工艺卡.txt');
   const artifactTwo = join(dataDir, '交接记录.md');
@@ -585,6 +585,33 @@ test('显式爬取入口 ingestKnowledgeRootOnce：走 Grant 的 groupDisk.list 
   assert.equal(hits.length, 1);
   assert.equal(hits[0].documentId, '8002');
   assert.match(hits[0].excerpt, /低温泵/u);
+
+  // Every documented spelling — full root id, bare numeric group id (text and number),
+  // `{ groupId }`, `{ rootId }`, and a Grant root — has to resolve to the same Grant
+  // root and therefore the same index file: a resumed run downloads nothing and still
+  // reports both documents.
+  const spellings = [
+    ROOT_ID,
+    GROUP,
+    Number(GROUP),
+    { groupId: GROUP },
+    { rootId: ROOT_ID },
+    { rootId: ROOT_ID, resource: { kind: 'group-disk', groupId: GROUP } },
+  ];
+  for (const spelling of spellings) {
+    const again = await ingestKnowledgeRootOnce({
+      service,
+      root: spelling,
+      dataDir,
+      config: { citationDownloadHosts: ['example.invalid'] },
+      now: () => CLOCK,
+    });
+    const label = JSON.stringify(spelling);
+    assert.equal(again.documents, 2, `root 拼写 ${label} 必须解析到同一个空间`);
+    assert.deepEqual(again.skipped, { unsupported: 0, tooLarge: 0, unchanged: 2 }, `root 拼写 ${label} 必须命中同一个索引`);
+    assert.deepEqual(again.failures, [], `root 拼写 ${label} 不得产生失败`);
+  }
+  assert.equal(calls.read.length, 2, '所有拼写指向同一个索引：续跑不再下载任何文件');
 
   // A root no Grant covers is a named refusal, not an empty crawl.
   await assert.rejects(

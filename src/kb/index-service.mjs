@@ -45,9 +45,13 @@
  * vouch for, so each indexed document keeps a bounded preview (first
  * {@link KB_INDEX_SERVICE_LIMITS.excerptSourceChars} characters, flattened to one
  * line) in a subtitle file beside the index, keyed by `documentId`. On search the
- * best 200-character window around the query is cut from it. The preview is a
- * *decoration*: a store that cannot be read narrows nothing, it only leaves
- * `excerpt` out, and a write failure there never fails an index write.
+ * best 200-character window around the query is cut from it — and **only** from it:
+ * a term that sits deeper than the preview in a long document yields the head of the
+ * preview, which is still a true snapshot of a document that matched (widening the
+ * preview to find it would mean re-reading a document on every query, which is the
+ * cost this whole subsystem exists to avoid). The preview is a *decoration*: a store
+ * that cannot be read narrows nothing, it only leaves `excerpt` out, and a write
+ * failure there never fails an index write.
  *
  * Deliberately separate from `index-store.mjs`: that file owns the searchable
  * corpus and its schema, and a preview column would have made every future index
@@ -603,7 +607,9 @@ export async function openKnowledgeIndexForRoot({
    *
    * Hits carry exactly what `createKbSearch` needs to accept one: `documentId`,
    * `title`, `path`, `score`, `excerpt`, plus the address (`rootId`, `groupId`,
-   * `kind`) its scope filter re-checks. `KB_INDEX_UNAVAILABLE` when the space has
+   * `kind`) its scope filter re-checks. `excerpt` is the 200-character window around
+   * the query *within the stored preview* (see the module note: a match deeper than
+   * the preview falls back to its head). `KB_INDEX_UNAVAILABLE` when the space has
    * never been indexed — never `[]`, which would claim "the corpus says no".
    *
    * @param {{query: string, limit?: number, rootIds?: string[], mode?: 'all'|'any'}} input

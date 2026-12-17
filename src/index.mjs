@@ -1112,7 +1112,8 @@ export function installKbTools({
  * The Grant root an explicit crawl may run under.
  *
  * Authorization is the Grant's, never the argument's: a caller may name a root id
- * or a group id, and the crawl uses the matching **Grant root** — so a directory-
+ * (`group-disk-<groupId>[-<dirId>]`), a bare group id (`750780`), or an object
+ * carrying either, and the crawl uses the matching **Grant root** — so a directory-
  * scoped Grant stays directory-scoped no matter what the caller typed. A root no
  * enabled Grant covers is `KB_INGEST_ROOT_NOT_GRANTED`; nothing is guessed from the
  * signed-in account.
@@ -1125,9 +1126,9 @@ function grantedRootFor(service, root, module) {
   }
   const bare = typeof root === 'string' || typeof root === 'number';
   const text = bare ? String(root) : '';
-  const bareGroup = bare && /^[0-9]{1,32}$/u.test(text) ? text : undefined;
   // A bare string may be either spelling: a numeric group id, or a full root id
-  // (`group-disk-<groupId>[-<dirId>]`). Only the second one is a stated root.
+  // (`group-disk-<groupId>[-<dirId>]`). The first is a group, the second a stated root.
+  const bareGroup = bare && /^[0-9]{1,32}$/u.test(text) ? text : undefined;
   const statedRootId = bare
     ? (bareGroup === undefined ? (text === '' ? undefined : text) : undefined)
     : (isObjectLike(root) ? kbIdOf(root.rootId) : undefined);
@@ -1135,7 +1136,11 @@ function grantedRootFor(service, root, module) {
     ? (kbIdOf(root.resource?.groupId) ?? kbIdOf(root.groupId) ?? (typeof root.resource?.id === 'string' ? kbIdOf(root.resource.id) : undefined))
     : undefined;
   const fromRootId = typeof statedRootId === 'string' ? /^group-disk-([0-9]{1,32})(?:-|$)/u.exec(statedRootId)?.[1] : undefined;
-  const wantedGroup = statedGroupId ?? fromRootId;
+  // Every documented spelling has to reach `wantedGroup`: an object's groupId, a group
+  // parsed out of a full root id, and the bare numeric group id itself. Missing the
+  // third one made `{ root: '750780' }` answer KB_INGEST_ROOT_NOT_GRANTED while the
+  // equivalent `{ root: { groupId: '750780' } }` was accepted.
+  const wantedGroup = statedGroupId ?? fromRootId ?? bareGroup;
 
   for (const grant of knowledgeGrantsOf(service)) {
     for (const entry of knowledgeRootsFromGrant(grant)) {

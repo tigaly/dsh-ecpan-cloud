@@ -480,7 +480,31 @@ export function createKbToolGate({ readEnabled, registries } = {}) {
   const entries = new Map();
 
   function toolsFor(agent) {
-    const tools = agent?.ctx?.tools ?? fallbackTools;
+    /**
+     * The Agent's scoped registry, injected **or** looked up.
+     *
+     * This package declares no `inject`, so `agent.ctx.tools` is not a readable
+     * property in a real Host; a gate that only read the property threw, was caught
+     * by the caller's warn path, and left every knowledge tool visible while the
+     * switch was closed. The tool bodies still refuse (`KB_DISABLED`), so nothing
+     * leaked — but "the tool disappears when you turn the knowledge base off" is the
+     * behaviour this layer exists for, and it has to survive the real context shape.
+     */
+    let tools;
+    try {
+      tools = agent?.ctx?.tools;
+    } catch {
+      tools = undefined;
+    }
+    if (!isObjectLike(tools)) {
+      try {
+        const looked = typeof agent?.ctx?.get === 'function' ? agent.ctx.get('tools') : undefined;
+        if (isObjectLike(looked)) tools = looked;
+      } catch {
+        tools = undefined;
+      }
+    }
+    tools ??= fallbackTools;
     if (!tools || typeof tools.restrict !== 'function' || typeof tools.guard !== 'function') {
       throw new TypeError('createKbToolGate needs an Agent whose ctx.tools provides restrict() and guard()');
     }

@@ -337,6 +337,10 @@ async function confirmDurability({ session, seq, flush }) {
  *
  * @param {object} options
  * @param {object} options.ctx - the host context providing `commands` (and `on`).
+ * @param {object} [options.commands] - the command registry, when the caller already
+ *   resolved it. A Host whose plugin declares no `inject` cannot read `ctx.commands`
+ *   as a property; the caller resolves it (`ctx.get('commands')`) and hands it over,
+ *   which is the difference between `/kb on` being a command and not existing.
  * @param {{ stateOf: (session: object) => object }} options.projectionHandle - the registered unit.
  * @param {(session: object) => Promise<boolean>} [options.flush] - `ctx.sessions.flush`.
  * @param {(invocation: object) => Promise<{kind: 'success'|'error', text: string}>} [options.index]
@@ -344,8 +348,32 @@ async function confirmDurability({ session, seq, flush }) {
  *   says so instead of pretending to have indexed anything.
  * @returns {Promise<{ dispose: () => void }>} one disposer for both registrations.
  */
-export async function installKbCommand({ ctx, projectionHandle, flush, index } = {}) {
-  if (!ctx || typeof ctx.commands?.register !== 'function') {
+export async function installKbCommand({ ctx, commands: givenCommands, projectionHandle, flush, index } = {}) {
+  if (!ctx) {
+    throw new TypeError('installKbCommand requires a Cordis-like context with commands.register()');
+  }
+  /**
+   * The command registry: the caller's explicit one first, then the property, then
+   * the service lookup. The last one is not a nicety — with `inject = []` the
+   * property is absent in a real Host, so relying on it made `/kb` a command that
+   * existed only in tests.
+   */
+  const commands = (() => {
+    if (givenCommands && typeof givenCommands.register === 'function') return givenCommands;
+    try {
+      const direct = ctx.commands;
+      if (direct && typeof direct.register === 'function') return direct;
+    } catch {
+      // Uninjected: fall through to the lookup.
+    }
+    try {
+      const looked = typeof ctx.get === 'function' ? ctx.get('commands') : undefined;
+      return looked && typeof looked.register === 'function' ? looked : null;
+    } catch {
+      return null;
+    }
+  })();
+  if (commands === null) {
     throw new TypeError('installKbCommand requires a Cordis-like context with commands.register()');
   }
   if (!projectionHandle || typeof projectionHandle.stateOf !== 'function') {
@@ -417,7 +445,7 @@ export async function installKbCommand({ ctx, projectionHandle, flush, index } =
     return { kind: 'error', text: KB_USAGE };
   };
 
-  const disposeCommand = ctx.commands.register(Object.freeze({
+  const disposeCommand = commands.register(Object.freeze({
     name: KB_COMMAND_NAME,
     definitionId: 'ecpan-cloud.kb',
     description: '开关本会话的知识库检索，或显式建立/推进本地正文索引（/kb on | /kb off | /kb index [根]）',

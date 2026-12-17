@@ -80,7 +80,7 @@ function createFakeAgentTools() {
  * A Cordis-like context: tool registry, agent registry, Session projection, an
  * event table and a logger, which is exactly the surface the install touches.
  */
-function createFakeHost({ enabled = false, agents = [] } = {}) {
+function createFakeHost({ enabled = false, agents = [], lookupOnly = false } = {}) {
   const services = new Map();
   const listeners = new Map();
   const effects = [];
@@ -146,6 +146,20 @@ function createFakeHost({ enabled = false, agents = [] } = {}) {
     },
     listenerCount(eventName) { return (listeners.get(eventName) ?? []).length; },
   };
+  /**
+   * `lookupOnly` reproduces the real Host: this plugin declares `inject = []`, so
+   * `ctx.tools` / `ctx.commands` are **not readable properties** — the services are
+   * reachable only through `ctx.get(name)`. Without this mode every wiring test was
+   * green against a double that exposed them directly, which is how the knowledge
+   * tools and the `/kb` command came to be missing in production while `npm test`
+   * stayed green.
+   */
+  if (lookupOnly) {
+    services.set('tools', tools);
+    services.set('commands', commands);
+    delete ctx.tools;
+    delete ctx.commands;
+  }
   return ctx;
 }
 
@@ -260,6 +274,31 @@ test('R12: both tools are really registered, and the install disposer removes th
   // The parser version repeated in this module must be the one the index layer
   // really uses, or a minted citation would name a parser nobody ran.
   assert.equal(KB_CITATION_PARSER_VERSION, KB_PARSER_VERSION);
+});
+
+test('R12b: a Host that exposes no `ctx.tools`/`ctx.commands` property still registers both', async () => {
+  // The production shape, not a convenience double: services are reachable only
+  // through `ctx.get`. Before the resolver existed this install answered
+  // `tools-unavailable` (no `kb_search` / `kb_read` schema for the model at all) and
+  // threw on `ctx.commands.register` (so `/kb on` was never a command).
+  const dataDir = await tempDir('host-wiring-lookup-');
+  const ctx = createFakeHost({ enabled: false, lookupOnly: true });
+  assert.equal(ctx.tools, undefined, 'the double must really hide the property');
+  assert.equal(ctx.commands, undefined, 'the double must really hide the property');
+
+  const installed = await installEcpanCloud(ctx, {
+    config: { dataDir, citationSecret: SECRET },
+    remote: false,
+  });
+
+  assert.equal(installed.kbTools.registered, true, 'the tool registry must be found through ctx.get');
+  const registry = ctx.services.get('tools');
+  assert.deepEqual([...registry.registered.keys()], [...KB_TOOL_NAMES]);
+  assert.ok(ctx.services.get('commands').registered.has('kb'),
+    'the command registry must be found through ctx.get');
+
+  await installed.close();
+  assert.deepEqual([...registry.registered.keys()], [], 'close must release the tools');
 });
 
 test('R1: the `/kb` command is registered, and its index verb fails by name', async () => {

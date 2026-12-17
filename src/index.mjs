@@ -88,6 +88,40 @@ function isObjectLike(value) {
   return value !== null && typeof value === 'object';
 }
 
+/**
+ * The service behind `ctx.<name>`, injected **or** looked up.
+ *
+ * This export declares `inject = []` on purpose (a Host with no IM chain must still
+ * load the plugin), and an uninjected Cordis service is *not* a readable property:
+ * `ctx.tools` / `ctx.commands` / `ctx.agents` are absent, so a direct read yields
+ * `undefined` (or throws, depending on the service kind) and the lookup
+ * `ctx.get(name)` is the only supported way to reach it.
+ *
+ * That distinction cost the knowledge base its whole surface in production: with no
+ * fallback, `installKbTools` read no registry and answered `tools-unavailable`
+ * (`kb_search` / `kb_read` never registered), and `installKbCommand` threw on
+ * `ctx.commands.register`, so `/kb on` was not a command at all. Both were green in
+ * tests because the test doubles exposed those members as plain properties.
+ *
+ * @param {object} ctx a Cordis-like context
+ * @param {string} name the exact service key
+ * @returns {object|null} the service, or `null` when this Host publishes none
+ */
+function serviceOf(ctx, name) {
+  try {
+    const injected = ctx?.[name];
+    if (isObjectLike(injected)) return injected;
+  } catch {
+    // Reading an uninjected service may throw; the lookup below is the real path.
+  }
+  try {
+    const looked = typeof ctx?.get === 'function' ? ctx.get(name) : undefined;
+    return isObjectLike(looked) ? looked : null;
+  } catch {
+    return null;
+  }
+}
+
 function readConfig(config) {
   const source = config && typeof config === 'object' ? config : {};
   return {
@@ -509,7 +543,11 @@ export function installKbTools({
     throw error;
   };
 
-  const tools = isObjectLike(ctx?.tools) ? ctx.tools : null;
+  // Injected or looked up (see `serviceOf`): a Host whose context does not expose
+  // `tools` as a property still publishes the registry through `ctx.get('tools')`,
+  // and reading only the property is how the model ended up with no knowledge tools
+  // at all while every test double said otherwise.
+  const tools = serviceOf(ctx, 'tools');
   if (!tools || typeof tools.register !== 'function') {
     // Not an error: a CLI context or a bare test double has no tool registry, and the
     // rest of the plugin must still load (the rule the open route follows too).
@@ -1068,9 +1106,10 @@ export function installKbTools({
 
   /* ------------------------------- the three-layer gate, on the four sources */
 
-  const agentRegistry = isObjectLike(ctx.agents) && typeof ctx.agents.list === 'function'
-    ? ctx.agents
-    : (typeof ctx.get === 'function' ? ctx.get('agents') : undefined);
+  const agentService = serviceOf(ctx, 'agents');
+  const agentRegistry = agentService !== null && typeof agentService.list === 'function'
+    ? agentService
+    : undefined;
 
   const gate = createKbToolGate({
     readEnabled: switchOf,
@@ -1752,11 +1791,17 @@ export async function installEcpanCloud(ctx, options = {}) {
   let kbCommand = null;
   if (isObjectLike(kbProjection)) {
     try {
+      // Resolved here rather than read off `ctx` inside the installer: this export
+      // declares no `inject`, so `ctx.commands` is absent in a real Host and
+      // `ctx.get('commands')` is the only way to reach the registry.
+      const commandRegistry = serviceOf(ctx, 'commands');
+      const sessionService = serviceOf(ctx, 'sessions');
       kbCommand = await installKbCommand({
         ctx,
+        ...(commandRegistry === null ? {} : { commands: commandRegistry }),
         projectionHandle: kbProjection,
-        ...(typeof ctx.sessions?.flush === 'function'
-          ? { flush: (session) => ctx.sessions.flush(session) }
+        ...(sessionService !== null && typeof sessionService.flush === 'function'
+          ? { flush: (session) => sessionService.flush(session) }
           : {}),
         // The processor is built by its own exported factory so a test can drive the
         // human surface against a Host that really has a granted space — the shape

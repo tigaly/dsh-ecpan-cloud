@@ -50,7 +50,20 @@ export const GROUP_DISK_LIMITS = Object.freeze({ maxPageSize: 50, maxPage: 100, 
 export const GROUP_DISK_LIST_PATH = '/drive/service/group/group?func=group:groupList';
 
 /** Default request ceiling for a full walk (108 spaces × their subdirectories). */
-const DEFAULT_MAX_REQUESTS = 500;
+/**
+ * Page-request ceiling for one walk.
+ *
+ * 500 was too small for anything but a small space: this space holds 1334 files, and every
+ * walk re-lists the directories *before* the files it already has, so the ceiling was
+ * consumed by re-scanning (each run reported ~650 `unchanged` and stopped) while only a
+ * dozen new files got through. Runs looked "almost done" for hours while never finishing.
+ *
+ * Raising the ceiling is the honest fix — the budget exists to bound one call, not to
+ * ration the whole crawl. Rate limiting is already handled separately (the client backs off
+ * on `RATE_LIMITED` with 400/1200 ms and retries), so a larger ceiling does not bypass it.
+ * Callers that need the old bound can still pass `maxRequests` explicitly.
+ */
+const DEFAULT_MAX_REQUESTS = 4000;
 
 /** How many space→creator-USN pairs the process keeps when no cache is injected. */
 const MAX_CACHED_CREATORS = 2_048;

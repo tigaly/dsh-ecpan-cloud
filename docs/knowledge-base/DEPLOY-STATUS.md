@@ -167,7 +167,9 @@ node -e "const s=require('node:fs').readFileSync('lib/index.js','utf8');for(cons
   已从运行中的 `dsh-workbench` 核实形状，并确认 `sidebar.panellist` 在活体 slot 目录中存在）。
 - 插件详情页的面板**保留**（老入口不破坏），但不再是唯一入口。
 - 已知边界：`@tigaly/dsh-ecpan-policy` 的策略编辑器是它自己的 client bundle（`window.__ModuleLoader__`
-  自注册），不能简单 import 复用，所以「策略」暂以**指路卡**形式呈现，不做半吊子嵌入。
+  自注册），不能 import 复用。**已改用一个子 slot 解决**：云空间页声明 `ecpan-cloud.policy` 并
+  `renderSlot`，policy 侧（`@tigaly/dsh-ecpan-policy` 0.1.2）把同一块面板注册进去——面板、Remote、
+  策略模型都只有一份，只多一个渲染位置，跨包零 import。真机已看到「云空间人与群白名单」区块。
 
 ### 9.2 Grant 降为后台实现：用户只添加"知识库来源"
 
@@ -249,4 +251,5 @@ node -e "const s=require('node:fs').readFileSync('lib/index.js','utf8');for(cons
 - `sourcesAdd` 不开全局开关（见上，属设计而非缺陷）；
 - `remote.mjs#countAuthorizedRoots`（`kbStatus.roots`）只按 `grant.enabled` 计数、不比对 `accountEpoch`，
   换号后旧代际来源会短暂计进 roots；
-- 「策略」tab 是指路卡，不是内嵌编辑器。
+- 云空间页的「策略」不是自己的代码：它是 `@tigaly/dsh-ecpan-policy` 通过子 slot 渲染的；
+  该包没装或版本 < 0.1.2 时，这个分区就是空的（不是错误）。

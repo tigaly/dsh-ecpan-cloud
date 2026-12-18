@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 
 import {
   createExtensionProbe,
@@ -155,4 +156,18 @@ test('魔数分派：真 ZIP 的 .docx 照常放行给桥（不能被误拦）',
   const result = await extract({ name: '正常.docx', bytes: zip });
   assert.equal(result.ok, true);
   assert.equal(result.text, 'MARKER-body');
+});
+
+test('桥路径：不论产物布局（lib/）还是源码布局（lib/kb/），都必须解析到本包真实存在的桥', async () => {
+  // 这个包被 esbuild 打成单文件 lib/index.js，于是 import.meta.url 指向**产物**而不是源码，
+  // 按"源码深度"退两级会得到 node_modules/@tigaly/scripts/... —— 差一层，python 因此报
+  // "can't open file"，实测 507 个文件被误判成"提取器失败"。这条钉住：
+  // 1) 解析结果真的存在；2) 它所在目录的上一级就是本包根（有我们的 package.json）。
+  const bridge = defaultBridgePath();
+  assert.ok(existsSync(bridge), `bridge must exist: ${bridge}`);
+  assert.match(bridge.replaceAll('\\', '/'), /\/scripts\/extract-document\.py$/u);
+  const root = resolve(dirname(bridge), '..');
+  const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+  assert.equal(manifest.name, '@tigaly/dsh-ecpan-cloud',
+    `the bridge must live under this package root, resolved root was ${root}`);
 });

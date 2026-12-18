@@ -24,6 +24,7 @@
  * index a document as "exists but has no text", which reads like a real empty file.
  */
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -122,9 +123,29 @@ function PYTHON_ENV(extra = null) {
   };
 }
 
-/** The bridge script that ships inside this package. */
+/**
+ * The bridge script that ships inside this package.
+ *
+ * 为什么不能只写死一个相对层级：这个包是 **esbuild 打成的单文件** `lib/index.js`，源码里
+ * 的每个模块在产物里都不再有独立文件，于是 `import.meta.url` 指向的是**产物**的位置
+ * （`<包>/lib/index.js`）而不是源码位置（`<包>/lib/kb/extract-external.mjs`）。按"源码
+ * 深度"退两级就正好差一层，得到 `node_modules/@tigaly/scripts/extract-document.py`——
+ * 这个路径不存在，python 报 `can't open file`，而宿主的 240 字符截断让这条信息一直没露头
+ * （实测 507 个文件因此被判"提取器失败"）。
+ *
+ * 所以按**候选顺序**找，取第一个真实存在的：产物布局（lib/）、源码布局（lib/kb/）、
+ * 以及再上一层（多包场景）。找不到就返回第一个候选，由调用方按"桥不可用"处理。
+ */
 export function defaultBridgePath() {
-  return resolve(here, '..', '..', 'scripts', 'extract-document.py');
+  const candidates = [
+    resolve(here, '..', 'scripts', 'extract-document.py'),        // bundled: <pkg>/lib/
+    resolve(here, '..', '..', 'scripts', 'extract-document.py'),  // source:   <pkg>/lib/kb/
+    resolve(here, '..', '..', '..', 'scripts', 'extract-document.py'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
 }
 
 /**

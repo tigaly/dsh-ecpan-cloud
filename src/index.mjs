@@ -52,6 +52,7 @@ import {
 } from './cloud/transport-provider.mjs';
 import { TransportRegistry } from './cloud/transport.mjs';
 import { provideEcpanCloudRemote } from './remote.mjs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { decodeCitation } from './kb/citation.mjs';
 import { mintKnowledgeCitation, requireCitationSecret } from './kb/mint.mjs';
@@ -67,6 +68,7 @@ import {
 import { createKbToolDefinitions, createKbToolGate, syncExistingAgents } from './kb/tools.mjs';
 import {
   EXTERNAL_EXTRACT_LIMITS,
+  defaultBridgePath,
   PACKAGED_EXTRACTOR_EXTENSIONS,
   createExtensionProbe,
   createExternalExtractor,
@@ -1402,6 +1404,9 @@ async function buildExtractionPlan({ env = process.env, dataDir = null } = {}) {
   }
   const extensions = extractionPlanCache.extensions ?? [];
   if (extensions.length === 0) return null;
+  // 桥必须真实存在：探测为空（拿不到清单）时上面已经退回随包常量，但如果连桥文件都
+  // 找不到，启用它只会把整类文件变成"提取器失败"。这里显式挡住。
+  if (!existsSync(defaultBridgePath())) return null;
   const external = createExternalExtractor({
     pythonPath,
     extensions,

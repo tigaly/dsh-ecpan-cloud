@@ -6,14 +6,15 @@
 
 ## 1. 结论
 
-**建议采用两层方案：**
+**最终建议采用三层方案（2026-12-18 OCR 实测定标）：**
 
-1. **默认、完全本地的 Node 提取层**：固定 [`officeparser@8.9.1`](https://officeparser.harshankur.com/) 处理 DOCX/PPTX/XLSX 和 PDF，[`tesseract.js@7.0.0`](https://unpkg.com/tesseract.js@7.0.0/README.md) 作为**外部 worker 依赖**处理独立图片及文档内图片 OCR；PDF.js 的 worker/CMap/WASM 与 Tesseract core/`chi_sim`/`eng` traineddata 全部随包或放在受控本地资产目录，运行时 `allowRemoteAssets:false`。
+1. **当前 Python 桥 + Windows 原生 OCR**：DOCX/PPTX/XLSX/PDF 文本层继续使用 bundled Python 已有库；独立图片和扫描 PDF 内嵌页图片由 `scripts/extract/image.py` 调用 `Windows.Media.Ocr`。本机 Windows PowerShell 5 实测有离线 `zh-Hans-CN`，因此**当前仓库不采用新增 Node 依赖**，也不安装 OCR 引擎。
 2. **旧版 Office 转换层**：`.doc/.ppt/.xls` 先用独立 LibreOffice headless 进程转换为 OOXML，再进入同一提取管线。缺少转换器必须返回 `KB_EXTRACT_LEGACY_UNAVAILABLE`，**不能声称 Word/PPT/Excel 已全部支持**，也不能静默降级成“仅文件名可检索”。
+3. **跨平台/非 Windows 的备选 Node 提取层**：固定 [`officeparser@8.9.1`](https://officeparser.harshankur.com/) 与外部 [`tesseract.js@7.0.0`](https://unpkg.com/tesseract.js@7.0.0/README.md)，PDF.js worker/CMap/WASM 与 Tesseract core/traineddata 全部随包并禁止运行时联网。该路线已实测可行，但资产和打包成本明显高于当前 Windows 原生路线。
 
-**事实**：本机没有 `soffice`、`tesseract`、`pdftoppm` 命令，因此本报告已实证的是现代 OOXML、PDF 和中英文图片 OCR，**不是**旧版 Office。LibreOffice 官方支持 `--headless --convert-to ... --outdir ...`，并要求可写的用户 profile（[LibreOffice 启动参数](https://help.libreoffice.org/latest/en-US/text/shared/guide/start_parameters.html)，2026-12-18 核对）。
+**事实**：本机没有 `soffice`、`tesseract`、`pdftoppm` 命令，因此本报告已实证的是现代 OOXML、PDF 和中英文图片 OCR，**不是**旧版 Office。`pwsh` 加载 WinRT OCR 类型失败，但 **Windows PowerShell 5** 可成功加载并返回 `zh-Hans-CN`；不能把前者的失败误判为系统没有 OCR。LibreOffice 官方支持 `--headless --convert-to ... --outdir ...`，并要求可写的用户 profile（[LibreOffice 启动参数](https://help.libreoffice.org/latest/en-US/text/shared/guide/start_parameters.html)，2026-12-18 核对）。
 
-**推断**：在当前 Node Host 中，`officeparser + tesseract.js` 是首版集成成本最低且覆盖最完整的组合；但它不能消除打包、旧格式和 OCR 质量工作。`officeparser@8.9.1` 发布于 2026-12-17，采用它必须固定版本并跑自有回归，不能追逐 `latest`。
+**推断**：在当前 Windows + bundled Python 桥中，原生 WinRT OCR 是首版成本最低的离线方案；若未来要求 macOS/Linux，再启用 Node 备选。`officeparser@8.9.1` 发布于 2026-12-17，采用它必须固定版本并跑自有回归，不能追逐 `latest`。
 
 ## 2. 当前代码必须改的接口，不只是加依赖
 
@@ -74,11 +75,19 @@ const searchable = ocrText.replace(
 
 **推断**：可以实现构建，但生产验收必须包含“打包后 + 无网络 + 删除开发机 node_modules 后”的 OCR 用例；只运行源码目录中的 probe 会漏掉资产解析问题。
 
+### 3.3 Windows 原生 OCR 实测（当前采用路线）
+
+- Windows PowerShell 5 返回 `AvailableRecognizerLanguages = zh-Hans-CN`，同一张 1400×500 中英文 PNG 识别出 `鲸群检索` 与 `LOCAL-OCR-7429`，`TextAngle=0`，本机 `MaxImageDimension=10000`；全程无下载、无新包。
+- `scripts/extract/image.py` 自测覆盖 PNG/JPEG/BMP/GIF/TIFF/WebP、扫描 PDF 内嵌页图片、空白图、损坏图拒绝、无图片 PDF、2 MiB 截断与 CJK 空白修复，末行 `OK`。
+- 桥 `--list` 已发现 8 个图片扩展名（`png/jpg/jpeg/bmp/gif/tif/tiff/webp`），真实 Node `createExternalExtractor()` 调用返回 `ok:true`，中文与英文标记均存在。
+- 原生 OCR 也会错字，例如一处 `WINDOWS` 被识别为 `WlNDOWS`；它是本地检索证据，不是可承诺逐字准确的转写服务。Windows OCR 的结果对象没有本方案可依赖的置信度字段，不能虚构 confidence。
+
 ## 4. 方案对比与权衡
 
 | 方案 | 已核实优点 | 代价 / 边界 | 建议定位 |
 |---|---|---|---|
-| **officeparser + 外部 tesseract.js** | 一个 AST 覆盖现代 Office/PDF、附件 OCR、备注、页/幻灯片/sheet 元数据；本机全链路通过。 | 不支持 `.doc/.ppt/.xls`；worker/WASM/模型使打包复杂；单维护者安全承诺为 best-effort（[安全策略](https://raw.githubusercontent.com/harshankur/officeParser/master/SECURITY.md)）。 | **默认推荐**，固定版本，外层再加进程隔离。 |
+| **Windows.Media.Ocr + 当前 Python 桥** | 离线中文，Windows 10/11 原生，零新增依赖；本机图片、扫描 PDF 页图片和 Node 实调均通过。 | 仅 Windows；需 Windows PowerShell 5；复杂版面/英文也会误识别；无稳定置信度；纯矢量无文字层 PDF 仍需渲染器。 | **当前默认 OCR 路线**。 |
+| **officeparser + 外部 tesseract.js** | 一个 AST 覆盖现代 Office/PDF、附件 OCR、备注、页/幻灯片/sheet 元数据；本机全链路通过。 | 不支持 `.doc/.ppt/.xls`；worker/WASM/模型使打包复杂；单维护者安全承诺为 best-effort（[安全策略](https://raw.githubusercontent.com/harshankur/officeParser/master/SECURITY.md)）。 | **跨平台备选**，固定版本，外层再加进程隔离。 |
 | Mammoth + SheetJS + 自写 PPTX/XML | Mammoth 有 `extractRawText`、表格/脚注/文本框；SheetJS 可读 XLS/XLSX。 | 需要自行拼装三个技术栈与安全预算；Mammoth 明确不做 HTML 消毒且复杂文档可能高 CPU/内存（[Mammoth README/Security](https://raw.githubusercontent.com/mwilliamson/mammoth.js/master/README.md)）。SheetJS 官方指出 npm 上 0.18.5 过时，权威分发为其 CDN 0.20.3（[SheetJS Node 安装](https://docs.sheetjs.com/docs/getting-started/installation/nodejs/)）。 | 只需单一格式或希望完全控制解析器时选用，不作为首版最短路径。 |
 | DSH bundled Python：python-docx / python-pptx / openpyxl / pypdf | 本机已有这些库；openpyxl read-only 可近常量内存遍历大表（[openpyxl 文档](https://openpyxl.readthedocs.io/en/stable/optimized.html)）。 | 没有现成 OCR；PDF 渲染、旧格式、进程发现与跨机分发仍需补齐；bundled runtime 路径不是本插件既有稳定契约。 | 一次性脚本或独立受管 Python sidecar 的备选，不优先嵌入 Host。 |
 | OCRmyPDF（Tesseract 或 RapidOCR） | 擅长扫描 PDF、逐页处理、sidecar、旋转/去斜；官方明确 sidecar 不含原本数字文本，提取全文本还需另用文本提取器（[Cookbook](https://ocrmypdf.readthedocs.io/en/latest/cookbook.html)）。 | Windows 还要管理 Python、Tesseract、pypdfium2/Ghostscript 等（[安装文档](https://ocrmypdf.readthedocs.io/en/latest/installation.html)）；不适合直接覆盖 Office/独立图片的全部需求。 | PDF 专项增强，不做统一首版。 |
@@ -130,8 +139,8 @@ const searchable = ocrText.replace(
 
 ## 8. 给实现方的最短顺序
 
-1. 先改异步 extractor、二进制输入/输出双预算和外层隔离进程。
-2. 接入固定 officeparser + 外部 tesseract.js，完成 DOCX/PPTX/XLSX/PDF/常见图片的本地 happy path 与 warnings。
-3. 加 CJK OCR 空白规范化、AST 定位、parser/model 版本键，跑二字词检索。
-4. 完成打包后离线验收，再接 LibreOffice 旧格式转换。
+1. 已改异步 extractor，并接入 bundled Python 的 DOCX/PPTX/XLSX/PDF 文本层；继续补齐二进制输入/输出双预算和外层隔离。
+2. 已用 Windows.Media.Ocr 完成常见图片与扫描 PDF 页图片提取；桥 owner 还需把 `pdf.meta.lacksTextLayer` 明确路由到 `image.extract_pdf()`，并与数字文本去重。
+3. 保留 CJK OCR 空白规范化、页/slide/sheet 定位、parser 版本键，跑真实二字词检索。
+4. 完成打包后离线验收，再接 LibreOffice 旧格式转换；非 Windows 平台另评估 Node 备选资产。
 5. 用真实语料决定 OCR 是否升级；不要把首版简单样例成功率当生产成功率。

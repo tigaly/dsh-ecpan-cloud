@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import React from 'react';
+import TestRenderer from 'react-test-renderer';
 
+import { KB_TOGGLE_SLOT, apply, registerKbSurfaces } from '../../src/client/index.mjs';
 import {
   KB_COMMAND_OFF,
   KB_COMMAND_ON,
@@ -18,7 +21,7 @@ import { KB_CARD_TOOL_NAMES, createKbCardViews } from '../../src/client/kb-card.
  * read `commands` and call `execute`, and any write, define, delete or extra read
  * is a contract violation that throws here instead of corrupting a projection.
  */
-function guardedRemote() {
+function guardedRemote(extra = {}) {
   const calls = [];
   const touched = [];
   const target = {
@@ -29,6 +32,9 @@ function guardedRemote() {
         return Promise.resolve({ ok: true });
       },
     },
+    // Extra members a caller needs (the pill case adds `$mount` and the mounted
+    // namespace). Spread last so a case can replace a member it wants to control.
+    ...extra,
   };
   const remote = new Proxy(target, {
     get(object, key, receiver) {
@@ -281,4 +287,277 @@ test('url 为空或不可信时不得渲染成可点击链接（无 href）', ()
   assert.equal(readCard.rows.length, 1);
   assert.equal(readCard.rows[0].href, undefined);
   assert.match(readCard.text, /知识库读取结果/u);
+});
+
+/* -------------------------------------------------------------------------- */
+/* 7. the pill's reading — the wiring bug these cases exist to keep fixed      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The reported bug, in one sentence: `apply()` registered the pill **without**
+ * `readKbStatus`, so `KbPill`'s effect returned early, `observed` stayed
+ * `undefined`, and `toggle.render(undefined)` produced the permanent
+ * 「知识库 ?」+`disabled`. The cases below therefore drive the **real** wiring —
+ * `apply()` → `registerKbSurfaces()` → the registered `KbPill` → the Remote's
+ * `kbStatus(agent)` — instead of hand-feeding a row to `render()`, which is what
+ * the cases above already cover and which cannot catch a missing prop.
+ */
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+/**
+ * The smallest faithful Client context for `apply()`.
+ *
+ * `slots.inject(name, factory)` runs the factory and returns its result (the
+ * `register()` disposer), `slots.register()` keeps the component so a test can
+ * mount it, and `get()` is the inject-free service lookup a real Cordis Context
+ * mixes in (`reflect.get`) — the namespace is only reachable through it, exactly
+ * as in production, because this Context declares `inject = ['remote']` and a
+ * proxy read of an undeclared nested service throws.
+ */
+function clientContext(remote) {
+  const cells = new Map();
+  const warnings = [];
+  const ctx = {
+    cells,
+    warnings,
+    locale: { register: () => () => {} },
+    remote,
+    get(name) {
+      return name === 'remote.ecpanCloud' ? ctx.remote.ecpanCloud : undefined;
+    },
+    slots: {
+      inject(name, factory) {
+        if (typeof factory !== 'function') throw new TypeError('slots.inject needs a factory');
+        return factory();
+      },
+      register(options, component) {
+        const list = cells.get(options?.name) ?? [];
+        list.push({ options, component });
+        cells.set(options?.name, list);
+        return () => {
+          const live = cells.get(options?.name) ?? [];
+          cells.set(options?.name, live.filter((cell) => cell.component !== component));
+        };
+      },
+    },
+    async inject(names, callback) {
+      const scoped = Object.create(ctx);
+      scoped.get = ctx.get;
+      await callback(scoped);
+      return { dispose() {} };
+    },
+    effect(factory) {
+      factory();
+    },
+    logger: {
+      warn: (...args) => warnings.push(args),
+      info: (...args) => warnings.push(args),
+    },
+  };
+  return ctx;
+}
+
+/**
+ * A fake Client Remote with the cloud namespace mounted, in the shape `apply()`
+ * resolves it: `remote.ecpanCloud.kbStatus(sessionId)`.
+ *
+ * `mounted: false` omits the namespace. That is not a hypothetical: these
+ * surfaces are registered *before* `$mount()`, so the first frames of a real
+ * Client look exactly like this and the pill has to survive them.
+ */
+function pillRemote({ kbStatus, mounted = true } = {}) {
+  const seen = [];
+  const { remote, calls } = guardedRemote({
+    // `apply()` mounts the Remote; a fake that cannot mount would take the
+    // knowledge-base surfaces down with it and hide the thing under test.
+    async $mount() { return () => {}; },
+    ...(mounted
+      ? {
+        ecpanCloud: {
+          kbStatus(sessionId) {
+            seen.push(sessionId);
+            return kbStatus(sessionId);
+          },
+        },
+      }
+      : {}),
+  });
+  return { remote, calls, seen };
+}
+
+/**
+ * Mount the pill `apply()` actually registered and drain its projection effect.
+ * `update(sessionId)` re-renders it as the Composer would when the user switches
+ * Session, which is the only legitimate reason to read the switch again.
+ */
+async function mountPill(ctx, sessionId = 'session-1') {
+  const cell = (ctx.cells.get(KB_TOGGLE_SLOT) ?? [])[0];
+  assert.ok(cell, 'conversation.input.left 必须已注册药丸');
+  let renderer;
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  await TestRenderer.act(async () => {
+    renderer = TestRenderer.create(React.createElement(cell.component, { sessionId }));
+    await settle();
+  });
+  const update = async (nextSessionId) => {
+    await TestRenderer.act(async () => {
+      renderer.update(React.createElement(cell.component, { sessionId: nextSessionId }));
+      await settle();
+    });
+    return renderer.toJSON();
+  };
+  return { Component: cell.component, renderer, node: renderer.toJSON(), update };
+}
+
+test('接线：kbStatus 读到“开”→ data-kb-status="on"、可点击，点击执行 /kb off', async () => {
+  // `session-1` is the row the brief names; `session-2` is the shape the Remote
+  // itself declares (`remote-contribution.mjs` KB_STATUS). Both must read.
+  const rows = {
+    'session-1': { enabled: true, durability: 'storage', pending: 0, roots: ['group-disk-750780'] },
+    'session-2': { enabled: false, durability: 'confirmed', pending: false, roots: 0 },
+  };
+  const { remote, calls, seen } = pillRemote({ kbStatus: (sessionId) => rows[sessionId] });
+  const ctx = clientContext(remote);
+  await apply(ctx);
+  const pill = await mountPill(ctx);
+
+  assert.equal(pill.node.props['data-kb-status'], 'on');
+  assert.equal(pill.node.props['data-kb-unready'], 'false');
+  assert.equal(pill.node.props['aria-pressed'], true);
+  assert.equal(pill.node.props.disabled, false, '读到“开”的药丸必须可点，不能是禁用态');
+  assert.equal(pill.node.children.join(''), '知识库 开');
+  // The Session the pill is mounted in, not the `agent` option: this is the
+  // argument that becomes the wire field `agentId`.
+  assert.deepEqual(seen, ['session-1']);
+
+  // A click is one `/kb` command and nothing else.
+  await TestRenderer.act(async () => { pill.node.props.onClick(); });
+  assert.deepEqual(calls, [{ agent: 'session-1', command: KB_COMMAND_OFF }],
+    'enabled=true 时点击必须执行 /kb off');
+
+  // A projection, not a cache: switching Session reads the switch again.
+  const off = await pill.update('session-2');
+  assert.deepEqual(seen, ['session-1', 'session-2'], '换会话必须重新读一次，不能复用上一次的读数');
+  assert.equal(off.props['data-kb-status'], 'off');
+  assert.equal(off.props.disabled, false);
+  assert.equal(off.children.join(''), '知识库 关');
+  await TestRenderer.act(async () => { off.props.onClick(); });
+  assert.deepEqual(calls.map((call) => call.command), [KB_COMMAND_OFF, KB_COMMAND_ON]);
+  assert.deepEqual(calls.map((call) => call.agent), ['session-1', 'session-2']);
+
+  assert.deepEqual(ctx.warnings, [], '一次成功的读数不得产生任何降级日志');
+  await TestRenderer.act(async () => { pill.renderer.unmount(); });
+});
+
+test('接线：kbStatus 回 unready → data-kb-status="unknown" 且 disabled，点击不产生命令', async () => {
+  const { remote, calls } = pillRemote({ kbStatus: () => ({ unready: true }) });
+  const ctx = clientContext(remote);
+  await apply(ctx);
+  const pill = await mountPill(ctx);
+
+  assert.equal(pill.node.props['data-kb-status'], 'unknown');
+  assert.equal(pill.node.props['data-kb-unready'], 'true');
+  assert.equal(pill.node.props['aria-pressed'], 'mixed');
+  assert.equal(pill.node.props.disabled, true, '读不到状态的药丸必须禁用');
+  assert.equal(pill.node.children.join(''), '知识库 ?');
+  assert.equal(pill.node.props.onClick, undefined, '未知读数不得挂点击处理');
+  // Both unknowns render 「知识库 ?」, so the title is what tells a reviewer which
+  // one it is: this is "Host 尚未就绪", not "从来没人读过".
+  assert.match(pill.node.props.title, /未就绪/u);
+  assert.deepEqual(calls, []);
+
+  assert.deepEqual(ctx.warnings, []);
+  await TestRenderer.act(async () => { pill.renderer.unmount(); });
+});
+
+test('接线：kbStatus 抛错/拒绝/给非对象 → 仍是 unknown + disabled，且异常不进渲染层', async () => {
+  const failing = [
+    { name: '同步抛错', kbStatus: () => { throw new Error('kbStatus blew up'); } },
+    { name: '异步拒绝', kbStatus: () => Promise.reject(new Error('kbStatus rejected')) },
+    { name: '非对象', kbStatus: () => undefined },
+    { name: 'null', kbStatus: () => null },
+  ];
+
+  for (const { name, kbStatus } of failing) {
+    const { remote, calls } = pillRemote({ kbStatus });
+    const ctx = clientContext(remote);
+    await apply(ctx);
+    // A throw inside the projection must not reach the render layer: `mountPill`
+    // runs under `TestRenderer.act`, which rethrows anything the component raises.
+    const pill = await mountPill(ctx);
+
+    assert.equal(pill.node.props['data-kb-status'], 'unknown', `${name} 必须读成 unknown`);
+    assert.equal(pill.node.props['data-kb-unready'], 'true', `${name} 必须标 unready`);
+    assert.equal(pill.node.props.disabled, true, `${name} 必须禁用`);
+    assert.equal(pill.node.children.join(''), '知识库 ?', `${name} 不得伪造“关”`);
+    assert.notEqual(pill.node.children.join(''), '知识库 关', `${name} 不得把失败读成 off`);
+    assert.equal(pill.node.props.onClick, undefined);
+    assert.deepEqual(calls, [], `${name} 时点击不得发出任何 /kb 命令`);
+    // The failure is reported as a reading, not as a warning storm.
+    assert.deepEqual(ctx.warnings, [], `${name} 不得往日志里打降级警告`);
+    await TestRenderer.act(async () => { pill.renderer.unmount(); });
+  }
+});
+
+test('接线：Remote 尚未挂载（命名空间不存在）时也是 unknown + disabled，不炸面板', async () => {
+  const { remote, calls } = pillRemote({ mounted: false, kbStatus: () => ({ enabled: true, durability: 'confirmed', pending: false, roots: 0 }) });
+  const ctx = clientContext(remote);
+  // `$mount()` below still resolves: the namespace is simply absent, which is the
+  // ordering these surfaces are registered under.
+  await apply(ctx);
+  const pill = await mountPill(ctx);
+
+  assert.equal(pill.node.props['data-kb-status'], 'unknown');
+  assert.equal(pill.node.props.disabled, true);
+  assert.deepEqual(calls, [], '没有命名空间时连命令面都不该被碰');
+  // The pill is still registered and still renders: a missing namespace costs the
+  // reading, not the composer.
+  assert.equal(pill.node.type, 'button');
+  assert.deepEqual(ctx.warnings, [], '命名空间缺失是正常时序，不是要升级的警告');
+  await TestRenderer.act(async () => { pill.renderer.unmount(); });
+});
+
+test('接线：Gateway 应答信封 { ok, value } 解包；{ ok: false } 读成 unknown 而不是一次读数', async () => {
+  // The browser facade does **not** throw for a failed Remote method: it resolves
+  // `{ ok: false, error }` (`dsh-api-gateway/client` `invoke()`, decoded by
+  // `model.mjs` `unwrapRemote`). A reader that only catches therefore hands the
+  // envelope to `render()`, which reads it as "no enabled field" — an unknown pill
+  // whose `data-kb-unready` claims the reading was fine. Both halves are pinned
+  // here, and the real-Cordis probe that found this is why the case exists.
+  const row = { enabled: true, durability: 'confirmed', pending: false, roots: 2 };
+  const envelopes = [
+    { name: '成功信封', answer: { ok: true, value: row }, status: 'on', unready: 'false', text: '知识库 开' },
+    {
+      name: '失败信封',
+      answer: { ok: false, error: { code: 'test-unavailable', message: 'no gateway' } },
+      status: 'unknown',
+      unready: 'true',
+      text: '知识库 ?',
+    },
+    { name: '成功但无 value', answer: { ok: true }, status: 'unknown', unready: 'true', text: '知识库 ?' },
+    { name: '成功但 value 不是对象', answer: { ok: true, value: 7 }, status: 'unknown', unready: 'true', text: '知识库 ?' },
+  ];
+
+  for (const { name, answer, status, unready, text } of envelopes) {
+    const { remote, calls } = pillRemote({ kbStatus: () => answer });
+    const ctx = clientContext(remote);
+    await apply(ctx);
+    const pill = await mountPill(ctx);
+
+    assert.equal(pill.node.props['data-kb-status'], status, `${name}: data-kb-status`);
+    assert.equal(pill.node.props['data-kb-unready'], unready, `${name}: data-kb-unready`);
+    assert.equal(pill.node.props.disabled, status === 'unknown', `${name}: disabled 与读数一致`);
+    assert.equal(pill.node.children.join(''), text, `${name}: 文案`);
+    if (status === 'on') {
+      await TestRenderer.act(async () => { pill.node.props.onClick(); });
+      assert.deepEqual(calls, [{ agent: 'session-1', command: KB_COMMAND_OFF }],
+        `${name}: 解包成功的读数必须可切换`);
+    } else {
+      assert.equal(pill.node.props.onClick, undefined, `${name}: 没有读数就没有反操作`);
+      assert.deepEqual(calls, [], `${name}: 失败不得变成一条 /kb 命令`);
+    }
+    assert.deepEqual(ctx.warnings, [], `${name}: 信封里的失败是读数，不是要打日志的异常`);
+    await TestRenderer.act(async () => { pill.renderer.unmount(); });
+  }
 });

@@ -560,11 +560,20 @@ export async function ingestKnowledgeRoot({
     if (extracted === null || typeof extracted !== 'object' || extracted.ok !== true) {
       if (extracted?.code === KB_EXTRACT_UNSUPPORTED_KIND) {
         skipped.unsupported += 1;
-      } else {
-        // An injected extractor may refuse a file for size instead of truncating it;
-        // the bucket exists so that refusal is visible rather than counted as "not
-        // text". With the bundled extractor this stays 0 by construction.
+        // 「不支持」是宿主的准入判断，不是一次失败，所以只计桶。
+      } else if (extracted?.code === 'KB_EXTRACT_EXTRACTOR_FAILED' && extracted?.reason === 'input-too-large') {
         skipped.tooLarge += 1;
+      } else {
+        // 其余拒绝**必须进 failures**，否则排障时只看到一个 `tooLarge` 数字，而原因
+        // （超时 / 桥崩 / 编码）全被抹平——实测就是这样：492 份文件提取失败，却没有任何
+        // 一条告诉我为什么。code 保留提取器给的稳定码，reason 保留它给的短原因。
+        failures.push({
+          id: typeof item?.id === 'string' ? item.id : String(item?.id ?? ''),
+          name: typeof item?.name === 'string' ? item.name : '',
+          stage: 'extract',
+          code: typeof extracted?.code === 'string' ? extracted.code.slice(0, 64) : 'KB_INGEST_EXTRACT_FAILED',
+          reason: typeof extracted?.reason === 'string' ? extracted.reason.slice(0, 64) : null,
+        });
       }
       continue;
     }

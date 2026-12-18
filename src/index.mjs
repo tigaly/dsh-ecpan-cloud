@@ -64,6 +64,13 @@ import {
   createKbSearch,
 } from './kb/tools-impl.mjs';
 import { createKbToolDefinitions, createKbToolGate, syncExistingAgents } from './kb/tools.mjs';
+import {
+  EXTERNAL_EXTRACT_LIMITS,
+  createExtensionProbe,
+  createExternalExtractor,
+  resolvePythonPath,
+} from './kb/extract-external.mjs';
+import { KB_EXTRACT_LIMITS, extractText, extensionOf, isIndexableName } from './kb/extract.mjs';
 
 export const name = 'ecpan-cloud';
 /**
@@ -1358,6 +1365,47 @@ function hasIndexableRoot(service) {
  * @param {number} [options.chunk] documents this run may add (`kb_index`'s bound)
  * @returns {Promise<{results: readonly {rootId: string, result: object}[]}>}
  */
+/**
+ * 本 Host 能不能把二进制附件变成正文；能就给出三条挂钩，不能就返回 `null`。
+ *
+ * 三条挂钩是 `ingestKnowledgeRoot` 的三个注入点，缺一不可：
+ * - `extract`：文本走内置纯 JS，其余交给外部 Python 桥；
+ * - `admit`：**读之前**的判定。没有它，docx 会在下载前就被当成"不是文本"跳过；
+ * - `readLimitOf`：读入上限。用文本的 2 MiB 去读一个 docx，解出来只会是损坏的 zip。
+ *
+ * 探测只做一次并缓存（桥的扩展名表只在包内容变化时才变），否则每份文件都要起一个解释器
+ * 只为问同一句话。找不到解释器时返回 `null`，调用方保持原行为（二进制文件如实计入
+ * `skipped.unsupported`），而不是把它们变成 1226 条失败。
+ */
+let extractionPlanCache = null;
+
+async function buildExtractionPlan({ env = process.env } = {}) {
+  const pythonPath = resolvePythonPath({ env });
+  if (typeof pythonPath !== 'string' || pythonPath === '') return null;
+  if (extractionPlanCache === null || extractionPlanCache.pythonPath !== pythonPath) {
+    extractionPlanCache = { pythonPath, probe: createExtensionProbe({ pythonPath }), extensions: null };
+  }
+  if (extractionPlanCache.extensions === null) {
+    extractionPlanCache.extensions = await extractionPlanCache.probe();
+  }
+  const extensions = extractionPlanCache.extensions ?? [];
+  if (extensions.length === 0) return null;
+  const external = createExternalExtractor({ pythonPath, extensions });
+  if (external === null) return null;
+  const externalSet = new Set(extensions);
+  return Object.freeze({
+    extract: async (input) => (isIndexableName(input?.name) ? extractText(input) : external(input)),
+    admit: (item) => {
+      if (isIndexableName(item?.name)) return true;
+      const extension = extensionOf(item?.name);
+      return typeof extension === 'string' && externalSet.has(extension.toLowerCase());
+    },
+    readLimitOf: (item) => (isIndexableName(item?.name)
+      ? KB_EXTRACT_LIMITS.maxTextBytes
+      : EXTERNAL_EXTRACT_LIMITS.maxInputBytes),
+  });
+}
+
 async function ingestGrantedRoots({
   ctx = null,
   service,
@@ -1606,6 +1654,7 @@ export async function ingestKnowledgeRootOnce({
     };
   };
 
+  const extraction = await buildExtractionPlan({ env });
   const opened = await module.openKnowledgeIndexForRoot({
     root: target.root,
     dataDir: directory,
@@ -1617,6 +1666,7 @@ export async function ingestKnowledgeRootOnce({
     fetchGroupList: pageTransport,
     ...(createdByUsn === undefined ? {} : { createdByUsn }),
     readFile,
+    ...(extraction === null ? {} : extraction),
     ...(limits === undefined ? {} : { limits }),
     now,
     ...(signal === undefined ? {} : { signal }),

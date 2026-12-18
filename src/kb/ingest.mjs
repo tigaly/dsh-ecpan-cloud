@@ -363,6 +363,10 @@ function directoryIdOf(context) {
  * @param {{upsertDocument: Function, hasDocument: Function}} options.index
  *   an `openKbIndex` handle
  * @param {(input: object) => object} [options.extract] defaults to `extractText`
+ * @param {(item: object) => boolean} [options.admit] which file names this Host can turn
+ *   into text; defaults to the bundled text whitelist (`isIndexableName`)
+ * @param {(item: object) => number} [options.readLimitOf] how many bytes to read for one
+ *   file; defaults to the 2 MiB text ceiling, which is wrong for a zip container
  * @param {{maxFiles?: number, maxBytes?: number, maxDepth?: number}} [options.limits]
  * @param {AbortSignal} [options.signal]
  * @param {() => number} [options.now] injected clock (epoch ms)
@@ -377,6 +381,8 @@ export async function ingestKnowledgeRoot({
   readFile,
   index,
   extract = extractText,
+  admit = null,
+  readLimitOf = null,
   limits = KB_INGEST_LIMITS,
   signal,
   now = Date.now,
@@ -385,6 +391,13 @@ export async function ingestKnowledgeRoot({
   requireFunction(fetchGroupList, 'fetchGroupList');
   requireFunction(readFile, 'readFile');
   requireFunction(extract, 'extract');
+  if (admit !== null && typeof admit !== 'function') throw invalidArgument('invalid-admit', 'admit must be a function.');
+  if (readLimitOf !== null && typeof readLimitOf !== 'function') {
+    throw invalidArgument('invalid-read-limit', 'readLimitOf must be a function.');
+  }
+  const readLimitFor = typeof readLimitOf === 'function'
+    ? (item) => readLimitOf(item)
+    : () => KB_EXTRACT_LIMITS.maxTextBytes;
   requireIndex(index);
   if (typeof now !== 'function') throw invalidArgument('invalid-now', 'now must be a function.');
   const budget = limitsOf(limits);
@@ -453,9 +466,14 @@ export async function ingestKnowledgeRoot({
       break;
     }
 
-    // A kind that is not text is refused before the download: the predicate is the
-    // same one the extractor applies, so a `.pdf` is never read just to be skipped.
-    if (!isIndexableName(item.name)) {
+    // A kind that cannot be turned into text is refused before the download: the
+    // predicate is the same one the extractor applies, so a `.zip` is never read just to
+    // be skipped. `admit` is the caller's answer to "can this Host extract this kind" —
+    // with an external extractor configured it also admits docx/pptx/xlsx/pdf/images,
+    // and without one it stays the bundled text whitelist (so an unconfigured Host keeps
+    // reporting a truthful `unsupported` count instead of 1226 failures).
+    const admitted = typeof admit === 'function' ? admit(item) === true : isIndexableName(item.name);
+    if (!admitted) {
       skipped.unsupported += 1;
       continue;
     }
@@ -469,7 +487,9 @@ export async function ingestKnowledgeRoot({
 
     let bytes;
     try {
-      bytes = await bytesOf(await readFile(item, { maxBytes: KB_EXTRACT_LIMITS.maxTextBytes }));
+      // 读入上限：纯文本按 2 MiB 的正文上限读，二进制容器（docx/xlsx/pdf）必须整份读，
+      // 否则解出来的只会是损坏的 zip。`readLimitOf` 是调用方对这个事实的回答。
+      bytes = await bytesOf(await readFile(item, { maxBytes: readLimitFor(item) }));
     } catch (error) {
       throwIfAborted(signal);
       failures.push(failureOf(item, 'read', error));
@@ -482,7 +502,9 @@ export async function ingestKnowledgeRoot({
 
     let extracted;
     try {
-      extracted = extract({ name: item.name, mimeType: item.mimeType, bytes });
+      // `await` covers both shapes: the bundled text extractor is synchronous and an
+      // external one is not, and the loop is already async.
+      extracted = await extract({ name: item.name, mimeType: item.mimeType, bytes });
     } catch (error) {
       throwIfAborted(signal);
       failures.push(failureOf(item, 'extract', error));

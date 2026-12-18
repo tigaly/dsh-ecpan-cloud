@@ -457,6 +457,8 @@ export async function openKnowledgeIndexForRoot({
   readFile,
   limits = KB_INGEST_LIMITS,
   extract = extractText,
+  admit = null,
+  readLimitOf = null,
   signal,
   now = Date.now,
 } = {}) {
@@ -681,6 +683,8 @@ export async function openKnowledgeIndexForRoot({
         },
       },
       extract,
+      ...(admit === null ? {} : { admit }),
+      ...(readLimitOf === null ? {} : { readLimitOf }),
       limits: runLimits,
       ...(runSignal === undefined || runSignal === null ? {} : { signal: runSignal }),
       now,

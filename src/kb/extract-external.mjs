@@ -1,0 +1,218 @@
+/**
+ * The external document extractor: docx / pptx / xlsx / pdf / images → text.
+ *
+ * ## Why a child process instead of a parser library
+ * This package asserts `dependencies === undefined` (`scripts/check.mjs`), and every one of
+ * these formats is a zip container or an xref'd binary structure. Reading a `.docx` as
+ * UTF-8 produces binary noise, and noise in a full-text index is worse than nothing: it
+ * answers searches with "this document matched" when no such text exists. So the formats
+ * that need a real parser are delegated to the bundled Python (`python-docx`,
+ * `python-pptx`, `openpyxl`, `pypdf`, `Pillow`), driven through
+ * `scripts/extract-document.py`.
+ *
+ * ## Why bytes go through a temp file
+ * The bridge hands a *path* to each format module (`extract(path) -> str`), which is the
+ * contract those modules are written against. The artifact is already on disk in the
+ * Host's lease, but this layer only receives bytes; it writes them to a private temp file
+ * and removes it in `finally`. Nothing else about the file is trusted — the extension
+ * decides which module runs, exactly like the bundled text path.
+ *
+ * ## Failure is named, never empty
+ * A missing interpreter, a timeout, a crashed module, malformed bridge JSON — every one is
+ * a distinct `reason` on the same `KB_EXTRACT_UNSUPPORTED_KIND`-style refusal shape the
+ * ingest loop already understands (`{ ok: false, code, reason }`). Returning `''` would
+ * index a document as "exists but has no text", which reads like a real empty file.
+ */
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/** Codes this module can return; the ingest loop counts them per file. */
+export const EXTERNAL_EXTRACT_CODES = Object.freeze([
+  'KB_EXTRACT_EXTRACTOR_UNAVAILABLE',
+  'KB_EXTRACT_EXTRACTOR_TIMEOUT',
+  'KB_EXTRACT_EXTRACTOR_FAILED',
+  'KB_EXTRACT_UNSUPPORTED_KIND',
+]);
+
+/** Default ceilings. The input one is generous: a scanned 30-page PDF is legitimately big. */
+export const EXTERNAL_EXTRACT_LIMITS = Object.freeze({
+  maxInputBytes: 64 * 1024 * 1024,
+  maxTextBytes: 2 * 1024 * 1024,
+  timeoutMs: 60_000,
+  maxBufferBytes: 8 * 1024 * 1024,
+});
+
+const here = dirname(fileURLToPath(import.meta.url));
+
+/** The bridge script that ships inside this package. */
+export function defaultBridgePath() {
+  return resolve(here, '..', '..', 'scripts', 'extract-document.py');
+}
+
+/**
+ * Where the interpreter is looked up, in order.
+ *
+ * `DSH_PYTHON` first (an operator's explicit choice), then the documented runtime
+ * location. A path is never guessed from PATH: a random `python` may be a Windows Store
+ * stub that prints a banner instead of running, and that failure mode looks like "the
+ * extractor is broken" rather than "no interpreter".
+ */
+export function resolvePythonPath({ env = process.env, override = null } = {}) {
+  if (typeof override === 'string' && override.trim() !== '') return override.trim();
+  const fromEnv = typeof env?.DSH_PYTHON === 'string' ? env.DSH_PYTHON.trim() : '';
+  if (fromEnv !== '') return fromEnv;
+  const home = typeof env?.DSH_HOME === 'string' ? env.DSH_HOME.trim() : '';
+  if (home !== '') {
+    return join(home, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'python.exe');
+  }
+  return null;
+}
+
+function refusal(code, reason) {
+  return Object.freeze({ ok: false, code, reason: String(reason ?? '').slice(0, 200) });
+}
+
+function parseBridgeOutput(stdout) {
+  const line = String(stdout ?? '').trim().split('\n').filter((entry) => entry.trim() !== '').pop();
+  if (line === undefined) return null;
+  try {
+    const parsed = JSON.parse(line);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ask the bridge which extensions it can serve.
+ *
+ * Cached per process: the answer only changes when the package's `scripts/extract/` does,
+ * and asking once is what keeps the crawl loop from spawning an interpreter per file just
+ * to learn the same list.
+ */
+export function createExtensionProbe({ pythonPath, bridgePath = defaultBridgePath(), timeoutMs = 15_000 } = {}) {
+  let pending = null;
+  return function extensions() {
+    if (pending !== null) return pending;
+    pending = new Promise((resolvePromise) => {
+      if (typeof pythonPath !== 'string' || pythonPath === '') {
+        resolvePromise(Object.freeze([]));
+        return;
+      }
+      execFile(pythonPath, [bridgePath, '--list'], {
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 1024 * 1024,
+        encoding: 'utf8',
+      }, (error, stdout) => {
+        if (error) {
+          resolvePromise(Object.freeze([]));
+          return;
+        }
+        const parsed = parseBridgeOutput(stdout);
+        const list = Array.isArray(parsed?.extensions) ? parsed.extensions : [];
+        resolvePromise(Object.freeze(list.filter((entry) => typeof entry === 'string' && entry !== '')));
+      });
+    });
+    return pending;
+  };
+}
+
+/**
+ * Build the async extractor the ingest loop can inject.
+ *
+ * The returned function has the same call shape as the bundled `extractText`
+ * (`({ name, bytes })`), plus it is `async` — `ingest.mjs` awaits it, which is what lets one
+ * call site serve both the pure-JS text path and this one.
+ */
+export function createExternalExtractor({
+  pythonPath,
+  bridgePath = defaultBridgePath(),
+  extensions = null,
+  limits = {},
+  tempRoot = null,
+} = {}) {
+  const { maxInputBytes, maxTextBytes, timeoutMs, maxBufferBytes } = { ...EXTERNAL_EXTRACT_LIMITS, ...limits };
+  const admitted = extensions === null ? null : new Set(extensions.map((entry) => String(entry).toLowerCase()));
+  if (typeof pythonPath !== 'string' || pythonPath === '') return null;
+
+  return async function extractWithBridge({ name, bytes } = {}) {
+    const base = typeof name === 'string' ? name : '';
+    const extension = base.includes('.') ? base.slice(base.lastIndexOf('.') + 1).toLowerCase() : '';
+    if (extension === '') return refusal('KB_EXTRACT_UNSUPPORTED_KIND', 'unsupported-name');
+    if (admitted !== null && !admitted.has(extension)) {
+      return refusal('KB_EXTRACT_UNSUPPORTED_KIND', 'unsupported-extension');
+    }
+    const view = bytes instanceof Uint8Array ? bytes : null;
+    if (view === null) return refusal('KB_EXTRACT_UNSUPPORTED_KIND', 'unsupported-bytes');
+    if (view.byteLength > maxInputBytes) return refusal('KB_EXTRACT_EXTRACTOR_FAILED', 'input-too-large');
+
+    const directory = await mkdtemp(join(tempRoot ?? tmpdir(), 'kb-extract-'));
+    const artifact = join(directory, `artifact.${extension}`);
+    try {
+      await writeFile(artifact, view);
+      const stdout = await new Promise((resolvePromise, rejectPromise) => {
+        execFile(pythonPath, [bridgePath, artifact], {
+          timeout: timeoutMs,
+          windowsHide: true,
+          maxBuffer: maxBufferBytes,
+          encoding: 'utf8',
+        }, (error, out) => {
+          // 桥对"解析失败"是**非零退出 + 合法 JSON**（`ok:false`），所以有 error 时先看
+          // stdout 能不能解析：能解析就是一次回答，不能解析才是真的失败（解释器不存在、
+          // 超时被杀、进程崩溃）。早先这里判断 `out === undefined`，而 Node 在失败时给的是
+          // 空字符串而不是 undefined，于是"解释器不存在"被误报成"桥的输出读不懂"——两个
+          // 完全不同的运维动作（装解释器 vs 查桥）。
+          if (error) {
+            if (parseBridgeOutput(out) !== null) {
+              resolvePromise(out);
+              return;
+            }
+            rejectPromise(error);
+            return;
+          }
+          resolvePromise(out);
+        });
+      });
+      const parsed = parseBridgeOutput(stdout);
+      if (parsed === null) return refusal('KB_EXTRACT_EXTRACTOR_FAILED', 'bridge-output-unreadable');
+      if (parsed.ok !== true) {
+        const code = parsed.code === 'UNSUPPORTED_EXTENSION' ? 'KB_EXTRACT_UNSUPPORTED_KIND' : 'KB_EXTRACT_EXTRACTOR_FAILED';
+        return refusal(code, typeof parsed.reason === 'string' ? parsed.reason : 'extractor-refused');
+      }
+      const text = typeof parsed.text === 'string' ? parsed.text : '';
+      if (text.trim() === '') {
+        // 空正文不是"成功但没有内容"：它多半是扫描件，必须让调用方看见，而不是安静地
+        // 存一条搜不到的文档记录。
+        return Object.freeze({
+          ok: true,
+          text: '',
+          truncated: false,
+          empty: true,
+          ...(parsed.meta !== null && typeof parsed.meta === 'object' ? { meta: parsed.meta } : {}),
+        });
+      }
+      const truncated = parsed.truncated === true || text.length > maxTextBytes;
+      return Object.freeze({
+        ok: true,
+        text: truncated && text.length > maxTextBytes ? text.slice(0, maxTextBytes) : text,
+        truncated,
+        ...(parsed.meta !== null && typeof parsed.meta === 'object' ? { meta: parsed.meta } : {}),
+      });
+    } catch (error) {
+      // Windows 上超时的形状是 `{ killed: true, signal: 'SIGTERM', code: null }`，
+      // 只看 `code` 会把它归到"未知失败"。
+      if (error?.killed === true || error?.signal === 'SIGTERM' || error?.code === 'ETIMEDOUT') {
+        return refusal('KB_EXTRACT_EXTRACTOR_TIMEOUT', 'timeout');
+      }
+      const code = typeof error?.code === 'string' ? error.code : 'unknown';
+      if (code === 'ENOENT') return refusal('KB_EXTRACT_EXTRACTOR_UNAVAILABLE', 'python-not-found');
+      return refusal('KB_EXTRACT_EXTRACTOR_FAILED', code);
+    } finally {
+      await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    }
+  };
+}

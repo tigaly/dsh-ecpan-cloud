@@ -16,7 +16,12 @@ const manifest = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'
 
 assert.equal(manifest.name, '@tigaly/dsh-ecpan-cloud');
 assert.equal(manifest.private, false);
-assert.equal(manifest.version, '0.2.0');
+// 版本号的**形状**是契约，具体数字不是：这里曾经写死 `'0.2.0'`，之后每发一次版
+// `npm run check` 都红，门禁因此变成"已知红灯"，谁也不再读它 —— 一个永远失败的门禁
+// 等于没有门禁。真正要保证的是：合法语义化版本、与 lockfile 一致、且不是占位符。
+assert.match(manifest.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u,
+  'manifest.version must be a plain semantic version');
+assert.notEqual(manifest.version, '0.0.0', 'manifest.version must not be a placeholder');
 assert.equal(manifest.type, 'module');
   assert.equal(manifest.main, './lib/index.js');
   assert.equal(manifest.exports?.['.'], './lib/index.js');
@@ -85,7 +90,14 @@ assert.doesNotMatch(bundle, /(?:from\s*|import\s*)["']@ecpan\//u,
 
 const exported = await import(pathToFileURL(lib).href);
 assert.equal(exported.name, 'ecpan-cloud');
-assert.deepEqual(exported.inject, ['ecpanClient']);
+// `inject` 必须**为空**：声明 `ecpanClient` 会让本插件在上游连接器没起来时永远 pending，
+// 而连接器把 `ecpanClient` 提供出来的时间点本来就晚于本插件的 apply（冷启动实测差约
+// 300ms）。所以这里断言"不要硬依赖"，同时确认懒解析存在——否则协议一改回去，
+// 面板就会重新变成"未就绪"，而那种静默降级没有任何测试会失败。
+assert.deepEqual(exported.inject, [],
+  'the plugin must not hard-depend on ecpanClient; it resolves the client lazily');
+assert.ok(bundle.includes("ctx.get('ecpanClient')") || bundle.includes('get("ecpanClient")'),
+  'the bundle must still resolve ecpanClient lazily at call time');
 assert.equal(typeof exported.apply, 'function');
 assert.equal(typeof exported.installEcpanCloud, 'function');
   assert.equal(typeof exported.createEcpanCloudService, 'function');

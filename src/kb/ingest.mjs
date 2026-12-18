@@ -103,7 +103,7 @@ export const KB_INGEST_LIMITS = Object.freeze({
   maxBytes: 256 * 1024 * 1024,
   // 与云盘 lister 的上限保持一致：实测这个空间比 6 层深，默认 6 会让 347 个文件
   // 永远进不了索引，而 `stopReason` 仍报 max-depth——看起来像抓完了。
-  maxDepth: 12,
+  maxDepth: 40,
 });
 
 /** The failure vocabulary of this module. */

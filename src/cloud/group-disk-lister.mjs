@@ -50,7 +50,7 @@ import { CloudError } from '../contract/index.mjs';
  * 而 `stopReason` 一直是 `max-depth`，看起来却像"抓完了"。上限可以保护一次调用，
  * 但不该把文件藏起来：这里放到 12，调用方仍可用 `maxDepth` 自己收窄。
  */
-export const GROUP_DISK_LIMITS = Object.freeze({ maxPageSize: 50, maxPage: 100, maxDepth: 12 });
+export const GROUP_DISK_LIMITS = Object.freeze({ maxPageSize: 50, maxPage: 100, maxDepth: 40 });
 
 /** The exact portal endpoint the injected `fetchGroupList` must post to. */
 export const GROUP_DISK_LIST_PATH = '/drive/service/group/group?func=group:groupList';

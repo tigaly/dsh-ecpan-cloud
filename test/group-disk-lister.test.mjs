@@ -384,7 +384,7 @@ test('the limits are frozen at the measured values', () => {
   // maxDepth 从 6 提到 12 是**实测驱动**的改动，不是宽松：放开页请求上限后同一棵树
   // filesSeen 从 1334 涨到 1681（347 个文件在 6 层以下），stopReason 却一直是 max-depth，
   // 表现为"看着抓完了"。断言仍然冻结具体数值，这样下次改动必须显式改这条。
-  assert.deepEqual({ ...GROUP_DISK_LIMITS }, { maxPageSize: 50, maxPage: 100, maxDepth: 12 });
+  assert.deepEqual({ ...GROUP_DISK_LIMITS }, { maxPageSize: 50, maxPage: 100, maxDepth: 40 });
   assert.equal(Object.isFrozen(GROUP_DISK_LIMITS), true);
 });
 

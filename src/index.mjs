@@ -210,7 +210,7 @@ const KB_INDEX_COMMAND_CHUNK = 50;
  * files is not a safety limit, it is a correctness bug — the schema's default stays 6
  * (so callers see the documented behaviour) and this only raises what a caller may ask for.
  */
-const KB_MAX_DEPTH = 12;
+const KB_MAX_DEPTH = 40;
 const KB_MAX_ITEMS_PER_ROOT = 2_000;
 const KB_MAX_ROOTS = 4;
 

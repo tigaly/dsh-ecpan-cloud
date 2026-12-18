@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import TestRenderer from 'react-test-renderer';
 
-import { EcpanCloudPanel } from '../../src/client/panel.mjs';
+import { EcpanCloudPanel, grantNeedsAttention } from '../../src/client/panel.mjs';
 import { en, translator, zh } from '../../src/client/locales.mjs';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -82,6 +82,8 @@ function fakeRemote({ grants = [GRANT], account = {}, config = baseConfig(), pro
       state.grants[index] = grant;
       return { grant, providerMapping: from === providerId ? null : { from, to: providerId } };
     },
+    // The two methods the removed 授权群 picker used. They stay on the Host (other
+    // callers may use them); the panel must simply never call them again.
     async groupsSearch(providerId, keyword) {
       calls.push(['groupsSearch', providerId, keyword]);
       return { items: [{ userId: '456', groupId: '456', kind: 'group', name: `研发-${keyword}`, base: `研发-${keyword}`, label: `研发-${keyword}`, memberCount: 8, deptName: '8 人' }], hasMore: false };
@@ -132,42 +134,12 @@ function panel(remote, locale = 'zh') {
   return React.createElement(EcpanCloudPanel, { remote, locale });
 }
 
-async function settle(ms = 0) {
-  await act(() => new Promise((resolve) => { setTimeout(resolve, ms); }));
-}
-
-async function waitFor(predicate, { timeout = 2500, step = 25 } = {}) {
-  const startedAt = Date.now();
-  while (Date.now() - startedAt <= timeout) {
-    if (predicate()) return true;
-    await settle(step);
-  }
-  return Boolean(predicate());
-}
-
-async function typeGroup(tree, value) {
-  await act(() => one(tree, 'group-query').props.onChange({ target: { value } }));
-}
-
-function groupSearchCalls(calls) {
-  return calls.filter((call) => call[0] === 'groupsSearch');
-}
-
-function styleText(tree) {
-  return tree.root.findAll((node) => node.type === 'style')[0]?.props?.children ?? '';
-}
-
-function cssRule(css, selector) {
-  const found = [...css.matchAll(/([^{}]+)\{([^}]*)\}/gu)].find(([, selectors]) => (
-    selectors.split(',').some((part) => part.trim() === selector)
-  ));
-  assert.ok(found, `缺少 CSS 规则 ${selector}`);
-  return found[2];
-}
-
-function cssDeclaration(body, name) {
-  const declaration = body.split(';').map((part) => part.trim()).find((part) => part.startsWith(`${name}:`));
-  return declaration?.slice(name.length + 1).trim();
+/** Text of a rendered node, without walking React's own (circular) fibers. */
+function textOf(node) {
+  if (node === null || node === undefined || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join('');
+  return textOf(node.props?.children);
 }
 
 test('Remote 缺失时只显示明确错误，不渲染配置或 Grant 假数据', async (t) => {
@@ -188,12 +160,10 @@ test('mounted=false 时不读取会拒绝未授权访问的 Remote 属性', asyn
   assert.match(JSON.stringify(tree.toJSON()), /Host 未暴露云内容管理 Remote/u);
 });
 
-test('面板加载账号、四个内容域与 Grant 的精确资源/修改次数', async (t) => {
+test('面板加载账号与 Grant 的精确资源/修改次数', async (t) => {
   const { remote } = fakeRemote();
   const tree = await render(t, panel(remote));
   assert.equal(one(tree, 'account-name').children.join(''), 'Account A');
-  assert.equal(one(tree, 'config-enabled').props.checked, false);
-  for (const domain of ['drive', 'groups', 'collaboration', 'knowledge']) assert.equal(byTestId(tree, `config-domain-${domain}`).length, 1);
   assert.equal(one(tree, 'grant-row-grant-1').props['data-enabled'], true);
   const text = JSON.stringify(tree.toJSON());
   assert.match(text, /drive\.read/u);
@@ -201,7 +171,121 @@ test('面板加载账号、四个内容域与 Grant 的精确资源/修改次数
   assert.match(text, /修改次数/u);
 });
 
-test('多 provider 切换会读取所选 provider 的快照', async (t) => {
+/**
+ * 「授权群」与「云盘群组空间」两个分区退场：前者只在策略面板里授权，后者就是
+ * 「知识库来源」本身（`sourcesAdd` 在后台写同一份白名单）。总开关与四个内容域开关
+ * 必须留下——它们是用户唯一能"关掉云访问"的路径。
+ */
+test('授权群与云盘空间白名单不再渲染，也不调用授权群搜索；总开关与四个内容域开关仍在', async (t) => {
+  const { remote, calls } = fakeRemote();
+  const tree = await render(t, panel(remote));
+  for (const id of ['group-query', 'group-disks', 'group-disk-input', 'group-disk-pick', 'group-disk-add',
+    'groups-empty', 'group-feedback']) {
+    assert.equal(byTestId(tree, id).length, 0, `${id} 必须不再出现`);
+  }
+  assert.equal(one(tree, 'config-enabled').props.checked, false);
+  for (const domain of ['drive', 'groups', 'collaboration', 'knowledge']) {
+    assert.equal(byTestId(tree, `config-domain-${domain}`).length, 1, `${domain} 域开关必须仍在`);
+  }
+  assert.equal(calls.some((call) => call[0] === 'groupsSearch' || call[0] === 'groupsResolve'), false);
+  assert.equal(calls.some((call) => call[0] === 'settingsSet'), false, '不拨开关就不该写配置');
+  // 账号卡、来源面板与开关卡片仍然在：删掉的是两个分区，不是这一页。
+  assert.equal(byTestId(tree, 'account-card').length, 1);
+  assert.equal(byTestId(tree, 'sources-panel').length, 1);
+  assert.equal(byTestId(tree, 'config-form').length, 1);
+});
+
+test('开启总开关必须先确认，确认后才发送 settingsSet', async (t) => {
+  const { remote, calls } = fakeRemote();
+  const tree = await render(t, panel(remote));
+  await act(() => one(tree, 'config-enabled').props.onChange({ target: { checked: true } }));
+  await act(() => one(tree, 'config-form').props.onSubmit({ preventDefault() {} }));
+  assert.equal(byTestId(tree, 'config-confirm').length, 1);
+  assert.equal(calls.some((call) => call[0] === 'settingsSet'), false);
+  await act(() => one(tree, 'config-confirm-save').props.onClick());
+  const saved = calls.find((call) => call[0] === 'settingsSet');
+  assert.equal(saved[2].enabled, true);
+  assert.equal(saved[2].personal.mode, 'directOnly');
+  assert.match(textOf(one(tree, 'config-feedback')), /云内容开关已保存/u);
+});
+
+test('只缩小范围不需确认；保存时原样带回授权群与云盘空间白名单', async (t) => {
+  const { remote, calls } = fakeRemote({
+    config: baseConfig({
+      enabled: true,
+      domains: { drive: false, groups: false, collaboration: false, knowledge: true },
+      groups: { authorizedGroupIds: ['123'] },
+      groupDisks: { authorizedSpaceIds: ['750780'] },
+    }),
+  });
+  const tree = await render(t, panel(remote));
+  await act(() => one(tree, 'config-domain-knowledge').props.onChange({ target: { checked: false } }));
+  await act(() => one(tree, 'config-form').props.onSubmit({ preventDefault() {} }));
+  assert.equal(byTestId(tree, 'config-confirm').length, 0, '从开到关是缩小范围，不需要确认');
+  const saved = calls.find((call) => call[0] === 'settingsSet');
+  assert.equal(saved[2].domains.knowledge, false);
+  assert.equal(saved[2].enabled, true);
+  // 分区删了，数据不能丢：两个白名单都原样写回。
+  assert.deepEqual(saved[2].groups, { authorizedGroupIds: ['123'] });
+  assert.deepEqual(saved[2].groupDisks, { authorizedSpaceIds: ['750780'] });
+});
+
+test('配置保存成功反馈在切换 provider 后不会残留到新页面', async (t) => {
+  const { remote } = fakeRemote({
+    providers: [
+      { providerId: 'bot-1', connected: true, ready: true },
+      { providerId: 'bot-2', connected: true, ready: true },
+    ],
+  });
+  const tree = await render(t, panel(remote));
+  await act(() => one(tree, 'config-enabled').props.onChange({ target: { checked: true } }));
+  await act(() => one(tree, 'config-form').props.onSubmit({ preventDefault() {} }));
+  await act(() => one(tree, 'config-confirm-save').props.onClick());
+  assert.equal(byTestId(tree, 'config-feedback').length, 1);
+  await act(() => one(tree, 'grant-edit-grant-1').props.onClick());
+  await act(() => one(tree, 'provider-select').props.onChange({ target: { value: 'bot-2' } }));
+  assert.equal(byTestId(tree, 'grant-editor').length, 0);
+  assert.equal(byTestId(tree, 'config-feedback').length, 0);
+});
+
+test('Grant 区在默认折叠的排障区里，摘要给出条数', async (t) => {
+  const { remote } = fakeRemote({ grants: [GRANT, { ...GRANT, grantId: 'grant-2', callerId: 'iface:two' }] });
+  const tree = await render(t, panel(remote));
+  const details = one(tree, 'grants-advanced');
+  assert.equal(details.type, 'details', '排障区必须是原生 details，键盘可直接展开');
+  assert.equal(details.props.open, undefined, '默认折叠');
+  const summary = details.findAll((node) => node.type === 'summary')[0];
+  assert.match(textOf(summary), /高级 \/ 排障/u);
+  assert.match(textOf(summary), /插件访问授权（2 条）/u);
+  // 没有待处理项时不出现徽标。
+  assert.equal(byTestId(tree, 'grants-attention').length, 0);
+  // 折叠不影响内容存在：授权行、编辑器入口都还在树里。
+  assert.equal(byTestId(tree, 'grant-row-grant-1').length, 1);
+  assert.equal(byTestId(tree, 'grant-add').length, 1);
+});
+
+test('折叠状态下也直接标出需要处理的授权（旧账号 / 待确认）', async (t) => {
+  const legacy = { ...GRANT, grantId: 'grant-old', cloudSubject: null, enabled: false, migrationState: 'needs-account-confirmation' };
+  const stale = { ...GRANT, grantId: 'grant-stale', accountEpoch: 0 };
+  const { remote } = fakeRemote({ grants: [GRANT, legacy, stale] });
+  const tree = await render(t, panel(remote));
+  const badge = one(tree, 'grants-attention');
+  assert.equal(badge.props['data-tone'], 'warning');
+  assert.match(textOf(badge), /2 条需要处理/u);
+
+  assert.equal(grantNeedsAttention(GRANT, { ready: true, providerId: 'bot-1', cloudSubject: 'u-alpha', accountEpoch: 1 }), false);
+  assert.equal(grantNeedsAttention(legacy, { ready: true, providerId: 'bot-1', cloudSubject: 'u-alpha', accountEpoch: 1 }), true);
+  assert.equal(grantNeedsAttention(stale, { ready: true, providerId: 'bot-1', cloudSubject: 'u-alpha', accountEpoch: 1 }), true);
+  // 账号没就绪时不能把任何一条判成"旧账号"：那时没有可比对的当前批次。
+  assert.equal(grantNeedsAttention(stale, { ready: false }), false);
+});
+
+test('只有一个账号时不渲染账号下拉；多 provider 时可切换并读取所选快照', async (t) => {
+  const single = fakeRemote();
+  const singleTree = await render(t, panel(single.remote));
+  assert.equal(byTestId(singleTree, 'provider-select').length, 0, '只有一项的 select 只是噪音');
+  assert.match(textOf(one(singleTree, 'account-card')), /bot-1/u, '账号标识仍在技术信息里');
+
   const { remote, calls } = fakeRemote({
     providers: [
       { providerId: 'bot-1', connected: true, ready: true },
@@ -255,208 +339,10 @@ test('编辑与冲突反馈中切换 provider：旧编辑器和提交入口不�
   assert.equal(byTestId(tree, 'grant-editor-error').length, 0);
   assert.equal(byTestId(tree, 'cloud-failure').length, 0);
   assert.equal(byTestId(tree, 'grant-feedback').length, 0);
-  assert.equal(byTestId(tree, 'config-feedback').length, 0);
   assert.equal(attemptedUpdates.length, 1, '切换后不能再次提交旧草稿');
   assert.equal(byTestId(tree, 'grant-row-grant-bot-2').length, 1);
   await act(() => one(tree, 'grant-add').props.onClick());
   assert.equal(one(tree, 'grant-caller').props.value, '', '新建编辑器也不能继承旧 caller');
-});
-
-test('配置保存成功反馈在切换 provider 后不会残留到新页面', async (t) => {
-  const { remote } = fakeRemote({
-    providers: [
-      { providerId: 'bot-1', connected: true, ready: true },
-      { providerId: 'bot-2', connected: true, ready: true },
-    ],
-  });
-  const tree = await render(t, panel(remote));
-  await act(() => one(tree, 'config-enabled').props.onChange({ target: { checked: true } }));
-  await act(() => one(tree, 'config-form').props.onSubmit({ preventDefault() {} }));
-  await act(() => one(tree, 'config-confirm-save').props.onClick());
-  assert.equal(byTestId(tree, 'config-feedback').length, 1);
-  await act(() => one(tree, 'grant-edit-grant-1').props.onClick());
-  await act(() => one(tree, 'provider-select').props.onChange({ target: { value: 'bot-2' } }));
-  assert.equal(byTestId(tree, 'grant-editor').length, 0);
-  assert.equal(byTestId(tree, 'config-feedback').length, 0);
-});
-
-test('开启总开关必须先确认，确认后才发送 settingsSet', async (t) => {
-  const { remote, calls } = fakeRemote();
-  const tree = await render(t, panel(remote));
-  await act(() => one(tree, 'config-enabled').props.onChange({ target: { checked: true } }));
-  await act(() => one(tree, 'config-form').props.onSubmit({ preventDefault() {} }));
-  assert.equal(byTestId(tree, 'config-confirm').length, 1);
-  assert.equal(calls.some((call) => call[0] === 'settingsSet'), false);
-  await act(() => one(tree, 'config-confirm-save').props.onClick());
-  const saved = calls.find((call) => call[0] === 'settingsSet');
-  assert.equal(saved[2].enabled, true);
-  assert.equal(saved[2].personal.mode, 'directOnly');
-  assert.match(JSON.stringify(tree.toJSON()), /云内容与授权群设置已保存/u);
-});
-
-test('云盘群组空间白名单：手输数字 id 进 groupDisks，g 前缀被拒，IM 群列表保持独立', async (t) => {
-  // 这条覆盖一个真实缺口：面板曾经能在 Grant 里选 group-disk 资源，却没有任何地方授权那个
-  // 空间，于是 evaluateCloudAccess 永远答 GROUP_NOT_AUTHORIZED；客户端 normalizer 也不认识
-  // groupDisks，面板一保存就把手改的授权抹掉。两者叠加等于"Grant 建得再对也读不到一个字"。
-  const { remote, calls } = fakeRemote({
-    config: baseConfig({
-      enabled: true,
-      domains: { drive: false, groups: false, collaboration: false, knowledge: true },
-    }),
-  });
-  const tree = await render(t, panel(remote));
-
-  assert.equal(byTestId(tree, 'group-disks-empty').length, 1, '默认是空列表，且要说明留空=不授权任何空间');
-  // `g750780` 是 IM 群 id 的写法：同一个数字在这条线上不是云盘空间，必须被拒而不是归一。
-  await act(() => one(tree, 'group-disk-input').props.onChange({ target: { value: 'g750780' } }));
-  await act(() => one(tree, 'group-disk-add').props.onClick());
-  assert.equal(byTestId(tree, 'group-disk-remove-750780').length, 0, 'g 前缀不得被接受');
-
-  await act(() => one(tree, 'group-disk-input').props.onChange({ target: { value: ' 750780 ' } }));
-  await act(() => one(tree, 'group-disk-add').props.onClick());
-  assert.equal(one(tree, 'group-disk-remove-750780').props['aria-label'], '移除空间 750780');
-
-  await act(() => one(tree, 'config-form').props.onSubmit({ preventDefault() {} }));
-  const saved = calls.find((call) => call[0] === 'settingsSet');
-  assert.deepEqual(saved[2].groupDisks, { authorizedSpaceIds: ['750780'] },
-    '空间授权必须真的提交上去，否则 Grant 永远过不了 GROUP_NOT_AUTHORIZED');
-  assert.deepEqual(saved[2].groups, { authorizedGroupIds: [] }, 'IM 群白名单与空间白名单互不影响');
-});
-
-test('授权群输入即搜、结果添加、名称解析与移除，不再渲染搜索/添加按钮组', async (t) => {
-  const { remote, calls } = fakeRemote();
-  const tree = await render(t, panel(remote));
-  assert.equal(byTestId(tree, 'group-search').length, 0);
-  assert.equal(byTestId(tree, 'group-add-id').length, 0);
-  await typeGroup(tree, '  云  ');
-  assert.equal(groupSearchCalls(calls).length, 0, '输入事件不应绕过 300ms 防抖立即发搜索');
-  await waitFor(() => groupSearchCalls(calls).length === 1);
-  await waitFor(() => byTestId(tree, 'group-hit-456').length === 1);
-  assert.deepEqual(groupSearchCalls(calls)[0], ['groupsSearch', 'bot-1', '云']);
-  assert.equal(byTestId(tree, 'group-hit-456').length, 1);
-  await act(() => one(tree, 'group-hit-456').props.onClick());
-  assert.equal(one(tree, 'group-remove-456').props['aria-label'], '移除授权群 研发-云');
-  await act(() => one(tree, 'group-remove-456').props.onClick());
-  assert.equal(byTestId(tree, 'groups-empty').length, 1);
-});
-
-test('授权群搜索框为白色语义层、灰色容器底衬并带 1px 清晰边框', async (t) => {
-  const { remote } = fakeRemote();
-  const tree = await render(t, panel(remote));
-  const css = styleText(tree);
-  const chips = cssRule(css, '.ecpan-cloud__chips');
-  const input = cssRule(css, '.ecpan-cloud__search .ecpan-cloud__input');
-  assert.equal(cssDeclaration(chips, 'background'), 'var(--dsw-alias-bg-module-platform)');
-  assert.equal(cssDeclaration(input, 'background'), 'var(--dsw-alias-bg-layer-1)');
-  assert.equal(cssDeclaration(input, 'border'), '1px solid var(--dsw-alias-border-l2)');
-  assert.equal(cssDeclaration(cssRule(css, '.ecpan-cloud__chip'), 'background'), 'var(--dsw-alias-bg-layer-1)');
-});
-
-test('授权群连续键入按 300ms 防抖合并，清空/纯空白不搜索且立即清结果', async (t) => {
-  const { remote, calls } = fakeRemote();
-  const tree = await render(t, panel(remote));
-  await typeGroup(tree, '云');
-  await typeGroup(tree, '云空');
-  await typeGroup(tree, '  云空间  ');
-  await settle(150);
-  assert.equal(groupSearchCalls(calls).length, 0);
-  await waitFor(() => groupSearchCalls(calls).length === 1);
-  await settle(400);
-  assert.equal(groupSearchCalls(calls).length, 1, '快速键入只应搜索最终关键字一次');
-  assert.equal(groupSearchCalls(calls)[0][2], '云空间');
-  assert.equal(byTestId(tree, 'group-hit-456').length, 1);
-
-  await typeGroup(tree, '');
-  assert.equal(byTestId(tree, 'group-hit-456').length, 0);
-  await typeGroup(tree, '   ');
-  await settle(400);
-  assert.equal(groupSearchCalls(calls).length, 1, '空/纯空白输入不应再发搜索');
-  assert.equal(byTestId(tree, 'group-feedback').length, 0, '空输入不应刷请先输入警告');
-});
-
-test('授权群乱序响应不会用旧关键字覆盖新结果，搜索中输入仍可编辑', async (t) => {
-  const pending = new Map();
-  const { remote } = fakeRemote({
-    methods: {
-      groupsSearch(providerId, keyword) {
-        return new Promise((resolve) => { pending.set(keyword, resolve); });
-      },
-    },
-  });
-  const tree = await render(t, panel(remote));
-  await typeGroup(tree, '旧');
-  await waitFor(() => pending.has('旧'));
-  assert.equal(one(tree, 'group-query').props.disabled, false);
-  assert.equal(one(tree, 'group-query').props['aria-busy'], true);
-  await typeGroup(tree, '新');
-  await waitFor(() => pending.has('新'));
-
-  pending.get('新')({ items: [{ userId: '456', base: '新群' }] });
-  await settle();
-  pending.get('旧')({ items: [{ userId: '999', base: '旧群' }] });
-  await settle(50);
-  assert.equal(byTestId(tree, 'group-hit-456').length, 1);
-  assert.equal(byTestId(tree, 'group-hit-999').length, 0);
-  assert.equal(one(tree, 'group-query').props['aria-busy'], undefined);
-});
-
-test('授权群中文输入法组合期不搜索，组合结束只搜索最终文本', async (t) => {
-  const { remote, calls } = fakeRemote();
-  const tree = await render(t, panel(remote));
-  const input = one(tree, 'group-query');
-  await act(() => input.props.onCompositionStart({}));
-  await typeGroup(tree, 'yun');
-  await settle(400);
-  assert.equal(groupSearchCalls(calls).length, 0);
-  await act(() => input.props.onCompositionEnd({ target: { value: '云' } }));
-  await waitFor(() => groupSearchCalls(calls).length === 1);
-  assert.equal(groupSearchCalls(calls)[0][2], '云');
-});
-
-test('授权群保留 combobox 与 ↓/Enter/Escape，选择后清空不触发空搜索', async (t) => {
-  const { remote, calls } = fakeRemote();
-  const tree = await render(t, panel(remote));
-  const input = one(tree, 'group-query');
-  assert.equal(input.props.role, 'combobox');
-  assert.equal(input.props['aria-autocomplete'], 'list');
-  await typeGroup(tree, '云');
-  await waitFor(() => byTestId(tree, 'group-hit-456').length === 1);
-  await act(() => one(tree, 'group-query').props.onKeyDown({ key: 'Escape', preventDefault() {} }));
-  assert.equal(byTestId(tree, 'group-hit-456').length, 0);
-
-  await typeGroup(tree, '云');
-  await waitFor(() => byTestId(tree, 'group-hit-456').length === 1);
-  await act(() => one(tree, 'group-query').props.onKeyDown({ key: 'ArrowDown', preventDefault() {} }));
-  await act(() => one(tree, 'group-query').props.onKeyDown({ key: 'Enter', preventDefault() {} }));
-  assert.equal(byTestId(tree, 'group-remove-456').length, 1);
-  assert.equal(one(tree, 'group-query').props.value, '');
-  await settle(400);
-  assert.equal(groupSearchCalls(calls).length, 2, '选择后的清空不应触发空搜索');
-});
-
-test('授权群只保留单输入框，裸 ID 不能绕过真实搜索命中添加', async (t) => {
-  const { remote } = fakeRemote();
-  const tree = await render(t, panel(remote));
-  const searchRow = tree.root.findAll((node) => node.props?.className === 'ecpan-cloud__search')[0];
-  assert.equal(searchRow.findAll((node) => node.type === 'input').length, 1);
-  assert.equal(searchRow.findAll((node) => node.type === 'button').length, 0);
-  assert.equal(one(tree, 'group-query').props.placeholder, '输入群名搜索');
-
-  await typeGroup(tree, 'g123');
-  await waitFor(() => byTestId(tree, 'group-hit-456').length === 1);
-  await act(() => one(tree, 'group-query').props.onKeyDown({ key: 'Enter', preventDefault() {} }));
-  assert.equal(byTestId(tree, 'group-remove-123').length, 0, '输入裸 ID 不得直接写入授权群');
-  assert.equal(byTestId(tree, 'group-remove-456').length, 1, 'Enter 只能选择目录返回的真实命中');
-});
-
-test('仅缩小群边界不需开启确认，保存时发送完整授权群列表', async (t) => {
-  const { remote, calls } = fakeRemote({ config: baseConfig({ enabled: true, groups: { authorizedGroupIds: ['123'] } }) });
-  const tree = await render(t, panel(remote));
-  await act(() => one(tree, 'group-remove-123').props.onClick());
-  await act(() => one(tree, 'config-form').props.onSubmit({ preventDefault() {} }));
-  const saved = calls.find((call) => call[0] === 'settingsSet');
-  assert.deepEqual(saved[2].groups.authorizedGroupIds, []);
-  assert.equal(byTestId(tree, 'config-confirm').length, 0);
 });
 
 test('新建 Grant 编辑 caller/scope/资源后提交，始终 enabled=false', async (t) => {
@@ -594,8 +480,13 @@ test('RemoteResult ok:false 的 GRANT_ACCOUNT_CHANGED 显示专用错误而非�
 
 test('中英文 UI 字典键完全一致，未知语言回落中文', () => {
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
-  assert.equal(translator('zh-CN')('title'), '云空间内容与访问授权');
-  assert.equal(translator('en-US')('title'), 'Cloud Space content and Grants');
-  assert.equal(translator('fr')('title'), '云空间内容与访问授权');
+  assert.equal(translator('zh-CN')('spacePageTitle'), '云空间');
+  assert.equal(translator('en-US')('spacePageTitle'), 'Cloud Space');
+  assert.equal(translator('fr')('spacePageTitle'), '云空间');
   assert.equal(translator('zh')('revision', { revision: 7 }), '修改次数 7');
+  // 已删除的分区文案不得留在字典里：它们是没人渲染的翻译面。
+  for (const removed of ['groupsTitle', 'groupDisksTitle', 'groupSearchLabel', 'sourcesAdvanced', 'title', 'description']) {
+    assert.equal(Object.hasOwn(zh, removed), false, `${removed} 应随表单一起删除`);
+    assert.equal(Object.hasOwn(en, removed), false, `${removed} 应随表单一起删除`);
+  }
 });

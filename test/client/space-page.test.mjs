@@ -133,6 +133,60 @@ async function render(t, element) {
   return tree;
 }
 
+async function settle(ms = 0) {
+  await TestRenderer.act(async () => { await new Promise((resolve) => { setTimeout(resolve, ms); }); });
+}
+
+async function waitFor(predicate, { timeout = 2500, step = 25 } = {}) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt <= timeout) {
+    if (predicate()) return true;
+    await settle(step);
+  }
+  return Boolean(predicate());
+}
+
+/** A cloud Remote whose first load reaches `ready`, so every card is rendered. */
+function readyCloud() {
+  const ok = (value) => ({ ok: true, value });
+  return {
+    async status() {
+      return ok({ contractVersion: 1, providers: [{ providerId: 'bot-1', connected: true, ready: true }] });
+    },
+    async settingsGet() {
+      return ok({
+        providerId: 'bot-1',
+        config: {
+          providerId: 'bot-1', enabled: true,
+          domains: { drive: false, groups: false, collaboration: false, knowledge: true },
+          personal: { mode: 'directOnly' }, groups: { authorizedGroupIds: [] },
+          groupDisks: { authorizedSpaceIds: [] },
+        },
+        grants: [],
+        account: {
+          providerId: 'bot-1', botId: 'bot-1', cloudSubject: 'u-alpha', displayName: 'Account A', mobile: null,
+          accountEpoch: 1, accountGeneration: 1, ready: true, error: null,
+        },
+      });
+    },
+    async sourcesList() { return ok([]); },
+    async groupDisksList() { return ok([]); },
+  };
+}
+
+function cssRule(css, selector) {
+  const found = [...css.matchAll(/([^{}]+)\{([^}]*)\}/gu)].find(([, selectors]) => (
+    selectors.split(',').some((part) => part.trim() === selector)
+  ));
+  assert.ok(found, `缺少 CSS 规则 ${selector}`);
+  return found[2];
+}
+
+function cssDeclaration(body, name) {
+  const declaration = body.split(';').map((part) => part.trim()).find((part) => part.startsWith(`${name}:`));
+  return declaration?.slice(name.length + 1).trim();
+}
+
 test('主区域与侧栏注册同一个 id，侧栏标题取当前语言', () => {
   const client = fakeClient({ locale: 'zh' });
   const dispose = registerEcpanSpacePage(client.ctx, {});
@@ -177,13 +231,16 @@ test('主页面渲染标题、说明和现有的 EcpanCloudPanel', async (t) => 
   const panel = one(tree, 'space-page-panel');
   const panelRoot = panel.findAll((node) => node.type === 'section'
     && String(node.props?.className ?? '').split(/\s+/u).includes('ecpan-cloud'));
-  assert.equal(panelRoot.length, 1, '面板自带的外壳必须出现在主页面里');
-  // 面板仍以它自己的标题渲染：主页面只是给了它一个位置，没有换掉它。
-  assert.equal(panelRoot[0].props['aria-label'], translator('zh')('title'));
+  assert.equal(panelRoot.length, 0, '面板不再是自带标题的 section：标题由页面给，面板只出卡片');
+  const column = panel.findAll((node) => node.type === 'div'
+    && String(node.props?.className ?? '').split(/\s+/u).includes('ecpan-cloud'));
+  assert.equal(column.length, 1, '面板的列容器必须出现在主页面里');
 
-  // 容器沿用面板的 section 外壳，而不是在这里另写颜色和边框。
+  // 页面根是它自己的外壳（居中列），而不是再套一层面板的卡片边框。
   const page = one(tree, 'space-page');
-  assert.ok(String(page.props.className).split(/\s+/u).includes('ecpan-cloud__section'));
+  assert.ok(String(page.props.className).split(/\s+/u).includes('ecpan-space'));
+  assert.equal(page.props['aria-labelledby'], 'ecpan-cloud-space-title');
+  assert.equal(one(tree, 'space-page-title').type, 'h2');
 });
 
 test('Client 没有注入 t 时主页面仍按自身字典渲染', async (t) => {
@@ -231,6 +288,44 @@ test('页面根在全局 main flex 列内自己承担纵向滚动；无 renderSl
   assert.equal(page.props.style?.minHeight, 0);
   assert.equal(page.props.style?.overflowY, 'auto');
   assert.equal(byTestId(tree, 'space-page-policy').length, 0);
+});
+
+test('策略面板由页面交给 Cloud 面板渲染，位置在云内容开关之后、排障折叠之前', async (t) => {
+  const client = fakeClient({ locale: 'zh' });
+  const dispose = registerEcpanSpacePage(client.ctx, { remote: { ecpanCloud: readyCloud() }, mounted: true });
+  t.after(() => dispose());
+  const Page = client.cellsOf('main')[0].Component;
+  const tree = await render(t, React.createElement(Page, {
+    t: translator('zh'),
+    renderSlot: () => React.createElement('div', { 'data-testid': 'policy-slot-content' }, 'policy'),
+  }));
+  await waitFor(() => byTestId(tree, 'grants-advanced').length === 1);
+
+  // findAll 是先序遍历：这三个的先后就是它们在页面上的先后。
+  const order = tree.root.findAll((node) => typeof node.type === 'string'
+    && ['sources-panel', 'config-form', 'space-page-policy', 'grants-advanced'].includes(node.props?.['data-testid']))
+    .map((node) => node.props['data-testid']);
+  assert.deepEqual(order, ['sources-panel', 'config-form', 'space-page-policy', 'grants-advanced']);
+});
+
+test('整页只有一个列宽并居中；策略面板被页面框成与 Cloud 卡片同形的卡片', async (t) => {
+  const client = fakeClient({ locale: 'zh' });
+  const dispose = registerEcpanSpacePage(client.ctx, {});
+  t.after(() => dispose());
+  const Page = client.cellsOf('main')[0].Component;
+  const tree = await render(t, React.createElement(Page, { t: translator('zh') }));
+  const css = tree.root.findAll((node) => node.type === 'style')[0].props.children;
+
+  const column = cssRule(css, '.ecpan-space__column');
+  assert.equal(cssDeclaration(column, 'max-width'), '960px');
+  assert.equal(cssDeclaration(column, 'margin'), '0 auto', '列必须居中，右侧不能整片留白');
+  // 两个住户各自的 max-width 都必须被页面取消：否则两条右边线永远对不齐。
+  assert.match(css, /\.ecpan-space \.ecpan-cloud\{[^}]*max-width:none/u);
+  assert.match(css, /\.ecpan-space \.ecpan-policy\{[^}]*max-width:none/u);
+  assert.match(css, /\.ecpan-space \.ecpan-policy\{[^}]*border:1px solid var\(--dsw-alias-border-l2\)/u);
+  assert.match(css, /\.ecpan-space \.ecpan-policy\{[^}]*border-radius:12px/u);
+  // 颜色仍然只来自 token。
+  assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b|rgba?\(/u);
 });
 
 test('侧栏图标是内联 SVG，跟随 currentColor 与侧栏尺寸', async (t) => {
@@ -305,7 +400,7 @@ test('layout 在卸载之后才就绪时不再注册任何条目', () => {
   assert.equal(client.sizeOf('sidebar.panellist'), 0);
 });
 
-test('apply 保留插件详情页面板，并把入口一起纳入清理链', async () => {
+test('apply 只注册云空间入口：插件详情页不再留第二份面板，清理链覆盖两处注册', async () => {
   const client = fakeClient({ locale: 'zh' });
   const effects = [];
   const ctx = {
@@ -320,17 +415,15 @@ test('apply 保留插件详情页面板，并把入口一起纳入清理链', as
 
   await apply(ctx);
 
-  // 1) 插件详情页的原面板还在（没有被入口替换掉）。
-  const panelCells = client.cellsOf('plugins.bundle.config');
-  assert.equal(panelCells.length, 1);
-  assert.equal(panelCells[0].spec.key, '@tigaly/dsh-ecpan-cloud');
-  assert.equal(panelCells[0].spec.inject().mounted, true);
-  // 2) 一级入口同时注册好了。
+  // 1) 详情页那份同面板不留：两份都能改配置，用户改完会不一致。
+  assert.equal(client.sizeOf('plugins.bundle.config'), 0);
+  // 2) 一级入口注册好了，且声明了策略子 slot。
   assert.equal(client.cellsOf('main')[0].spec.key, 'ecpan-cloud');
+  assert.deepEqual(client.cellsOf('main')[0].spec.children?.[ECPAN_POLICY_SLOT], { kind: 'single', scope: 'root' });
   assert.equal(client.cellsOf('sidebar.panellist')[0].spec.id, 'ecpan-cloud');
   assert.equal(client.cellsOf('sidebar.panellist')[0].spec.label(), '云空间');
 
-  // 3) 清理链真的覆盖了三处注册：按 effect 的逆序释放后一个都不剩。
+  // 3) 清理链真的覆盖了全部注册：按 effect 的逆序释放后一个都不剩。
   for (let index = effects.length - 1; index >= 0; index -= 1) {
     assert.equal(typeof effects[index], 'function');
     effects[index]();
@@ -347,7 +440,7 @@ test('入口不自己选面板、不监听 DOM、不引外部图标包', async (
   }
   // 复用的是现有面板模块和它的 section 外壳，而不是重写配置界面。
   assert.match(source, /from '\.\/panel\.mjs'/u);
-  assert.match(source, /ecpan-cloud__section/u);
+  assert.match(source, /ecpan-space__column/u);
   assert.match(source, /ECPAN_SPACE_PANEL_ID = 'ecpan-cloud'/u);
   // 不写死颜色：颜色一律来自 Client 的 token 变量（panel.mjs 的样式表）。
   assert.doesNotMatch(source, /#[0-9a-fA-F]{3,8}\b|rgba?\(/u);

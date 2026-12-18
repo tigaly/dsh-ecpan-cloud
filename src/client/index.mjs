@@ -1,5 +1,4 @@
 import React from 'react';
-import { EcpanCloudPanel } from './panel.mjs';
 import { en, NS, zh } from './locales.mjs';
 import { TYPERT_REMOTE } from './remote-contribution.mjs';
 import { createKbToggle } from './kb-toggle.mjs';
@@ -349,8 +348,7 @@ export function registerKbSurfaces(ctx, {
  * at all), so the entry is registered from inside `ctx.inject(['layout'], …)` —
  * the shape the shipped `dsh-workbench` entry uses. That call is only meaningful
  * on a Context: a bare object can neither be asked about the service nor own the
- * fiber, and its slots must not be touched, because the detail-page panel is the
- * part that does not need `layout` and must survive.
+ * fiber, and its slots must not be touched.
  */
 function canAwaitLayout(ctx) {
   return ctx !== null && typeof ctx === 'object'
@@ -359,25 +357,18 @@ function canAwaitLayout(ctx) {
 }
 
 /**
- * Register the detail-page panel and the navigation entry, and return one
- * disposer covering both.
+ * Register the Cloud Space page — the one place this plugin's settings live —
+ * and return one disposer.
  *
- * The panel is registered on `panelScope` — the Context that already resolved
- * `remote.ecpanCloud`, so the registration lives and dies with that injection —
- * while the entry is registered on `entryCtx`, the plugin's own Context: the row
+ * The entry is registered on the plugin's own Context (`entryCtx`): the row
  * exists whether or not the cloud Remote mounted, and it never depends on the
- * nested service.
- *
- * The entry is additive and its failure is refused at `info`: this Client's slot
- * contract not being the one it expects costs a sidebar row, never the panel.
+ * nested service. A Client whose slot contract is not the one the entry expects
+ * costs the sidebar row and the page, and that is refused at `info` rather than
+ * thrown: an unrenderable page must not take the knowledge-base surfaces down
+ * with it.
  */
-function registerManagementSurfaces(panelScope, entryCtx, remote, mounted) {
-  const disposers = [panelScope.slots.inject('plugins.bundle.config', () => panelScope.slots.register({
-    name: 'plugins.bundle.config',
-    key: BUNDLE,
-    locale: NS,
-    inject: () => ({ remote, mounted }),
-  }, EcpanCloudPanel))];
+function registerManagementSurfaces(entryCtx, remote, mounted) {
+  const disposers = [];
   if (canAwaitLayout(entryCtx)) {
     try {
       disposers.push(registerEcpanSpacePage(entryCtx, { remote, mounted }));
@@ -414,21 +405,21 @@ export async function apply(ctx) {
     let registered = false;
     // $mount creates remote.ecpanCloud, but this Context only declares `remote`.
     // Read the new nested service from a Context that explicitly injects it;
-    // otherwise Cordis throws "cannot get property ... without inject" while
-    // React renders the panel and the keyed Slot permanently abdicates it.
-    await ctx.inject(['remote.ecpanCloud', 'slots'], (scoped) => {
+    // otherwise Cordis throws "cannot get property ... without inject" the moment
+    // the page reads the namespace it was handed.
+    await ctx.inject(['remote.ecpanCloud'], (scoped) => {
       const cloud = scoped.get('remote.ecpanCloud');
       if (!cloud || typeof cloud !== 'object') return;
-      const dispose = registerManagementSurfaces(scoped, ctx, { ecpanCloud: cloud }, true);
+      const dispose = registerManagementSurfaces(ctx, { ecpanCloud: cloud }, true);
       ctx.effect(() => dispose, 'ecpan-cloud-ui: management surfaces');
       registered = true;
     });
     if (registered) return;
   } catch (error) {
-    ctx.logger?.warn?.('[ecpan-cloud] Remote mount failed; the panel will show an unavailable notice', error);
+    ctx.logger?.warn?.('[ecpan-cloud] Remote mount failed; the page will show an unavailable notice', error);
   }
 
-  const dispose = registerManagementSurfaces(ctx, ctx, {}, false);
+  const dispose = registerManagementSurfaces(ctx, {}, false);
   ctx.effect(() => dispose, 'ecpan-cloud-ui: management surfaces');
 }
 

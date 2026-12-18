@@ -385,6 +385,173 @@ test('coverage never gets upgraded: a group walk is unknown, only a cursor-backe
 });
 
 /* -------------------------------------------------------------------------- */
+/* 4b. the two passes run concurrently without changing the answer            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The concurrency is an ordering change, not a semantics change. These cases pin
+ * the four things that could have moved with it: which pass starts first, which
+ * hit is admitted first (that decides result order and the source label of a
+ * duplicate), when the allowlist is read, and which failure decides the call.
+ */
+
+test('both passes start together: the local read does not wait for the cloud walk, and metadata is still admitted first', async () => {
+  const events = [];
+  let releaseCloud;
+  const cloudGate = new Promise((resolve) => { releaseCloud = resolve; });
+  const search = createKbSearch({
+    searchKnowledge: async () => {
+      events.push('cloud:start');
+      await cloudGate;
+      events.push('cloud:end');
+      return {
+        hits: [metadataHit({ documentId: 'doc-meta' })],
+        coverage: { complete: false, scannedCount: 9 },
+        roots: [`group-disk-${AUTHORIZED}`],
+      };
+    },
+    readIndex: async () => {
+      events.push('body:start');
+      events.push('body:end');
+      return [bodyHit({ documentId: 'doc-body' })];
+    },
+    authorizedGroupIds: () => {
+      events.push('allowlist');
+      return [AUTHORIZED];
+    },
+    now: () => CLOCK,
+  });
+
+  const pending = search({ query: '规划' });
+  // Flush microtasks and one immediate: a serial body would sit here waiting for
+  // the cloud and never reach `body:start` before `releaseCloud()`.
+  await new Promise((resolve) => { setImmediate(resolve); });
+  assert.deepEqual(
+    events,
+    ['allowlist', 'cloud:start', 'body:start', 'body:end'],
+    'the allowlist is read first, then both passes run; the local pass finishes while the cloud is still out',
+  );
+
+  releaseCloud();
+  const result = await pending;
+  assert.deepEqual(
+    result.hits.map((hit) => hit.documentId),
+    ['doc-meta', 'doc-body'],
+    'result order is the admission order (metadata first), not the completion order',
+  );
+  assert.equal(result.hits[0].source, 'metadata');
+  assert.equal(result.hits[1].source, 'body');
+  assert.deepEqual({ ...result.bodyIndex }, { ok: true, hits: 1 });
+});
+
+test('whichever pass settles first, the answer is identical: merge order, higher score and the scope filter do not follow completion', async () => {
+  const sleep = (milliseconds) => new Promise((resolve) => { setTimeout(resolve, milliseconds); });
+  const metadataHits = () => [
+    metadataHit({ documentId: 'doc-1', score: 1.5 }),
+    metadataHit({ documentId: 'doc-2' }),
+  ];
+  const indexHits = () => [
+    bodyHit({ documentId: 'doc-1', score: 4.25 }),
+    bodyHit({ documentId: 'doc-3' }),
+    bodyHit({ documentId: 'doc-denied', groupId: UNAUTHORIZED }),
+  ];
+  const build = ({ cloudDelay, localDelay }) => createKbSearch({
+    searchKnowledge: async () => {
+      await sleep(cloudDelay);
+      return {
+        hits: metadataHits(),
+        coverage: { complete: false, scannedCount: 16 },
+        roots: [`group-disk-${AUTHORIZED}`],
+      };
+    },
+    readIndex: async () => {
+      await sleep(localDelay);
+      return indexHits();
+    },
+    authorizedGroupIds: () => [AUTHORIZED],
+    now: () => CLOCK,
+  });
+
+  // The local pass used to answer second because it was *called* second. It now
+  // answers first whenever it is faster; neither order may move a field.
+  const localFirst = await build({ cloudDelay: 20, localDelay: 0 })({ query: '规划' });
+  const cloudFirst = await build({ cloudDelay: 0, localDelay: 20 })({ query: '规划' });
+  assert.deepEqual(localFirst, cloudFirst, 'the answer may not depend on which pass settles first');
+  assert.deepEqual(
+    localFirst.hits.map((hit) => hit.documentId),
+    ['doc-1', 'doc-2', 'doc-3'],
+    'metadata order first, then body-only hits; the unauthorized body hit is still dropped',
+  );
+
+  const [merged] = localFirst.hits;
+  assert.equal(merged.score, 4.25, 'the higher score wins even when the body hit arrived first');
+  assert.equal(merged.citationId, 'citation-doc-1', 'metadata-only fields survive an earlier body hit');
+  assert.equal(merged.evidenceState, 'fresh');
+  assert.equal(merged.source, 'metadata', 'a duplicate is labelled by the pass that was admitted first');
+  assert.equal(JSON.stringify(localFirst).includes(UNAUTHORIZED), false);
+});
+
+test('concurrency does not change error precedence: a cloud failure still throws, a local failure still only degrades', async () => {
+  // Both reject: the cloud failure is the one that decides the call, exactly as
+  // when it was awaited first. The local rejection is consumed in the body, so it
+  // must not surface as an unhandled rejection either.
+  const unhandled = [];
+  const onUnhandled = (reason) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  const cloudError = new KbToolImplError('KB_UPSTREAM_INVALID', 'cloud-walk-failed');
+  try {
+    const bothFail = createKbSearch({
+      searchKnowledge: async () => { throw cloudError; },
+      readIndex: async () => { throw new Error('index closed'); },
+      authorizedGroupIds: () => [AUTHORIZED],
+    });
+    await assert.rejects(bothFail({ query: '规划' }), (error) => error === cloudError);
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  assert.deepEqual(unhandled, [], 'an early cloud throw must still consume the in-flight local rejection');
+
+  // A malformed envelope still wins over a failing local pass.
+  const invalid = createKbSearch({
+    searchKnowledge: async () => ({ hits: 'not-an-array' }),
+    readIndex: async () => { throw new Error('index closed'); },
+    authorizedGroupIds: () => [AUTHORIZED],
+  });
+  await assert.rejects(
+    invalid({ query: '规划' }),
+    rejection((error) => error.code === 'KB_UPSTREAM_INVALID'),
+  );
+
+  // A local failure alone still answers from metadata, with the local code intact
+  // and completeness downgraded — the exact degraded shape `KB_INDEX_UNAVAILABLE`
+  // produced before the two passes were started together.
+  const indexUnavailable = Object.assign(new Error('no local index'), { code: 'KB_INDEX_UNAVAILABLE' });
+  const { kbSearch, calls } = createSearch({
+    metadataHits: [metadataHit({ documentId: 'doc-1' })],
+    metadataCoverage: { complete: true, scannedCount: 69 },
+    roots: ['drive-12'],
+    indexError: indexUnavailable,
+  });
+  const degraded = await kbSearch({ query: '预算' });
+  assert.equal(degraded.hits.length, 1, 'the metadata pass still answers');
+  assert.equal(degraded.hits[0].source, 'metadata');
+  assert.deepEqual({ ...degraded.bodyIndex }, { ok: false, code: 'KB_INDEX_UNAVAILABLE' });
+  assert.equal(degraded.coverage.complete, 'unknown', 'a failed local pass cannot leave completeness at true');
+  assert.equal(calls.searchKnowledge.length, 1);
+  assert.equal(calls.readIndex.length, 1);
+
+  // A non-array local return is this module's own code, not the caller's.
+  const malformed = createSearch({
+    metadataHits: [metadataHit({ documentId: 'doc-1' })],
+    indexHits: { not: 'an array' },
+  });
+  const served = await malformed.kbSearch({ query: '规划' });
+  assert.deepEqual({ ...served.bodyIndex }, { ok: false, code: 'KB_UPSTREAM_INVALID' });
+  assert.equal(served.hits.length, 1);
+});
+
+/* -------------------------------------------------------------------------- */
 /* 5. parserVersion is refused before anything remote                         */
 /* -------------------------------------------------------------------------- */
 

@@ -1512,6 +1512,14 @@ export async function ingestKnowledgeRootOnce({
     let listOperation = null;
     try {
       listOperation = typeof service?.transport?.fn === 'function' ? service.transport.fn('groupDisk.list') : null;
+      if (typeof listOperation !== 'function') {
+        // `service.transport` 有两种合法形态：`TransportRegistry`（有 `fn(name)`）与**状态
+        // 投影/已发布域对象**（只有 `{ available }` 或 `{ groupDisk: { list } }`，没有 `fn`）。
+        // 只认前一种就是原先 `kb_index` 恒报 `missing-fetch-group-list` 的真凶——域一直是好的。
+        const published = typeof ctx?.get === 'function' ? ctx.get('ecpanCloudTransport') : undefined;
+        const publishedList = published?.groupDisk?.list;
+        listOperation = typeof publishedList === 'function' ? (input) => publishedList(input) : null;
+      }
     } catch (error) {
       // 这条错误码本身不告诉你哪根线没接（`KB_INGEST_CRAWLER_UNAVAILABLE` 对四种原因
       // 共用）。排障时把**本次判定的形状**写到数据目录里，只含类型与键名、不含任何语料

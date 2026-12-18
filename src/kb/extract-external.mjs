@@ -263,13 +263,14 @@ export function createExternalExtractor({
           windowsHide: true,
           maxBuffer: maxBufferBytes,
           encoding: 'utf8',
-        }, (error, out) => {
+        }, (error, out, err) => {
           // 桥对"解析失败"是**非零退出 + 合法 JSON**（`ok:false`），所以有 error 时先看
           // stdout 能不能解析：能解析就是一次回答，不能解析才是真的失败（解释器不存在、
           // 超时被杀、进程崩溃）。早先这里判断 `out === undefined`，而 Node 在失败时给的是
           // 空字符串而不是 undefined，于是"解释器不存在"被误报成"桥的输出读不懂"——两个
           // 完全不同的运维动作（装解释器 vs 查桥）。
           if (error) {
+            if (typeof err !== 'string' || err === '') error.stderr = '';
             if (parseBridgeOutput(out) !== null) {
               resolvePromise(out);
               return;
@@ -316,8 +317,12 @@ export function createExternalExtractor({
       if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return refusal('KB_EXTRACT_EXTRACTOR_FAILED', 'output-too-large');
       // 没有 code 的异常（原生 Error、我们的 bug、宿主环境的怪状态）必须留下**消息**，
       // 否则一整批失败只能写成 reason:'unknown'，等于没有诊断。截断成一行，不含正文。
+      const stderrText = typeof error?.stderr === 'string' && error.stderr.trim() !== ''
+        ? error.stderr
+        : (typeof error?.message === 'string' ? error.message : '');
       const detail = code
-        ?? (typeof error?.message === 'string' ? error.message.split('\n')[0].slice(0, 120) : 'no-error-info');
+        ?? (stderrText.split('\n').filter((line) => line.trim() !== '').pop() ?? 'no-error-info')
+          .slice(0, 200);
       return refusal('KB_EXTRACT_EXTRACTOR_FAILED', detail);
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined);

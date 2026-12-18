@@ -47,6 +47,32 @@ export const EXTERNAL_EXTRACT_LIMITS = Object.freeze({
 
 const here = dirname(fileURLToPath(import.meta.url));
 
+/**
+ * 子进程命令行前缀：**必须**带 `-X utf8`。
+ *
+ * Windows 上 Python 在非 UTF-8 控制台里默认用 ANSI 代码页（本机是 GBK）写 stdout，而桥
+ * 把正文塞进一行 JSON 输出：真实文档里一个 `◀`（U+25C0）、一个 Wingdings 的 U+F0B7，就
+ * 会让 `json.dumps(..., ensure_ascii=False)` 抛 `UnicodeEncodeError`，整份文档被记成
+ * `EXTRACTOR_FAILED` —— 看起来像"解析器坏了"，其实是**输出编码**问题。这类符号在 Office
+ * 文档里非常常见，所以这不是边角案例。
+ *
+ * 三层都设：解释器 `-X utf8`（这里）、子进程环境 `PYTHONIOENCODING`（兜住外部脚本不认
+ * `-X` 的情形）、桥自身 `sys.stdout.reconfigure`（兜住解释器参数被吞的情形）。
+ */
+function PYTHON_ARGS(bridgePath, ...rest) {
+  return ['-X', 'utf8', bridgePath, ...rest];
+}
+
+/** 子进程环境：显式 UTF-8，不依赖控制台代码页。 */
+function PYTHON_ENV(extra = null) {
+  return {
+    ...process.env,
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUTF8: '1',
+    ...(extra ?? {}),
+  };
+}
+
 /** The bridge script that ships inside this package. */
 export function defaultBridgePath() {
   return resolve(here, '..', '..', 'scripts', 'extract-document.py');
@@ -102,7 +128,8 @@ export function createExtensionProbe({ pythonPath, bridgePath = defaultBridgePat
         resolvePromise(Object.freeze([]));
         return;
       }
-      execFile(pythonPath, [bridgePath, '--list'], {
+      execFile(pythonPath, PYTHON_ARGS(bridgePath, '--list'), {
+        env: PYTHON_ENV(),
         timeout: timeoutMs,
         windowsHide: true,
         maxBuffer: 1024 * 1024,
@@ -155,7 +182,8 @@ export function createExternalExtractor({
     try {
       await writeFile(artifact, view);
       const stdout = await new Promise((resolvePromise, rejectPromise) => {
-        execFile(pythonPath, [bridgePath, artifact], {
+        execFile(pythonPath, PYTHON_ARGS(bridgePath, artifact), {
+          env: PYTHON_ENV(),
           timeout: timeoutMs,
           windowsHide: true,
           maxBuffer: maxBufferBytes,

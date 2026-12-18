@@ -45,6 +45,16 @@ import sys
 import traceback
 
 MAX_TEXT_BYTES = 2 * 1024 * 1024
+
+# 输出编码必须钉死成 UTF-8：Windows 上 Python 默认跟随控制台的 ANSI 代码页（本机是 GBK），
+# 而正文里一个 `◀`（U+25C0）或 Wingdings 的 U+F0B7 就会让 `json.dumps` 抛
+# `UnicodeEncodeError`，整份文档被记成"提取器失败"。宿主侧也会传 `-X utf8` 与
+# `PYTHONIOENCODING`，这一层是解释器参数被吞掉时的兜底。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - 老解释器没有 reconfigure 就算了
+        pass
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODULES_DIR = os.path.join(HERE, "extract")
 

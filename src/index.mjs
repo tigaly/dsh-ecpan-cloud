@@ -1684,6 +1684,15 @@ export async function ingestKnowledgeRootOnce({
       fetchGroupListType: typeof pageTransport,
       readFileType: typeof readFile,
       createdByUsn: createdByUsn === undefined ? 'undefined' : 'provided',
+      // 二进制正文提取到底有没有启用、卡在哪一步。这是"为什么 unsupported 没下降"的
+      // 唯一答案来源：python 找不到 / 桥探测为空 / 都正常。
+      extractionPlan: extraction === null ? 'none' : 'active',
+      pythonPath: (() => {
+        const resolved = resolvePythonPath({ env });
+        return typeof resolved === 'string' ? 'found' : 'missing';
+      })(),
+      envHasDshHome: typeof env?.DSH_HOME === 'string' && env.DSH_HOME !== '',
+      envHasDshPython: typeof env?.DSH_PYTHON === 'string' && env.DSH_PYTHON !== '',
     }, null, 2), 'utf8');
   } catch { /* a diagnostic must never replace the real call */ }
   try {

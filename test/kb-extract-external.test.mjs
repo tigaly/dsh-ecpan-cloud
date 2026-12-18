@@ -108,3 +108,21 @@ test('解释器解析顺序：显式覆盖 > DSH_PYTHON > DSH_HOME 下的运行�
   assert.match(fromHome, /python\.exe$/u);
   assert.equal(resolvePythonPath({ env: {} }), null, 'never guess PATH: a Store stub looks like a broken extractor');
 });
+
+test('外部提取器：含非 GBK 字符（◀ / U+F0B7）的正文必须能过桥，不能因控制台代码页失败', async (t) => {
+  // 真实语料里的 Office 文档常带 Wingdings 符（U+F0B7）与 ◀ 这类字符。Windows 下 Python
+  // 默认用 ANSI 代码页写 stdout，`json.dumps(ensure_ascii=False)` 一碰到它们就抛
+  // UnicodeEncodeError，整份文档被记成 EXTRACTOR_FAILED —— 看起来像解析器坏了。
+  // 这条用例用**真解释器**跑一个吐这些字符的桥，钉住三层编码兜底。
+  const bridgePath = await stubBridge(t, [
+    'import json,sys',
+    'text = "\\u25c0 智能体开发 \\uf0b7 wingdings \\U0001f4c4"',
+    'print(json.dumps({"ok":True,"text":text,"meta":{},"extractor":"stub","truncated":False}))',
+    '',
+  ].join('\n'));
+  const extract = createExternalExtractor({ pythonPath: PYTHON, bridgePath, extensions: ['pptx'] });
+  const result = await extract({ name: '含符号.pptx', bytes: Buffer.from('PK') });
+  assert.equal(result.ok, true, 'a non-GBK character must not fail the bridge');
+  assert.ok(result.text.includes('\u25c0'));
+  assert.ok(result.text.includes('\uf0b7'));
+});

@@ -139,6 +139,30 @@ def run(argv: list) -> int:
         text = ""
     if not isinstance(text, str):
         raise BridgeError("EXTRACTOR_CONTRACT", "extract() must return str")
+
+    # 扫描件兜底：PDF 有页面但没有文字层时，正文提取会得到空串。此时不算"这份文件没有
+    # 内容"，而是"这份文件要先转成图再 OCR"。约定：任何模块都可以提供
+    # `extract_pdf(path) -> str` 来承担这个角色（目前是 image.py 的 Windows 原生 OCR），
+    # 桥只在**正文确实为空**时才调用它——否则每份 PDF 都会被白白 OCR 一遍。
+    ocr_attempted = False
+    if text.strip() == "" and extension == "pdf":
+        for candidate in table.values():
+            fallback = getattr(candidate, "extract_pdf", None)
+            if callable(fallback) and candidate is not module:
+                ocr_attempted = True
+                try:
+                    recovered = fallback(path)
+                except Exception:  # noqa: BLE001 - OCR 失败不能把"空正文"变成"提取失败"
+                    recovered = ""
+                if isinstance(recovered, str) and recovered.strip() != "":
+                    text = recovered
+                    meta = dict(meta or {})
+                    meta["ocrFallback"] = candidate.__name__
+                    break
+        if ocr_attempted and (not isinstance(meta, dict) or "ocrFallback" not in meta):
+            meta = dict(meta or {})
+            meta["ocrFallbackAttempted"] = True
+
     truncated = False
     raw = text.encode("utf-8", "replace")
     if len(raw) > MAX_TEXT_BYTES:

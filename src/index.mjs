@@ -1513,6 +1513,23 @@ export async function ingestKnowledgeRootOnce({
     try {
       listOperation = typeof service?.transport?.fn === 'function' ? service.transport.fn('groupDisk.list') : null;
     } catch (error) {
+      // 这条错误码本身不告诉你哪根线没接（`KB_INGEST_CRAWLER_UNAVAILABLE` 对四种原因
+      // 共用）。排障时把**本次判定的形状**写到数据目录里，只含类型与键名、不含任何语料
+      // 或地址；写成一个小文件并覆盖，不随调用增长。
+      try {
+        const transport = typeof ctx?.get === 'function' ? ctx.get('ecpanCloudTransport') : undefined;
+        const { writeFile } = await import('node:fs/promises');
+        const { join } = await import('node:path');
+        await writeFile(join(directory, 'kb-crawler-diagnostic.json'), JSON.stringify({
+          at: new Date(now()).toISOString(),
+          code: typeof error?.code === 'string' ? error.code : 'unknown',
+          reason: typeof error?.reason === 'string' ? error.reason : null,
+          serviceHasTransport: typeof service?.transport === 'object' && service?.transport !== null,
+          transportServiceType: transport === undefined ? 'undefined' : typeof transport,
+          transportKeys: typeof transport === 'object' && transport !== null ? Object.keys(transport) : null,
+          groupDiskListType: typeof transport?.groupDisk?.list,
+        }, null, 2), 'utf8');
+      } catch { /* a diagnostic must never replace the real refusal */ }
       throw new module.KbIndexServiceError(
         'KB_INGEST_CRAWLER_UNAVAILABLE',
         typeof error?.code === 'string' ? error.code : 'group-disk-transport-unavailable',

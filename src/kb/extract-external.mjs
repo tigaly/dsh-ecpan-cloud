@@ -45,6 +45,20 @@ export const EXTERNAL_EXTRACT_LIMITS = Object.freeze({
   maxBufferBytes: 8 * 1024 * 1024,
 });
 
+/**
+ * 本包**随附**的格式模块能处理的扩展名。
+ *
+ * 为什么不只靠运行时探测：探测要起一个 Python 子进程，而它在前台 shell 里成功、在 Host
+ * 进程里却可能因为环境差异返回空表；一旦空表就当成"这台机器没有能力"，功能会在"装好了"
+ * 和"仍然不支持"之间无声地翻转（实测踩过两次）。这里把包内容写成常量，探测**只用于
+ * 日志**，不再作为准入开关。真的缺哪个模块，摄取时每份文件会得到具名失败，比整类静默
+ * 跳过更容易发现。
+ */
+export const PACKAGED_EXTRACTOR_EXTENSIONS = Object.freeze([
+  'docx', 'pptx', 'xlsx', 'xlsm', 'pdf',
+  'png', 'jpg', 'jpeg', 'gif', 'bmp', 'tif', 'tiff', 'webp',
+]);
+
 const here = dirname(fileURLToPath(import.meta.url));
 
 /**
@@ -119,7 +133,7 @@ function parseBridgeOutput(stdout) {
  * and asking once is what keeps the crawl loop from spawning an interpreter per file just
  * to learn the same list.
  */
-export function createExtensionProbe({ pythonPath, bridgePath = defaultBridgePath(), timeoutMs = 15_000 } = {}) {
+export function createExtensionProbe({ pythonPath, bridgePath = defaultBridgePath(), timeoutMs = 15_000, onFailure = null } = {}) {
   let pending = null;
   return function extensions() {
     if (pending !== null) return pending;
@@ -136,6 +150,17 @@ export function createExtensionProbe({ pythonPath, bridgePath = defaultBridgePat
         encoding: 'utf8',
       }, (error, stdout) => {
         if (error) {
+          // 探测失败**要能被诊断到**：它曾经静默返回空表，于是"装好了能力"和"这台机器
+          // 没有能力"在日志里长得一模一样。回调只收错误码与桥路径，不含任何语料。
+          if (typeof onFailure === 'function') {
+            try {
+              onFailure(Object.freeze({
+                code: typeof error?.code === 'string' ? error.code : 'unknown',
+                killed: error?.killed === true,
+                bridgePath,
+              }));
+            } catch { /* 诊断不能影响主流程 */ }
+          }
           resolvePromise(Object.freeze([]));
           return;
         }

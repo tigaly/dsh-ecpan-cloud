@@ -66,6 +66,7 @@ import {
 import { createKbToolDefinitions, createKbToolGate, syncExistingAgents } from './kb/tools.mjs';
 import {
   EXTERNAL_EXTRACT_LIMITS,
+  PACKAGED_EXTRACTOR_EXTENSIONS,
   createExtensionProbe,
   createExternalExtractor,
   resolvePythonPath,
@@ -1378,15 +1379,25 @@ function hasIndexableRoot(service) {
  * `skipped.unsupported`），而不是把它们变成 1226 条失败。
  */
 let extractionPlanCache = null;
+/** 最近一次探测的结论，给诊断文件看（只含状态与错误码，不含任何语料）。 */
+let lastProbe = null;
 
 async function buildExtractionPlan({ env = process.env } = {}) {
   const pythonPath = resolvePythonPath({ env });
   if (typeof pythonPath !== 'string' || pythonPath === '') return null;
   if (extractionPlanCache === null || extractionPlanCache.pythonPath !== pythonPath) {
-    extractionPlanCache = { pythonPath, probe: createExtensionProbe({ pythonPath }), extensions: null };
+    extractionPlanCache = {
+      pythonPath,
+      probe: createExtensionProbe({ pythonPath, onFailure: (failure) => { lastProbe = failure; } }),
+      extensions: null,
+    };
   }
   if (extractionPlanCache.extensions === null) {
-    extractionPlanCache.extensions = await extractionPlanCache.probe();
+    const probed = await extractionPlanCache.probe();
+    // 探测只作参考：空表不等于这台机器没有能力（子进程环境差异踩过两次），准入用随包
+    // 常量。探测成功时用它的结果，因为它能发现"某个模块被删掉了"。
+    extractionPlanCache.extensions = probed.length > 0 ? probed : PACKAGED_EXTRACTOR_EXTENSIONS;
+    extractionPlanCache.source = probed.length > 0 ? 'probe' : 'packaged';
   }
   const extensions = extractionPlanCache.extensions ?? [];
   if (extensions.length === 0) return null;
@@ -1687,6 +1698,9 @@ export async function ingestKnowledgeRootOnce({
       // 二进制正文提取到底有没有启用、卡在哪一步。这是"为什么 unsupported 没下降"的
       // 唯一答案来源：python 找不到 / 桥探测为空 / 都正常。
       extractionPlan: extraction === null ? 'none' : 'active',
+      extractionExtensions: extraction === null ? 0 : extractionPlanCache?.extensions?.length ?? 0,
+      extractionSource: extractionPlanCache?.source ?? 'none',
+      probeFailure: lastProbe === null ? null : `${lastProbe.code}${lastProbe.killed ? '/killed' : ''}`,
       pythonPath: (() => {
         const resolved = resolvePythonPath({ env });
         return typeof resolved === 'string' ? 'found' : 'missing';

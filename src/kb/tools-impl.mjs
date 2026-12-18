@@ -830,7 +830,9 @@ export function toLosslessJson(value) {
  *   pass that owns the walk owns the clamp.
  * @param {(input: {rootIds?: string[], query: string, limit: number}) => Promise<object[]>} options.readIndex
  *   the local full-text pass (`index-store.mjs` `search`); resolves to
- *   `[{ documentId, revision, title, path, score }]`.
+ *   `[{ documentId, revision, title, path, score }]`. It is started *together with*
+ *   the metadata pass and only consumed after it: the two share no input, so the
+ *   local read must not queue behind a network walk.
  * @param {() => string[]} options.authorizedGroupIds
  *   the *current* grant whitelist. Read on every call, never cached: revoking a
  *   space must take effect on the next search, not on the next restart.
@@ -857,7 +859,30 @@ export function createKbSearch({ searchKnowledge, readIndex, authorizedGroupIds,
     // must not make them in the first place.
     const scope = readScope(authorizedGroupIds);
 
-    const metadata = await searchKnowledge({ query, rootIds, limit, ...scanControls });
+    // The two passes are independent, so they are *started* together and consumed
+    // in the original order below. `searchKnowledge` walks the provider over HTTP
+    // (tens to hundreds of ms); `readIndex` reads the local SQLite mirror (a few
+    // ms). Awaiting the first before starting the second made every call pay
+    // `a + b` for `max(a, b)` of real work: the local pass sat behind a network
+    // walk it never depends on.
+    //
+    // Everything after this point keeps the order it always had: the metadata
+    // envelope is still validated first, metadata hits are still admitted first
+    // (that is what decides result order and which source labels a duplicate), the
+    // scope filter still runs there, and a metadata failure still decides the call.
+    const metadataPass = searchKnowledge({ query, rootIds, limit, ...scanControls });
+    // Deferred one microtask for two reasons: a synchronous throw from `readIndex`
+    // lands in `bodySettled` (it used to land in the `try` around the await), and it
+    // keeps the metadata pass first in the event order the tests observe.
+    const bodySettled = Promise.resolve()
+      .then(() => readIndex({ rootIds, query, limit }))
+      // A local failure for a call that is already failing on the metadata side is
+      // *consumed* here: that rejection may be thrown past without ever being
+      // awaited, and an unhandled one would crash instead of returning the error
+      // the caller used to get.
+      .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+
+    const metadata = await metadataPass;
     if (!isObjectLike(metadata) || !Array.isArray(metadata.hits)) {
       throw new KbToolImplError(KB_UPSTREAM_INVALID, 'search-knowledge-envelope');
     }
@@ -884,16 +909,20 @@ export function createKbSearch({ searchKnowledge, readIndex, authorizedGroupIds,
 
     for (const raw of metadata.hits) admit(raw, 'metadata');
 
+    // Admitted only now, after every metadata hit: the merge keeps first-seen
+    // position and lets a later hit fill blanks only, so admitting a fast local hit
+    // earlier would reorder the answer and change which source labels a duplicate.
     let bodyIndex;
-    try {
-      const bodyHits = await readIndex({ rootIds, query, limit });
-      if (!Array.isArray(bodyHits)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'read-index-return');
-      for (const raw of bodyHits) admit(raw, 'body');
-      bodyIndex = Object.freeze({ ok: true, hits: bodyHits.length });
-    } catch (error) {
+    const body = await bodySettled;
+    if (body.ok && Array.isArray(body.value)) {
+      for (const raw of body.value) admit(raw, 'body');
+      bodyIndex = Object.freeze({ ok: true, hits: body.value.length });
+    } else {
       // The index is an accelerator over a mirror, not the source of truth: losing
       // it narrows recall, so the answer is still served and the loss is reported.
-      // `coverageOf` downgrades completeness for exactly this case.
+      // `coverageOf` downgrades completeness for exactly this case. A malformed
+      // return is this module's own `KB_UPSTREAM_INVALID`, not the caller's code.
+      const error = body.ok ? new KbToolImplError(KB_UPSTREAM_INVALID, 'read-index-return') : body.error;
       bodyIndex = Object.freeze({ ok: false, code: codeOf(error) });
     }
 

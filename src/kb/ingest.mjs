@@ -99,7 +99,10 @@ import { KB_PARSER_VERSION } from './index-store.mjs';
 
 /** The default bounds of one ingest run. */
 export const KB_INGEST_LIMITS = Object.freeze({
-  maxFiles: 500,
+  // 一轮最多认领多少个文件。500 统计的是**枚举到的文件**，而每次抓取都从头重走，预算几乎
+  // 全花在已索引的文件上——实测每轮只新增二三十篇，看起来像"快抓完了"。真正的护栏是
+  // 页请求数与限流退避（都已放宽/保留），这里放到 5000，让一轮能覆盖整棵树。
+  maxFiles: 5000,
   maxBytes: 256 * 1024 * 1024,
   // 与云盘 lister 的上限保持一致：实测这个空间比 6 层深，默认 6 会让 347 个文件
   // 永远进不了索引，而 `stopReason` 仍报 max-depth——看起来像抓完了。

@@ -52,6 +52,7 @@ import {
 } from './cloud/transport-provider.mjs';
 import { TransportRegistry } from './cloud/transport.mjs';
 import { provideEcpanCloudRemote } from './remote.mjs';
+import { join } from 'node:path';
 import { decodeCitation } from './kb/citation.mjs';
 import { mintKnowledgeCitation, requireCitationSecret } from './kb/mint.mjs';
 import { createKbProjection, installKbCommand, readKbEnabled } from './kb/state.mjs';
@@ -1382,7 +1383,7 @@ let extractionPlanCache = null;
 /** 最近一次探测的结论，给诊断文件看（只含状态与错误码，不含任何语料）。 */
 let lastProbe = null;
 
-async function buildExtractionPlan({ env = process.env } = {}) {
+async function buildExtractionPlan({ env = process.env, dataDir = null } = {}) {
   const pythonPath = resolvePythonPath({ env });
   if (typeof pythonPath !== 'string' || pythonPath === '') return null;
   if (extractionPlanCache === null || extractionPlanCache.pythonPath !== pythonPath) {
@@ -1401,7 +1402,14 @@ async function buildExtractionPlan({ env = process.env } = {}) {
   }
   const extensions = extractionPlanCache.extensions ?? [];
   if (extensions.length === 0) return null;
-  const external = createExternalExtractor({ pythonPath, extensions });
+  const external = createExternalExtractor({
+    pythonPath,
+    extensions,
+    // 临时目录落在数据目录下：宿主进程的 TEMP 不保证可写，而这里已经被证明可写。
+    ...(typeof dataDir === 'string' && dataDir.trim() !== ''
+      ? { tempRoot: join(dataDir.trim(), 'tmp') }
+      : {}),
+  });
   if (external === null) return null;
   const externalSet = new Set(extensions);
   return Object.freeze({
@@ -1707,7 +1715,7 @@ export async function ingestKnowledgeRootOnce({
     };
   };
 
-  const extraction = await buildExtractionPlan({ env });
+  const extraction = await buildExtractionPlan({ env, dataDir: directory });
   const opened = await module.openKnowledgeIndexForRoot({
     root: target.root,
     dataDir: directory,

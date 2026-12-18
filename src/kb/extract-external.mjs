@@ -24,7 +24,7 @@
  * index a document as "exists but has no text", which reads like a real empty file.
  */
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -247,7 +247,12 @@ export function createExternalExtractor({
     const contradiction = sniffOoxmlContainer(extension, view);
     if (contradiction !== null) return refusal(contradiction.code, contradiction.reason);
 
-    const directory = await mkdtemp(join(tempRoot ?? tmpdir(), 'kb-extract-'));
+    // 为什么会失败在宿主里而不在本机脚本里：`os.tmpdir()` 依赖进程的 TEMP/TMP，被受限的
+    // 宿主进程可能拿不到可写目录，而 `mkdtemp` 抛出的错误如果没有 code，就会被归成
+    // reason:'unknown'——整批失败无法定性。调用方传 dataDir 下的 tmp（已证明可写）。
+    const baseDir = tempRoot ?? tmpdir();
+    await mkdir(baseDir, { recursive: true });
+    const directory = await mkdtemp(join(baseDir, 'kb-extract-'));
     const artifact = join(directory, `artifact.${extension}`);
     try {
       await writeFile(artifact, view);
@@ -306,9 +311,14 @@ export function createExternalExtractor({
       if (error?.killed === true || error?.signal === 'SIGTERM' || error?.code === 'ETIMEDOUT') {
         return refusal('KB_EXTRACT_EXTRACTOR_TIMEOUT', 'timeout');
       }
-      const code = typeof error?.code === 'string' ? error.code : 'unknown';
+      const code = typeof error?.code === 'string' ? error.code : null;
       if (code === 'ENOENT') return refusal('KB_EXTRACT_EXTRACTOR_UNAVAILABLE', 'python-not-found');
-      return refusal('KB_EXTRACT_EXTRACTOR_FAILED', code);
+      if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return refusal('KB_EXTRACT_EXTRACTOR_FAILED', 'output-too-large');
+      // 没有 code 的异常（原生 Error、我们的 bug、宿主环境的怪状态）必须留下**消息**，
+      // 否则一整批失败只能写成 reason:'unknown'，等于没有诊断。截断成一行，不含正文。
+      const detail = code
+        ?? (typeof error?.message === 'string' ? error.message.split('\n')[0].slice(0, 120) : 'no-error-info');
+      return refusal('KB_EXTRACT_EXTRACTOR_FAILED', detail);
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined);
     }

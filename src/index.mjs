@@ -200,7 +200,17 @@ const KB_INDEX_DEFAULT_CHUNK = 120;
 const KB_INDEX_COMMAND_CHUNK = 50;
 
 /** The service's own scan ceilings (`KNOWLEDGE_LIMITS`), applied where the walk starts. */
-const KB_MAX_DEPTH = 6;
+/**
+ * Hard ceiling on `kb_index`'s directory recursion.
+ *
+ * 6 was chosen when the walk budget (500 page requests) always ran out first, so the cap
+ * never bound. With the request ceiling raised, the real space turned out to be deeper:
+ * the walk now reports `filesSeen: 1681` against 1334 at depth 6, i.e. **347 files live
+ * below that level** and were silently invisible to the index. A depth cap that hides
+ * files is not a safety limit, it is a correctness bug — the schema's default stays 6
+ * (so callers see the documented behaviour) and this only raises what a caller may ask for.
+ */
+const KB_MAX_DEPTH = 12;
 const KB_MAX_ITEMS_PER_ROOT = 2_000;
 const KB_MAX_ROOTS = 4;
 

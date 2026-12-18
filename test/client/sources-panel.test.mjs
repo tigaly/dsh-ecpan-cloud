@@ -6,6 +6,7 @@ import TestRenderer from 'react-test-renderer';
 import { EcpanCloudPanel } from '../../src/client/panel.mjs';
 import { SourcesPanel } from '../../src/client/sources-panel.mjs';
 import { translator } from '../../src/client/locales.mjs';
+import { TYPERT_REMOTE } from '../../src/client/remote-contribution.mjs';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -90,7 +91,7 @@ function fakeRemote({ sources = [], spaces = [], config = baseConfig(), methods 
     try { return { ok: true, value: await method(...args) }; }
     catch (error) { return { ok: false, error }; }
   }]));
-  return { remote: { ecpanCloud: cloud }, calls };
+  return { remote: { ecpanCloud: cloud }, calls, state };
 }
 
 async function render(t, element) {
@@ -128,6 +129,15 @@ async function act(task) {
 
 async function settle(ms = 0) {
   await act(() => new Promise((resolve) => { setTimeout(resolve, ms); }));
+}
+
+async function waitFor(predicate, { timeout = 2500, step = 25 } = {}) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt <= timeout) {
+    if (predicate()) return true;
+    await settle(step);
+  }
+  return Boolean(predicate());
 }
 
 function panel(remote) {
@@ -338,5 +348,101 @@ test('SourcesPanel 自包含：只给命名空间、providerId、config、t 也�
   assert.equal(byTestId(tree, 'sources-panel').length, 1, '必须能独立挂载');
   assert.match(textOf(one(tree, 'source-row-source-7')), /研发空间/u);
   assert.equal(byTestId(tree, 'sources-knowledge-warning').length, 0, '两个开关都开时不显示前置警告');
-  assert.equal(byTestId(tree, 'sources-advanced').length, 1, '底部必须有排障折叠');
+  // 排障折叠已经上移到页面底部（Grant 区），来源面板里不再留一个指向它的空折叠。
+  assert.equal(byTestId(tree, 'sources-advanced').length, 0);
+});
+
+/**
+ * 添加来源只做"加一个来源"这一件事：不替用户拨任何开关。
+ *
+ * 「启用云内容」与四个内容域开关是用户唯一能关掉云访问的路径，所以它们只能由用户
+ * 自己拨（云内容开关卡片，或这里的「一并开启」按钮）。来源增删之后面板必须刷新快照，
+ * 否则下一次保存开关会用旧草稿把 Host 刚写进白名单的空间抹掉（`settingsSet` 是整份替换）。
+ */
+test('添加来源不替用户拨开关，但会刷新快照让开关草稿跟上白名单', async (t) => {
+  const config = baseConfig({
+    enabled: false,
+    groups: { authorizedGroupIds: ['123'] },
+    groupDisks: { authorizedSpaceIds: ['750780'] },
+  });
+  const { remote, calls, state } = fakeRemote({
+    config,
+    spaces: [{ spaceId: '750780', name: '研发空间' }, { spaceId: '750781', name: '测试空间' }],
+    methods: {
+      // 与真实 Host 同形：`sourcesAdd` 自己把空间写进白名单（`cloud/management.mjs`）。
+      async sourcesAdd(providerId, source) {
+        calls.push(['sourcesAdd', providerId, source]);
+        state.config.groupDisks.authorizedSpaceIds.push(source.spaceId);
+        const row = { sourceId: 'source-new', spaceId: source.spaceId, dirId: null, enabled: true, grantId: 'grant-new' };
+        state.sources.push(row);
+        return { ...row, created: true };
+      },
+    },
+  });
+  const tree = await render(t, panel(remote));
+
+  await act(() => one(tree, 'sources-add').props.onClick());
+  await act(() => one(tree, 'sources-option-750781').props.onClick());
+  await act(() => one(tree, 'sources-add-confirm').props.onClick());
+  await waitFor(() => callsOf(calls, 'sourcesAdd').length === 1 && byTestId(tree, 'source-row-source-new').length === 1);
+
+  assert.equal(callsOf(calls, 'settingsSet').length, 0, '添加来源不得自己写配置');
+  assert.equal(byTestId(tree, 'sources-knowledge-warning').length, 1, '开关仍关着，警告仍在');
+  assert.equal(one(tree, 'config-enabled').props.checked, false);
+  // 快照刷新后，云内容开关卡片上的草稿必须已经包含 Host 写进白名单的新空间：
+  // 此时用户再拨任何一个开关并保存，都不会把 750781 抹掉。
+  await act(() => one(tree, 'config-domain-drive').props.onChange({ target: { checked: true } }));
+  await act(() => one(tree, 'config-form').props.onSubmit({ preventDefault() {} }));
+  await act(() => one(tree, 'config-confirm-save').props.onClick());
+  await waitFor(() => callsOf(calls, 'settingsSet').length === 1);
+  const saved = callsOf(calls, 'settingsSet')[0][2];
+  assert.deepEqual(saved.groupDisks, { authorizedSpaceIds: ['750780', '750781'] });
+  assert.deepEqual(saved.groups, { authorizedGroupIds: ['123'] });
+  assert.equal(saved.enabled, false, '只开了用户拨的那一个');
+  assert.equal(saved.domains.drive, true);
+});
+
+test('添加表单只有"按名字选"：页面上不存在任何空间 ID 手输框', async (t) => {
+  const { remote } = fakeRemote({ spaces: [{ spaceId: '750780', name: '研发空间' }] });
+  const tree = await render(t, panel(remote));
+  await act(() => one(tree, 'sources-add').props.onClick());
+  await waitFor(() => byTestId(tree, 'sources-option-750780').length === 1);
+  assert.equal(byTestId(tree, 'sources-add-manual').length, 0);
+  assert.equal(byTestId(tree, 'group-disk-input').length, 0);
+  assert.equal(byTestId(tree, 'group-disk-pick').length, 0);
+  // 列表读不出来时也一样：给具名错误与重试，而不是退回到一个用户看不懂的手输框。
+  const { remote: namesDown } = fakeRemote({
+    methods: { groupDisksList() { throw Object.assign(new Error('nope'), { code: 'ecpan-cloud-transport-unavailable' }); } },
+  });
+  const downTree = await render(t, panel(namesDown));
+  await act(() => one(downTree, 'sources-add').props.onClick());
+  await waitFor(() => byTestId(downTree, 'sources-names-error').length === 1);
+  assert.equal(byTestId(downTree, 'sources-add-manual').length, 0);
+  assert.equal(byTestId(downTree, 'sources-retry').length, 1);
+});
+
+/**
+ * Host 的实际返回值必须能通过**声明的** Client codec。
+ *
+ * 上面几条用的是假 remote，绕过了 Gateway 的 codec；而真实链路上，`management.mjs`
+ * 返回的形状要由 `remote-contribution.mjs` 里的 `groupDisksList` result codec 解出来。
+ * 两边任何一边单方面改变（多一个字段、少一个 `.array()`）都会在这里断掉，而不是等到
+ * 用户在面板上看到 `ok:false`。
+ */
+test('Host 返回的空间列表形状通过声明的 Client codec，非法形状被拒', () => {
+  const descriptor = [...TYPERT_REMOTE.descriptors]
+    .find((entry) => entry.namespace === 'ecpanCloud' && entry.method === 'groupDisksList');
+  assert.ok(descriptor, 'must declare ecpanCloud/groupDisksList');
+  assert.deepEqual(descriptor.parameters.map((entry) => entry.name), ['providerId']);
+
+  const result = descriptor.result.create();
+  // 真实 Host 输出：只有 spaceId 与 name。
+  assert.deepEqual(result.parse([{ spaceId: '750780', name: '研发空间' }]),
+    [{ spaceId: '750780', name: '研发空间' }]);
+  // 上游多余字段即使漏出来也会被剥掉，而不是原样过桥。
+  assert.deepEqual(result.parse([{ spaceId: '750781', name: '测试空间', createdByUsn: 10054994 }]),
+    [{ spaceId: '750781', name: '测试空间' }]);
+  // `g` 前缀是 IM 群 id，不属于这个命名空间；空名称也不是可展示的选项。
+  assert.throws(() => result.parse([{ spaceId: 'g750780', name: '研发空间' }]));
+  assert.throws(() => result.parse([{ spaceId: '750780', name: '' }]));
 });

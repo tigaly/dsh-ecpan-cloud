@@ -54,5 +54,6 @@ test('the packed tgz imports with no node_modules and keeps vendored provenance'
   const client = await readFile(resolve(packageRoot, 'lib/client.js'), 'utf8');
   assert.ok(client.includes('window.__ModuleLoader__.load'));
   assert.ok(client.includes('@tigaly/dsh-ecpan-cloud'));
-  assert.ok(client.includes('plugins.bundle.config'));
+  assert.ok(client.includes('sidebar.panellist'), 'the client must register the left-rail entry');
+  assert.ok(!client.includes('plugins.bundle.config'), 'the detail-page outlet must be gone (single entry)');
 });

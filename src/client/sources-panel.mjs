@@ -1,16 +1,18 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { errorCode, normalizeEcpanSpaceId, unwrapRemote } from './model.mjs';
+import { baseStyles } from './theme.mjs';
 
 const h = React.createElement;
 
 /**
- * 「知识库来源」面板。
+ * 「知识库来源」面板 —— 用户在云空间页上唯一真正要做的决定。
  *
  * 为什么存在这一层：用户要回答的是"把哪个空间接进来当知识库"，而不是
  * "callerId + scope + 资源坐标 + 登录批次"怎么填。Grant 已经是 Host 侧的实现细节
  * （`sourcesList/sourcesAdd/sourcesRemove` 三个方法把它收在后台），所以这一屏只出现
  * 用户能判断的东西：空间名字、目录、是否生效，以及"移除"。Grant 相关的原始概念一个
- * 都不出现在文案里——它们只在底部「高级 / 排障」折叠里被指到，不要求用户理解。
+ * 都不出现在文案里——它们只在页面底部默认折叠的「高级 / 排障」里被看到，不要求用户
+ * 理解。
  *
  * 数据形状（Host 契约，见 `client/remote-contribution.mjs`）：
  * - `sourcesList(providerId)` → `[{ sourceId, spaceId, dirId, enabled, grantId }]`，
@@ -29,6 +31,7 @@ const h = React.createElement;
 
 const UNAVAILABLE_CODES = new Set(['ECPAN-CLOUD-UNAVAILABLE', 'ECPAN-CLIENT-ABSENT']);
 const METHOD_MISSING = 'ECPAN_CLOUD_REMOTE_METHOD_MISSING';
+const SPACE_ID = /^[0-9]{1,32}$/u;
 
 /**
  * 上游是否处于"客户端不可用"这一态。
@@ -48,60 +51,23 @@ function codeOf(error) {
   return errorCode(error) || 'UNKNOWN';
 }
 
-const styles = `
-.ecpan-sources,.ecpan-sources *{box-sizing:border-box}
-.ecpan-sources{display:grid;gap:12px;min-width:0;padding:14px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;color:var(--dsw-alias-label-primary);font:inherit}
-.ecpan-sources__heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;min-width:0}
-.ecpan-sources__heading>div{min-width:0}
-.ecpan-sources__title{margin:0;font-size:16px;line-height:1.45;font-weight:650}
-.ecpan-sources__help{margin:4px 0 0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.55;overflow-wrap:anywhere}
-.ecpan-sources__button{min-height:32px;padding:6px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
-.ecpan-sources__button[data-kind=primary]{border-color:var(--dsw-alias-brand-primary)}
-.ecpan-sources__button[data-kind=danger]{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary)}
-.ecpan-sources__button:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
-.ecpan-sources__button:focus-visible,.ecpan-sources__input:focus{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
-.ecpan-sources__button:disabled,.ecpan-sources__input:disabled{opacity:.5;cursor:not-allowed}
-.ecpan-sources__message{margin:0;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.55;overflow-wrap:anywhere}
-.ecpan-sources__message[data-tone=warning]{border-color:var(--dsw-alias-state-warn-primary)}
-.ecpan-sources__message[data-tone=warning] strong{color:var(--dsw-alias-state-warn-primary)}
-.ecpan-sources__message[data-tone=error]{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary)}
-.ecpan-sources__message[data-tone=success]{border-color:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-state-success-primary)}
-.ecpan-sources__list{display:grid;gap:10px;margin:0;padding:0;list-style:none}
-.ecpan-sources__row{display:grid;gap:8px;min-width:0;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px}
-.ecpan-sources__row-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
-.ecpan-sources__name{font-size:14px;font-weight:650;overflow-wrap:anywhere}
-.ecpan-sources__badge{display:inline-flex;align-items:center;min-height:22px;padding:1px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;color:var(--dsw-alias-label-secondary);font-size:12px;white-space:nowrap}
-.ecpan-sources__badge[data-tone=success]{border-color:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-state-success-primary)}
-.ecpan-sources__badge[data-tone=warning]{border-color:var(--dsw-alias-state-warn-primary);color:var(--dsw-alias-state-warn-primary)}
+/** The panel's own rules; everything shared with the other cards lives in `theme.mjs`. */
+const styles = `${baseStyles}
 .ecpan-sources__meta{margin:0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
-.ecpan-sources__actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
-.ecpan-sources__confirm{display:grid;gap:10px;padding:10px;border:1px solid var(--dsw-alias-state-warn-primary);border-radius:7px}
-.ecpan-sources__confirm p{margin:0;font-size:13px;line-height:1.55}
-.ecpan-sources__form{display:grid;gap:10px;padding:12px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px}
-.ecpan-sources__input{width:100%;min-width:0;margin:0;padding:7px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.45}
-.ecpan-sources__options{display:grid;gap:4px;margin:0;padding:0;list-style:none;max-height:260px;overflow:auto}
-.ecpan-sources__options button{display:flex;justify-content:space-between;gap:8px;width:100%;padding:7px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:transparent;color:inherit;text-align:left;font:inherit;font-size:13px;cursor:pointer}
-.ecpan-sources__options button[data-selected=true]{border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2)}
-.ecpan-sources__options code{color:var(--dsw-alias-label-secondary)}
-.ecpan-sources__advanced{margin:0;padding-top:6px;border-top:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);font-size:12px}
-.ecpan-sources__advanced summary{cursor:pointer;font-weight:600}
-.ecpan-sources__advanced p{margin:6px 0 0;line-height:1.55;overflow-wrap:anywhere}
-.ecpan-sources code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.94em}
-@media(max-width:640px){.ecpan-sources__actions .ecpan-sources__button{flex:1 1 auto}}
 `;
 
 function Button({ children, kind = 'secondary', ...props }) {
   return h('button', {
     ...props,
     type: props.type ?? 'button',
-    className: 'ecpan-sources__button',
+    className: 'ecpan-cloud__button',
     'data-kind': kind,
   }, children);
 }
 
 function Notice({ tone = 'info', testId, role, children }) {
   return h('p', {
-    className: 'ecpan-sources__message',
+    className: 'ecpan-cloud__message',
     'data-tone': tone,
     'data-testid': testId,
     role: role ?? (tone === 'error' || tone === 'warning' ? 'alert' : 'status'),
@@ -109,31 +75,43 @@ function Notice({ tone = 'info', testId, role, children }) {
   }, children);
 }
 
-function AddSourceForm({ spaces, selected, query, busy, error, namesPhase, namesCode, t, onQuery, onSelect, onConfirm, onCancel }) {
+/**
+ * 「添加来源」表单：按名字选一个空间，确认即可。
+ *
+ * 用户永远不需要知道那个数字 id，所以这里没有"空间 ID"输入框——页面上的「云盘群组
+ * 空间」白名单编辑器（第二个入口）已经删掉。列表读不出来时给出具名错误与「重新读取」，
+ * 而不是退回到一个用户看不懂的手输框。
+ */
+function AddSourceForm({
+  spaces, selected, query, busy, error, namesPhase, namesCode, t,
+  onQuery, onSelect, onConfirm, onCancel,
+}) {
   const keyword = query.trim().toLowerCase();
+  const queryId = useId();
   const visible = keyword === '' ? spaces : spaces.filter((space) => (
     space.name.toLowerCase().includes(keyword) || space.spaceId.includes(keyword)
   ));
-  return h('div', { className: 'ecpan-sources__form', 'data-testid': 'sources-add-form' },
+  const ready = Boolean(selected);
+  return h('div', { className: 'ecpan-cloud__form', 'data-testid': 'sources-add-form' },
     h('div', null,
-      h('h5', { className: 'ecpan-sources__title' }, t('sourcesAddTitle')),
-      h('p', { className: 'ecpan-sources__help' }, t('sourcesAddHelp'))),
+      h('h4', { className: 'ecpan-cloud__subtitle' }, t('sourcesAddTitle')),
+      h('p', { className: 'ecpan-cloud__help' }, t('sourcesAddHelp'))),
     namesPhase === 'error' && namesCode ? h(Notice, { tone: 'error', testId: 'sources-names-error' },
       t('sourcesAddNamesFailed', { code: namesCode })) : null,
-    namesPhase === 'loading' ? h(Notice, { tone: 'info', testId: 'sources-names-loading' },
+    namesPhase === 'loading' ? h(Notice, { tone: 'info', testId: 'sources-add-loading' },
       t('sourcesAddLoading')) : null,
     namesPhase !== 'error' && namesPhase !== 'loading' && spaces.length === 0
       ? h(Notice, { tone: 'warning', testId: 'sources-add-empty' }, t('sourcesAddNoSpaces'))
-      : namesPhase === 'ready' || spaces.length > 0 ? h('div', { className: 'ecpan-sources__search' },
-        h('label', { className: 'ecpan-sources__help' }, t('sourcesAddSearchLabel')),
+      : namesPhase === 'ready' || spaces.length > 0 ? h('div', { className: 'ecpan-cloud__field' },
+        h('label', { className: 'ecpan-cloud__label', htmlFor: queryId }, t('sourcesAddSearchLabel')),
         h('input', {
-          className: 'ecpan-sources__input', value: query, type: 'search', autoComplete: 'off',
-          spellCheck: false, maxLength: 200, placeholder: t('sourcesAddSearch'),
-          'aria-label': t('sourcesAddSearchLabel'), 'data-testid': 'sources-add-query',
+          id: queryId, className: 'ecpan-cloud__input', value: query, type: 'search',
+          autoComplete: 'off', spellCheck: false, maxLength: 200, placeholder: t('sourcesAddSearch'),
+          'data-testid': 'sources-add-query',
           onChange: (event) => onQuery(event.target.value),
         })) : null,
     visible.length > 0
-      ? h('ul', { className: 'ecpan-sources__options', 'aria-label': t('sourcesAddTitle') },
+      ? h('ul', { className: 'ecpan-cloud__options', 'aria-label': t('sourcesAddTitle') },
         visible.map((space) => h('li', { key: space.spaceId },
           h('button', {
             type: 'button', 'data-selected': selected === space.spaceId || undefined,
@@ -143,15 +121,18 @@ function AddSourceForm({ spaces, selected, query, busy, error, namesPhase, names
       : spaces.length > 0 && keyword !== ''
         ? h(Notice, { tone: 'info', testId: 'sources-add-nohits' }, t('sourcesAddNoHits'))
         : null,
-    error ? h(Notice, { tone: 'error', testId: 'sources-add-error' }, t('sourcesAddFailed', { code: error })) : null,
-    h('div', { className: 'ecpan-sources__actions' },
+    error ? h(Notice, { tone: 'error', testId: 'sources-add-error' },
+      t('sourcesAddFailed', { code: error })) : null,
+    h('div', { className: 'ecpan-cloud__actions' },
       h(Button, { onClick: onCancel, disabled: busy, 'data-testid': 'sources-add-cancel' }, t('sourcesAddCancel')),
       h(Button, {
-        kind: 'primary', onClick: onConfirm, disabled: busy || !selected, 'data-testid': 'sources-add-confirm',
+        kind: 'primary', onClick: onConfirm, disabled: busy || !ready, 'data-testid': 'sources-add-confirm',
       }, busy ? t('sourcesAdding') : t('sourcesAddConfirm'))));
 }
 
-export function SourcesPanel({ remote, providerId, config, t, onTurnOnKnowledge, onSourcesChanged }) {
+export function SourcesPanel({
+  remote, providerId, config, t, onTurnOnKnowledge, onSourcesChanged,
+}) {
   // `remote` 既可能是完整的 Client Remote（`{ ecpanCloud }`），也可能已经是
   // `ecpanCloud` 命名空间本身（`panel.mjs` 传的就是后者，避免在 Cordis 服务代理上
   // 反复读取未声明的嵌套属性）。读取包在 try 里：代理对未声明属性可能直接在读取时抛错。
@@ -263,7 +244,7 @@ export function SourcesPanel({ remote, providerId, config, t, onTurnOnKnowledge,
       const next = new Map();
       for (const item of Array.isArray(value) ? value : []) {
         const spaceId = String(item?.spaceId ?? '');
-        if (!/^[0-9]{1,32}$/u.test(spaceId)) continue;
+        if (!SPACE_ID.test(spaceId)) continue;
         const name = typeof item?.name === 'string' ? item.name.trim() : '';
         if (name) next.set(spaceId, name);
       }
@@ -300,23 +281,28 @@ export function SourcesPanel({ remote, providerId, config, t, onTurnOnKnowledge,
     || /ECPAN-CLOUD-UNAVAILABLE|ECPAN-CLIENT-ABSENT/u.test(loadCode);
   const addDisabled = phase !== 'ready' || offline || removeBusy !== '';
 
-  const submitAdd = async () => {
-    if (!selected || addBusy) return;
-    setAddBusy(true);
+  const closeAdd = () => {
+    setAddOpen(false);
     setAddError('');
-    setFeedback(null);
+    setSelected('');
+    setQuery('');
+  };
+
+  const submitAdd = async () => {
+    if (addBusy || !selected) return;
     let spaceId = selected;
     let created = true;
     let ok = false;
+    setAddBusy(true);
+    setAddError('');
+    setFeedback(null);
     try {
       // 归一化只是防御：选项来自 `groupDisksList`，Host 已经收敛过形状。
       spaceId = normalizeEcpanSpaceId(selected);
       const result = await call('sourcesAdd', providerId, { spaceId });
       created = result?.created !== false;
       ok = true;
-      setAddOpen(false);
-      setQuery('');
-      setSelected('');
+      closeAdd();
       setFeedback({
         tone: 'success',
         message: t(created ? 'sourcesAdded' : 'sourcesAddExisting', {
@@ -359,8 +345,10 @@ export function SourcesPanel({ remote, providerId, config, t, onTurnOnKnowledge,
     }
     if (!ok) return;
     await refresh();
+    // 来源增删会改 Host 上的空间白名单；不刷新快照，下一次写配置就会用旧值把它覆盖掉
+    // （`settingsSet` 是整份替换）。
     if (typeof onSourcesChanged === 'function') {
-      try { await onSourcesChanged(); } catch { /* 同上 */ }
+      try { await onSourcesChanged(); } catch { /* 调用方的刷新失败不影响来源列表 */ }
     }
   };
 
@@ -387,24 +375,24 @@ export function SourcesPanel({ remote, providerId, config, t, onTurnOnKnowledge,
 
   return h('section', { className: 'ecpan-sources', 'aria-label': t('sourcesTitle'), 'data-testid': 'sources-panel' },
     h('style', null, styles),
-    h('div', { className: 'ecpan-sources__heading' },
+    h('div', { className: 'ecpan-cloud__heading' },
       h('div', null,
-        h('h4', { className: 'ecpan-sources__title' }, t('sourcesTitle')),
-        h('p', { className: 'ecpan-sources__help' }, t('sourcesDescription'))),
+        h('h3', { className: 'ecpan-cloud__title' }, t('sourcesTitle')),
+        h('p', { className: 'ecpan-cloud__help' }, t('sourcesDescription'))),
       h(Button, {
         kind: 'primary', disabled: addDisabled, 'aria-expanded': addOpen,
         'data-testid': 'sources-add',
         onClick: () => setAddOpen((open) => !open),
       }, t(addOpen ? 'sourcesAddClose' : 'sourcesAddOpen'))),
 
-    !knowledgeReady ? h('div', { className: 'ecpan-sources__message', 'data-tone': 'warning', role: 'alert', 'data-testid': 'sources-knowledge-warning' },
+    !knowledgeReady ? h('div', { className: 'ecpan-cloud__message', 'data-tone': 'warning', role: 'alert', 'data-testid': 'sources-knowledge-warning' },
       h('p', null, h('strong', null, t('sourcesKnowledgeWarning'))),
-      h('p', { className: 'ecpan-sources__help' }, t('sourcesKnowledgeWarningBody')),
-      h('div', { className: 'ecpan-sources__actions' }, h(Button, {
+      h('p', { className: 'ecpan-cloud__help' }, t('sourcesKnowledgeWarningBody')),
+      h('div', { className: 'ecpan-cloud__actions' }, h(Button, {
         kind: 'primary', onClick: () => void turnOn(), disabled: turnOnBusy,
         'data-testid': 'sources-turn-on-knowledge',
       }, turnOnBusy ? t('sourcesKnowledgeTurningOn') : t('sourcesKnowledgeTurnOn'))),
-      turnOnError ? h('p', { className: 'ecpan-sources__help', role: 'alert', 'data-testid': 'sources-turn-on-error' },
+      turnOnError ? h('p', { className: 'ecpan-cloud__help', role: 'alert', 'data-testid': 'sources-turn-on-error' },
         t('sourcesKnowledgeTurnOnFailed', { code: turnOnError })) : null) : null,
 
     addOpen ? h(AddSourceForm, {
@@ -414,7 +402,7 @@ export function SourcesPanel({ remote, providerId, config, t, onTurnOnKnowledge,
       onQuery: (value) => setQuery(value),
       onSelect: (spaceId) => setSelected(spaceId),
       onConfirm: () => void submitAdd(),
-      onCancel: () => { setAddOpen(false); setAddError(''); setSelected(''); setQuery(''); },
+      onCancel: closeAdd,
     }) : null,
 
     offline && phase === 'ready'
@@ -430,28 +418,35 @@ export function SourcesPanel({ remote, providerId, config, t, onTurnOnKnowledge,
           offline ? h('span', null, ' ', t('sourcesUnavailableHint')) : null)
         : sources.length === 0
           ? h(Notice, { tone: 'info', testId: 'sources-empty' }, t('sourcesEmpty'))
-          : h('ul', { className: 'ecpan-sources__list', 'aria-label': t('sourcesTitle') },
+          : h('ul', { className: 'ecpan-cloud__list', 'aria-label': t('sourcesTitle') },
             sources.map((row) => {
               const name = displayName(row);
               return h('li', {
-                className: 'ecpan-sources__row', key: row.sourceId,
+                className: 'ecpan-cloud__row', key: row.sourceId,
                 'data-source-id': row.sourceId, 'data-testid': `source-row-${row.sourceId}`,
               },
-              h('div', { className: 'ecpan-sources__row-head' },
-                h('span', { className: 'ecpan-sources__name', title: `${name} · ${row.spaceId}` }, name),
-                h('span', {
-                  className: 'ecpan-sources__badge', 'data-tone': row.enabled ? 'success' : 'warning',
-                  'data-testid': `source-status-${row.sourceId}`,
-                }, t(row.enabled ? 'sourcesStatusActive' : 'sourcesStatusStale'))),
+              h('div', { className: 'ecpan-cloud__heading' },
+                h('div', { className: 'ecpan-cloud__row-head' },
+                  h('span', { className: 'ecpan-cloud__row-name', title: `${name} · ${row.spaceId}` }, name),
+                  h('span', {
+                    className: 'ecpan-cloud__badge', 'data-tone': row.enabled ? 'success' : 'warning',
+                    'data-testid': `source-status-${row.sourceId}`,
+                  }, t(row.enabled ? 'sourcesStatusActive' : 'sourcesStatusStale'))),
+                confirmRemove === row.sourceId ? null : h('div', { className: 'ecpan-cloud__actions' }, h(Button, {
+                  kind: 'danger', onClick: () => setConfirmRemove(row.sourceId),
+                  disabled: removeBusy !== '',
+                  'aria-label': t('sourcesRemoveLabel', { name }),
+                  'data-testid': `sources-remove-${row.sourceId}`,
+                }, t('sourcesRemove')))),
               h('p', { className: 'ecpan-sources__meta' },
                 row.dirId ? t('sourcesDirectory', { dir: row.dirId }) : t('sourcesDirectoryWhole')),
               removeError && removeError.sourceId === row.sourceId
                 ? h(Notice, { tone: 'error', testId: `sources-remove-error-${row.sourceId}` },
                   t('sourcesRemoveFailed', { code: removeError.code })) : null,
               confirmRemove === row.sourceId
-                ? h('div', { className: 'ecpan-sources__confirm', role: 'alert' },
+                ? h('div', { className: 'ecpan-cloud__confirm', role: 'alert' },
                   h('p', null, t('sourcesRemoveConfirmBody', { name })),
-                  h('div', { className: 'ecpan-sources__actions' },
+                  h('div', { className: 'ecpan-cloud__actions' },
                     h(Button, {
                       onClick: () => setConfirmRemove(''), disabled: removeBusy === row.sourceId,
                       'data-testid': `sources-remove-cancel-${row.sourceId}`,
@@ -461,28 +456,20 @@ export function SourcesPanel({ remote, providerId, config, t, onTurnOnKnowledge,
                       disabled: removeBusy === row.sourceId,
                       'data-testid': `sources-remove-confirm-${row.sourceId}`,
                     }, removeBusy === row.sourceId ? t('sourcesRemoving') : t('sourcesRemoveConfirm'))))
-                : h('div', { className: 'ecpan-sources__actions' }, h(Button, {
-                  kind: 'danger', onClick: () => setConfirmRemove(row.sourceId),
-                  disabled: removeBusy !== '',
-                  'aria-label': t('sourcesRemoveLabel', { name }),
-                  'data-testid': `sources-remove-${row.sourceId}`,
-                }, t('sourcesRemove'))));
+                : null);
             })),
 
-    namesPhase === 'error' && phase === 'ready'
+    // 表单开着时它自己已经报了同一个 code；这里只在表单收起时补一条，免得同屏出现两条。
+    namesPhase === 'error' && phase === 'ready' && !addOpen
       ? h(Notice, { tone: 'warning', testId: 'sources-names-error' },
         t('sourcesNamesFailed', { code: namesCode })) : null,
 
     phase === 'error' || namesPhase === 'error'
-      ? h('div', { className: 'ecpan-sources__actions' }, h(Button, {
+      ? h('div', { className: 'ecpan-cloud__actions' }, h(Button, {
         onClick: () => { void refresh(); void loadNames(); }, 'data-testid': 'sources-retry',
       }, t('sourcesRetry'))) : null,
 
     feedback ? h(Notice, {
       tone: feedback.tone, testId: 'sources-feedback',
-    }, feedback.message) : null,
-
-    h('details', { className: 'ecpan-sources__advanced', 'data-testid': 'sources-advanced' },
-      h('summary', null, t('sourcesAdvanced')),
-      h('p', null, t('sourcesAdvancedBody'))));
+    }, feedback.message) : null);
 }

@@ -114,7 +114,8 @@ assert.equal(exported.CONTRACT_VERSION, 1);
 const client = await readFile(resolve(root, 'lib/client.js'), 'utf8');
 assert.ok(client.includes('window.__ModuleLoader__.load'), 'Client must use the DSH module loader');
 assert.ok(client.includes(manifest.name), 'Client module id must equal the real package name');
-assert.ok(client.includes('plugins.bundle.config'), 'panel must register on the plugin detail keyed slot');
+assert.ok(client.includes('sidebar.panellist'), 'panel must register the left-rail entry (single entry point)');
+assert.ok(!client.includes('plugins.bundle.config'), 'the plugin-detail outlet must be gone: two places that edit the same config drift apart');
 assert.ok(!/node:(?:fs|path|crypto|os)/u.test(client), 'Client bundle must stay browser-safe');
 for (const specifier of ['react', 'zod']) {
   assert.ok(client.includes(`require("${specifier}")`) || client.includes(`require('${specifier}')`),

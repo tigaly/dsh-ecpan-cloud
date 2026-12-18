@@ -27,6 +27,43 @@ export const ECPAN_SPACE_PANEL_ID = 'ecpan-cloud';
 export const ECPAN_POLICY_SLOT = 'ecpan-cloud.policy';
 
 /**
+ * The page frame's own rules. Everything *inside* a card comes from the shared
+ * sheet (`theme.mjs`); what belongs here is what only the page can decide:
+ *
+ * - one measure for the whole page. The Cloud column and the policy panel each
+ *   shipped their own `max-width` (960 and 760), so on one page two right edges
+ *   never lined up and the rest of the window stayed empty. The column owns the
+ *   measure now and both occupants fill it;
+ * - the policy panel is framed as a sibling card. It is another package's
+ *   component: this page does not import it and does not restyle its inner
+ *   cards, it only gives the occupant the same outer frame the Cloud cards
+ *   have. The override is scoped to this page, so the policy plugin's own
+ *   detail page keeps its own layout;
+ * - the policy slot is an outlet: with no policy plugin installed nothing is
+ *   rendered, so no empty frame can appear.
+ * - one focus ring for the whole page: the policy panel draws its own from
+ *   focus-ring custom properties that the DSH releases this package supports do
+ *   not all define (`scripts/check.mjs` forbids this package from relying on
+ *   them), so on this page its controls get the same ring the Cloud cards use.
+ */
+const styles = `
+.ecpan-space{display:block;min-width:0;color:var(--dsw-alias-label-primary);font:inherit}
+.ecpan-space__column{display:grid;gap:16px;width:100%;max-width:960px;margin:0 auto;padding:24px 24px 40px}
+.ecpan-space__header{display:grid;gap:6px;min-width:0}
+.ecpan-space__title{margin:0;font-size:20px;line-height:1.4;font-weight:650}
+.ecpan-space__description{margin:0;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:1.6;overflow-wrap:anywhere}
+.ecpan-space__panel{min-width:0}
+.ecpan-space .ecpan-cloud{max-width:none}
+.ecpan-space .ecpan-policy{display:grid;gap:12px;width:100%;max-width:none;min-width:0;padding:16px 20px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px}
+.ecpan-space .ecpan-policy__button:focus-visible,.ecpan-space .ecpan-policy__chip button:focus-visible,.ecpan-space .ecpan-policy__hit:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.ecpan-space .ecpan-policy__input:focus,.ecpan-space .ecpan-policy__select:focus{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+@media(max-width:640px){
+.ecpan-space__column{padding:16px 12px 32px;gap:12px}
+.ecpan-space .ecpan-policy{padding:14px}
+}
+`;
+
+/**
  * Ascending row order. The shipped rows are Plugins (`0`) and Schedules (`10`),
  * and the reference third-party entry (`dsh-workbench`) uses `11`; `12` seats the
  * Cloud Space row after them without renumbering anything.
@@ -112,11 +149,12 @@ function SpaceSidebarIcon({ size = 16 }) {
 /**
  * Build the main-region page component.
  *
- * The page is a frame around the panel the plugin detail page already renders —
- * never a second configuration surface. It adds the page-level title and the one
- * line of copy that says what belongs here, then hands the panel the same remote
- * (and the same "mounted" fact) the detail-page registration hands it. The panel
- * keeps its own state, its own loading and its own translations.
+ * The page owns the heading and the column; `EcpanCloudPanel` owns the cards.
+ * The panel is the same component the detail page used to render — never a
+ * second configuration surface — and it keeps its own state, loading and
+ * translations. What the page adds is the title, the one line of copy that says
+ * what belongs here, and the policy outlet, which it hands the panel as a child
+ * so the troubleshooting disclosure stays last on the page.
  *
  * @param {object} options
  * @param {(key: string) => string} options.t translate function bound to this Client
@@ -130,13 +168,11 @@ function createSpacePage({ t, remote, mounted }) {
     // bound one is the fallback for a Client that renders without that seat.
     const translate = typeof props?.t === 'function' ? props.t : t;
     const policyPanel = typeof props?.renderSlot === 'function'
-      ? h('div', { 'data-testid': 'space-page-policy' },
+      ? h('div', { className: 'ecpan-space__policy', 'data-testid': 'space-page-policy' },
         props.renderSlot(ECPAN_POLICY_SLOT, { view: 'page' }))
       : null;
     return h('section', {
-      // The panel's own section shell (padding, border, radius, tokens) — reused
-      // rather than re-declared, so this page cannot drift from the detail page.
-      className: 'ecpan-cloud__section',
+      className: 'ecpan-space',
       'data-testid': 'space-page',
       'aria-labelledby': 'ecpan-cloud-space-title',
       // AppFrame's centre column clips overflow and its mainPanel is a flex column.
@@ -149,24 +185,22 @@ function createSpacePage({ t, remote, mounted }) {
         width: '100%',
         overflowY: 'auto',
         overscrollBehavior: 'contain',
-        alignContent: 'start',
       },
     },
-    h('header', null,
-      h('h3', {
-        className: 'ecpan-cloud__title',
-        id: 'ecpan-cloud-space-title',
-        'data-testid': 'space-page-title',
-      }, translate('spacePageTitle')),
-      h('p', {
-        className: 'ecpan-cloud__copy',
-        'data-testid': 'space-page-description',
-      }, translate('spacePageDescription'))),
-    // One wrapper of its own: the page's heading and the panel are separate grid
-    // cells of the section shell, and the panel keeps its own internal spacing.
-    h('div', { 'data-testid': 'space-page-panel' },
-      h(EcpanCloudPanel, { t: translate, remote, mounted })),
-    policyPanel);
+    h('style', null, styles),
+    h('div', { className: 'ecpan-space__column' },
+      h('header', { className: 'ecpan-space__header' },
+        h('h2', {
+          className: 'ecpan-space__title',
+          id: 'ecpan-cloud-space-title',
+          'data-testid': 'space-page-title',
+        }, translate('spacePageTitle')),
+        h('p', {
+          className: 'ecpan-space__description',
+          'data-testid': 'space-page-description',
+        }, translate('spacePageDescription'))),
+      h('div', { className: 'ecpan-space__panel', 'data-testid': 'space-page-panel' },
+        h(EcpanCloudPanel, { t: translate, remote, mounted }, policyPanel))));
   }
   return EcpanSpacePage;
 }

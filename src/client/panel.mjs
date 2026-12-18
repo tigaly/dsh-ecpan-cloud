@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { translator } from './locales.mjs';
 import { SourcesPanel } from './sources-panel.mjs';
+import { baseStyles } from './theme.mjs';
 import {
   CLOUD_DOMAIN_OPTIONS,
   CLOUD_SCOPE_OPTIONS,
@@ -10,13 +11,10 @@ import {
   cloudGrantTiming,
   createCloudGrantDraft,
   emptyCloudSnapshot,
-  errorCode,
   fromDateTimeLocal,
   isCloudRevisionConflict,
   normalizeCloudConfig,
   normalizeCloudSnapshot,
-  normalizeEcpanGroupId,
-  normalizeEcpanSpaceId,
   resourceKindLabel,
   scopeLabel,
   unwrapRemote,
@@ -25,51 +23,19 @@ import {
 
 const h = React.createElement;
 
-const styles = `
-.ecpan-cloud,.ecpan-cloud *{box-sizing:border-box}
-.ecpan-cloud{display:grid;gap:14px;width:100%;max-width:960px;min-width:0;color:var(--dsw-alias-label-primary);font:inherit}
-.ecpan-cloud__section{display:grid;gap:12px;min-width:0;padding:14px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px}
-.ecpan-cloud__heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;min-width:0}
-.ecpan-cloud__heading>div{min-width:0}
-.ecpan-cloud__title{margin:0;font-size:16px;line-height:1.45;font-weight:650}
-.ecpan-cloud__subtitle{margin:0;font-size:14px;line-height:1.45;font-weight:650}
-.ecpan-cloud__copy,.ecpan-cloud__help{margin:4px 0 0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.55;overflow-wrap:anywhere}
-.ecpan-cloud__help{color:var(--dsw-alias-label-secondary)}
-.ecpan-cloud__badge{display:inline-flex;align-items:center;min-height:24px;padding:2px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;color:var(--dsw-alias-label-secondary);font-size:12px;white-space:nowrap}
-.ecpan-cloud__badge[data-tone=success]{border-color:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-state-success-primary)}
-.ecpan-cloud__badge[data-tone=warning]{border-color:var(--dsw-alias-state-warn-primary);color:var(--dsw-alias-state-warn-primary)}
-.ecpan-cloud__button{min-height:32px;padding:6px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
-.ecpan-cloud__button[data-kind=primary]{border-color:var(--dsw-alias-brand-primary)}
-.ecpan-cloud__button[data-kind=danger]{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary)}
-.ecpan-cloud__button:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
-.ecpan-cloud__button:focus-visible,.ecpan-cloud__input:focus,.ecpan-cloud__select:focus{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
-.ecpan-cloud__button:disabled,.ecpan-cloud__input:disabled,.ecpan-cloud__select:disabled{opacity:.5;cursor:not-allowed}
-.ecpan-cloud__actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
-.ecpan-cloud__input,.ecpan-cloud__select{width:100%;min-width:0;margin:0;padding:7px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.45}
-.ecpan-cloud__field{display:grid;gap:6px;min-width:0;margin:0}
-.ecpan-cloud__label{font-size:13px;font-weight:600}
+/**
+ * What only this component still needs on top of the shared sheet (`theme.mjs`):
+ * the Grant editor's field sets and the read-only enable row. Everything a user
+ * sees on the page — card, heading, help text, button, badge, input, message,
+ * disclosure — comes from the shared sheet so the account card, the sources card
+ * and this area cannot drift apart.
+ */
+const styles = `${baseStyles}
 .ecpan-cloud__switch{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:9px 0;border-bottom:1px solid var(--dsw-alias-border-l2)}
 .ecpan-cloud__switch-copy{display:grid;gap:3px;min-width:0}
 .ecpan-cloud__switch-copy strong{font-size:13px}
 .ecpan-cloud__switch-copy small{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5}
 .ecpan-cloud__switch input{width:18px;height:18px;flex:0 0 auto}
-.ecpan-cloud__grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;min-width:0}
-.ecpan-cloud__meta{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:0}
-.ecpan-cloud__meta>div{min-width:0}
-.ecpan-cloud__meta dt{color:var(--dsw-alias-label-secondary);font-size:12px}
-.ecpan-cloud__meta dd{margin:3px 0 0;font-size:13px;overflow-wrap:anywhere}
-.ecpan-cloud__message{margin:0;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.55;overflow-wrap:anywhere}
-.ecpan-cloud__message[data-tone=error]{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary)}
-.ecpan-cloud__message[data-tone=warning]{border-color:var(--dsw-alias-state-warn-primary)}
-.ecpan-cloud__message[data-tone=success]{border-color:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-state-success-primary)}
-.ecpan-cloud__chips{display:flex;gap:7px;flex-wrap:wrap;min-height:38px;padding:7px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-module-platform)}
-.ecpan-cloud__chip{display:inline-flex;align-items:center;gap:6px;padding:4px 7px;border-radius:6px;background:var(--dsw-alias-bg-layer-1);font-size:12px}
-.ecpan-cloud__chip button{border:0;background:transparent;color:inherit;cursor:pointer;padding:0 3px}
-.ecpan-cloud__search{display:flex;min-width:0}
-.ecpan-cloud__search .ecpan-cloud__input{flex:1 1 auto;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1)}
-.ecpan-cloud__hits{display:grid;gap:4px;margin:0;padding:0;list-style:none}
-.ecpan-cloud__hits button{display:flex;justify-content:space-between;gap:8px;width:100%;padding:7px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:transparent;color:inherit;text-align:left;cursor:pointer}
-.ecpan-cloud__hits button[data-active=true]{background:var(--dsw-alias-bg-layer-2)}
 .ecpan-cloud__editor{display:grid;gap:14px;padding:12px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px}
 .ecpan-cloud__scopes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;border:0;padding:0;margin:0}
 .ecpan-cloud__scope{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 7px;padding:8px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px}
@@ -80,18 +46,12 @@ const styles = `
 .ecpan-cloud__resource legend{padding:0 5px;font-size:12px;font-weight:650}
 .ecpan-cloud__resource-fields{display:grid;gap:10px}
 .ecpan-cloud__check{display:flex;align-items:flex-start;gap:7px;font-size:12px;line-height:1.5}
-.ecpan-cloud__list{display:grid;gap:12px;margin:0;padding:0;list-style:none}
-.ecpan-cloud__grant{display:grid;gap:12px;padding:12px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;min-width:0}
 .ecpan-cloud__grant-title{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
 .ecpan-cloud__grant-title>code{font-weight:650;overflow-wrap:anywhere}
 .ecpan-cloud__scope-tags{display:flex;gap:6px;flex-wrap:wrap}
 .ecpan-cloud__scope-tag{display:inline-grid;gap:2px;padding:5px 7px;border-radius:6px;background:var(--dsw-alias-bg-layer-1);font-size:12px}
 .ecpan-cloud__resource-list{margin:0;padding-left:18px;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
-.ecpan-cloud__confirm{display:grid;gap:10px;padding:10px;border:1px solid var(--dsw-alias-state-warn-primary);border-radius:7px}
-.ecpan-cloud__confirm p{margin:0;font-size:13px;line-height:1.55}
-.ecpan-cloud code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.94em}
-.ecpan-cloud pre{white-space:pre-wrap;overflow-wrap:anywhere}
-@media(max-width:640px){.ecpan-cloud__grid,.ecpan-cloud__meta,.ecpan-cloud__scopes{grid-template-columns:minmax(0,1fr)}.ecpan-cloud__actions .ecpan-cloud__button{flex:1 1 auto}}
+@media(max-width:640px){.ecpan-cloud__scopes{grid-template-columns:minmax(0,1fr)}}
 `;
 
 function Button({ children, kind = 'secondary', ...props }) {
@@ -119,182 +79,13 @@ function SwitchRow({ label, description, checked, disabled, onChange, testId }) 
     }));
 }
 
-function rememberGroups(setLabels, list) {
-  setLabels((current) => {
-    const next = new Map(current);
-    for (const item of list) {
-      if (item?.userId) next.set(String(item.userId), item.base ?? item.label ?? item.name ?? item.userId);
-    }
-    return next;
-  });
-}
-
-function AuthorizedGroupPicker({ value, onChange, disabled, search, resolve, t }) {
-  const [query, setQuery] = useState('');
-  const [hits, setHits] = useState([]);
-  const [labels, setLabels] = useState(() => new Map());
-  const [note, setNote] = useState(null);
-  const [searching, setSearching] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(-1);
-  const sequence = useRef(0);
-  const timer = useRef(null);
-  const composing = useRef(false);
-  const alive = useRef(true);
-  const listId = useId();
-  const idKey = value.join(',');
-  const canSearch = typeof search === 'function';
-
-  useEffect(() => () => {
-    alive.current = false;
-    clearTimeout(timer.current);
-    sequence.current += 1;
-  }, []);
-
-  useEffect(() => {
-    if (typeof resolve !== 'function') return undefined;
-    const missing = value.filter((id) => !labels.has(id));
-    if (missing.length === 0) return undefined;
-    let cancelled = false;
-    Promise.resolve(resolve(missing)).then((list) => {
-      if (!cancelled && Array.isArray(list)) rememberGroups(setLabels, list);
-    }).catch(() => undefined);
-    return () => { cancelled = true; };
-  }, [idKey, resolve]);
-
-  const choose = (hit) => {
-    try {
-      const id = normalizeEcpanGroupId(hit?.userId);
-      if (value.includes(id)) {
-        setNote({ tone: 'warning', message: t('duplicateGroup') });
-        return false;
-      }
-      onChange([...value, id]);
-      const label = hit?.base ?? hit?.label ?? hit?.name;
-      if (label) rememberGroups(setLabels, [{ userId: id, base: label }]);
-      clearTimeout(timer.current);
-      sequence.current += 1;
-      setSearching(false);
-      setNote(null);
-      setQuery('');
-      setHits([]);
-      setActiveIndex(-1);
-      return true;
-    } catch {
-      setNote({ tone: 'error', message: t('errorInvalidGrant') });
-      return false;
-    }
-  };
-
-  const runSearch = (raw, immediate = false) => {
-    clearTimeout(timer.current);
-    const keyword = String(raw ?? '').trim();
-    const ticket = ++sequence.current;
-    setHits([]);
-    setActiveIndex(-1);
-    setNote(null);
-    if (!keyword || composing.current) {
-      setSearching(false);
-      return;
-    }
-    if (!canSearch) {
-      setSearching(false);
-      setNote({ tone: 'error', message: t('groupSearchUnavailable') });
-      return;
-    }
-    setSearching(true);
-    timer.current = setTimeout(async () => {
-      try {
-        const found = await search(keyword);
-        if (!alive.current || ticket !== sequence.current) return;
-        const list = Array.isArray(found) ? found.filter((item) => item?.userId).slice(0, 20) : [];
-        setHits(list);
-        setActiveIndex(list.length > 0 ? 0 : -1);
-        rememberGroups(setLabels, list);
-        setNote(list.length === 0 ? { tone: 'warning', message: t('noGroupHits') } : null);
-      } catch (error) {
-        if (!alive.current || ticket !== sequence.current) return;
-        setHits([]);
-        setActiveIndex(-1);
-        setNote({ tone: 'error', message: t(cloudErrorKey(error)) || t('groupSearchFailed') });
-      } finally {
-        if (alive.current && ticket === sequence.current) setSearching(false);
-      }
-    }, immediate ? 0 : 300);
-  };
-
-  const available = hits.filter((hit) => !value.includes(String(hit.userId)));
-  return h('div', null,
-    h('div', { className: 'ecpan-cloud__chips', 'aria-label': t('groupsTitle') },
-      value.length === 0 ? h('span', { className: 'ecpan-cloud__help', 'data-testid': 'groups-empty' }, t('groupsEmpty'))
-        : value.map((id) => {
-          const label = labels.get(id);
-          return h('span', { className: 'ecpan-cloud__chip', key: id, title: label ? `${label} · ${id}` : id },
-            h('span', null, label ? `${label} · ` : '', h('code', null, id)),
-            h('button', {
-              type: 'button', disabled, onClick: () => onChange(value.filter((candidate) => candidate !== id)),
-              'aria-label': t('removeGroup', { label: label ?? id }), 'data-testid': `group-remove-${id}`,
-            }, '×'));
-        })),
-    h('div', { className: 'ecpan-cloud__search' },
-      h('input', {
-        className: 'ecpan-cloud__input', value: query, disabled,
-        placeholder: t('groupSearchPlaceholder'), autoComplete: 'off', spellCheck: false, maxLength: 512,
-        role: 'combobox', 'aria-label': t('groupSearchLabel'), 'aria-expanded': available.length > 0,
-        'aria-controls': listId, 'aria-autocomplete': 'list',
-        'aria-busy': searching || undefined,
-        'aria-activedescendant': available[activeIndex] ? `${listId}-${available[activeIndex].userId}` : undefined,
-        'data-testid': 'group-query',
-        onChange: (event) => {
-          setQuery(event.target.value);
-          runSearch(event.target.value);
-        },
-        onCompositionStart: () => {
-          composing.current = true;
-          clearTimeout(timer.current);
-          sequence.current += 1;
-          setSearching(false);
-          setHits([]);
-          setActiveIndex(-1);
-          setNote(null);
-        },
-        onCompositionEnd: (event) => {
-          composing.current = false;
-          const value = event.target?.value ?? query;
-          setQuery(value);
-          runSearch(value);
-        },
-        onKeyDown: (event) => {
-          if (event.key === 'ArrowDown' && available.length > 0) {
-            event.preventDefault(); setActiveIndex((current) => (current + 1) % available.length);
-          } else if (event.key === 'ArrowUp' && available.length > 0) {
-            event.preventDefault(); setActiveIndex((current) => (current - 1 + available.length) % available.length);
-          } else if (event.key === 'Enter') {
-            event.preventDefault();
-            if (event.nativeEvent?.isComposing || event.isComposing) return;
-            if (available.length > 0) {
-              const hit = available[Math.max(0, activeIndex)];
-              choose(hit);
-            } else if (query.trim()) runSearch(query, true);
-          } else if (event.key === 'Escape') {
-            clearTimeout(timer.current);
-            sequence.current += 1;
-            setSearching(false);
-            setHits([]);
-            setActiveIndex(-1);
-          }
-        },
-      })),
-    available.length > 0 ? h('ul', { className: 'ecpan-cloud__hits', id: listId, role: 'listbox', 'aria-label': t('groupsTitle') },
-      available.map((hit, index) => h('li', { key: hit.userId }, h('button', {
-        id: `${listId}-${hit.userId}`, type: 'button', role: 'option', 'aria-selected': index === activeIndex,
-        'data-active': index === activeIndex || undefined, 'data-testid': `group-hit-${hit.userId}`,
-        onClick: () => choose(hit), onMouseEnter: () => setActiveIndex(index),
-      }, h('span', null, hit.base ?? hit.label ?? hit.name ?? hit.userId), h('code', null, hit.userId),
-      hit.deptName ? h('small', null, hit.deptName) : null)))) : null,
-    hits.length > 0 && available.length === 0 ? h(Feedback, { feedback: { tone: 'success', message: t('allHitsAdded') } }) : null,
-    h('p', { className: 'ecpan-cloud__help' }, t('groupsHelp')),
-    h(Feedback, { feedback: note, testId: 'group-feedback' }));
-}
+/**
+ * 四个内容域开关的展示顺序：知识库在最前。
+ *
+ * 它是这一页唯一会被「知识库来源」用到的域；其余三个是给其他插件的精确授权用的。
+ * 顺序只影响这一屏，`CLOUD_DOMAIN_OPTIONS`（配置模型）不动。
+ */
+const DOMAIN_SWITCH_ORDER = Object.freeze(['knowledge', 'drive', 'groups', 'collaboration']);
 
 function ResourceEditor({ resource, index, disabled, onChange, onRemove, removeDisabled, t }) {
   const changeKind = (kind) => {
@@ -379,137 +170,6 @@ function ResourceEditor({ resource, index, disabled, onChange, onRemove, removeD
           : h('div', { className: 'ecpan-cloud__resource-fields' },
             input('targetId', 'targetId', 'targetIdPlaceholder', `grant-resource-${index}-target`),
             h('p', { className: 'ecpan-cloud__help' }, t('targetHelp'))));
-}
-
-/**
- * 云盘「群组空间」id 白名单编辑。
- *
- * 为什么手填而不是像 IM 群那样搜索选择：`groupsSearch` 走的是 IM 通道，返回的是 IM 群；
- * 云盘群组空间是**另一个命名空间**（`cloud/config.mjs` 的 group-disk 分支明确不读
- * `groups.authorizedGroupIds`）。拿 IM 的搜索结果去填这里就是直接串数据，所以这里只收
- * 手输的纯数字 id，`g123` 会被 `normalizeEcpanSpaceId` 拒掉。
- *
- * 这个控件本身就是补的缺口：面板此前能在 Grant 里选 `group-disk` 资源，却没有任何地方
- * 授权那个空间，于是 `evaluateCloudAccess` 永远答 `GROUP_NOT_AUTHORIZED`——Grant 可以
- * 建得完全正确，一个字节也读不到。
- *
- * 手输之所以必须配一个「从列表选择」入口：云盘群组空间没有按名字搜索的接口（IM 群有，
- * 因为走的是另一个通道），所以除了枚举列表没有别的办法知道那个数字。真实使用里没人
- * 记得住 750780 这类 id，只有手输框等于这个功能不可用。手输框保留为兜底：列表读不出来
- * （无 transport、上游拒绝）时，知道 id 的人仍然可以授权。
- */
-function SpaceIdList({ value, onChange, disabled, load, providerId, t }) {
-  const [draft, setDraft] = useState('');
-  const [note, setNote] = useState(null);
-  const [picker, setPicker] = useState(null);
-  const [picking, setPicking] = useState(false);
-  const inputId = useId();
-  const alive = useRef(true);
-
-  useEffect(() => () => { alive.current = false; }, []);
-
-  const add = () => {
-    let id;
-    try {
-      id = normalizeEcpanSpaceId(draft);
-    } catch {
-      setNote({ tone: 'error', message: t('groupDisksInvalid') });
-      return;
-    }
-    if (value.includes(id)) {
-      setNote({ tone: 'warning', message: t('groupDisksDuplicate') });
-      return;
-    }
-    onChange([...value, id]);
-    setDraft('');
-    setNote(null);
-  };
-
-  const choose = (space) => {
-    let id;
-    try {
-      id = normalizeEcpanSpaceId(space?.spaceId);
-    } catch {
-      setNote({ tone: 'error', message: t('groupDisksInvalid') });
-      return;
-    }
-    if (value.includes(id)) {
-      setNote({ tone: 'warning', message: t('groupDisksDuplicate') });
-      return;
-    }
-    onChange([...value, id]);
-    setNote(null);
-  };
-
-  const openPicker = async () => {
-    setPicking(true);
-    setPicker({ phase: 'loading', items: [] });
-    setNote(null);
-    try {
-      const items = await load(providerId);
-      if (!alive.current) return;
-      setPicker({ phase: 'ready', items: Array.isArray(items) ? items : [] });
-    } catch (error) {
-      if (!alive.current) return;
-      // 只留下稳定 code：上游原文可能带账号/空间细节，而面板恢复操作并不需要它。
-      // 这里也不把它塞进 note（note 是给用户动作的反馈），失败是列表自己的状态。
-      setPicker({ phase: 'error', items: [], code: errorCode(error) || 'UNKNOWN' });
-    } finally {
-      if (alive.current) setPicking(false);
-    }
-  };
-
-  return h('div', null,
-    h('div', { className: 'ecpan-cloud__chips', 'aria-label': t('groupDisksTitle'), 'data-testid': 'group-disks' },
-      value.length === 0
-        ? h('span', { className: 'ecpan-cloud__help', 'data-testid': 'group-disks-empty' }, t('groupDisksEmpty'))
-        : value.map((id) => h('span', { className: 'ecpan-cloud__chip', key: id, title: id },
-          h('span', null, h('code', null, id)),
-          h('button', {
-            type: 'button', disabled, onClick: () => onChange(value.filter((candidate) => candidate !== id)),
-            'aria-label': t('removeSpace', { id }), 'data-testid': `group-disk-remove-${id}`,
-          }, '×')))),
-    h('div', { className: 'ecpan-cloud__search' },
-      h('label', { className: 'ecpan-cloud__label', htmlFor: inputId }, t('groupDisksInputLabel')),
-      h('input', {
-        id: inputId, className: 'ecpan-cloud__input', value: draft, disabled, maxLength: 32,
-        inputMode: 'numeric', autoComplete: 'off', spellCheck: false,
-        placeholder: t('groupDisksPlaceholder'), 'data-testid': 'group-disk-input',
-        onChange: (event) => { setDraft(event.target.value); setNote(null); },
-        onKeyDown: (event) => {
-          if (event.key !== 'Enter') return;
-          event.preventDefault();
-          add();
-        },
-      }),
-      h(Button, { onClick: add, disabled, 'data-testid': 'group-disk-add' }, t('groupDisksAdd'))),
-    h('div', { className: 'ecpan-cloud__actions' },
-      h(Button, {
-        onClick: () => void openPicker(), disabled: disabled || picking,
-        'aria-busy': picking || undefined, 'data-testid': 'group-disk-pick',
-      }, t('groupDiskPickerOpen')),
-      h('span', { className: 'ecpan-cloud__help' }, t('groupDiskPickerHelp'))),
-    picker === null ? null : picker.phase === 'loading'
-      ? h('p', { className: 'ecpan-cloud__help', role: 'status', 'data-testid': 'group-disk-picker-loading' },
-        t('groupDiskPickerLoading'))
-      : picker.phase === 'error'
-        ? h('p', {
-          className: 'ecpan-cloud__help', 'data-tone': 'error', role: 'alert',
-          'data-testid': 'group-disk-picker-error',
-        }, t('groupDiskPickerFailed', { code: picker.code }))
-        : picker.items.length === 0
-          ? h('p', { className: 'ecpan-cloud__help', 'data-testid': 'group-disk-picker-empty' },
-            t('groupDiskPickerEmpty'))
-          : h('ul', { className: 'ecpan-cloud__hits', 'aria-label': t('groupDiskPickerTitle') },
-            picker.items.map((space) => h('li', { key: space.spaceId },
-              h('button', {
-                type: 'button', disabled, 'data-testid': `group-disk-option-${space.spaceId}`,
-                onClick: () => choose(space),
-              }, h('span', null, `${space.name} · `, h('code', null, space.spaceId)))))),
-    note ? h('p', {
-      className: 'ecpan-cloud__help', 'data-tone': note.tone,
-      role: note.tone === 'error' ? 'alert' : undefined, 'data-testid': 'group-disk-note',
-    }, note.message) : null);
 }
 
 function GrantEditor({ mode, grant, busy, writeDisabled, onCancel, onSave, onRefresh, t }) {
@@ -652,7 +312,7 @@ function GrantRow({ grant, account, busy, phase, onEdit, onToggle, onConfirm, t,
   const disabled = busy !== null || phase !== 'ready';
   const writeDisabled = disabled || !account.ready;
   return h('li', {
-    className: 'ecpan-cloud__grant', 'data-grant-id': grant.grantId, 'data-enabled': grant.enabled,
+    className: 'ecpan-cloud__row', 'data-grant-id': grant.grantId, 'data-enabled': grant.enabled,
     'data-testid': `grant-row-${grant.grantId}`,
   },
   h('div', { className: 'ecpan-cloud__heading' },
@@ -713,7 +373,21 @@ function GrantRow({ grant, account, busy, phase, onEdit, onToggle, onConfirm, t,
     }, confirmingAccount ? t('confirmingAccount') : t('confirmAccount')))) : null);
 }
 
-export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: remoteMounted = true }) {
+/**
+ * A Grant that needs a person to look at it: a legacy row with no account owner,
+ * or one bound to another provider / account / login epoch. It is the same
+ * condition `GrantRow` renders badges for, lifted out so the collapsed summary
+ * can say "N need attention" without rendering the rows.
+ */
+export function grantNeedsAttention(grant, account) {
+  if (grant.migrationState === NEEDS_ACCOUNT_CONFIRMATION || grant.cloudSubject === null) return true;
+  if (!account?.ready) return false;
+  return grant.providerId !== account.providerId
+    || grant.cloudSubject !== account.cloudSubject
+    || grant.accountEpoch !== account.accountEpoch;
+}
+
+export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: remoteMounted = true, children }) {
   const fallbackT = useMemo(() => translator(locale), [locale]);
   const t = typeof suppliedT === 'function' ? suppliedT : fallbackT;
   // Cordis Service property access may create a fresh proxy on each render. Keep
@@ -734,6 +408,10 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
   const [confirmConfig, setConfirmConfig] = useState(false);
   const [editor, setEditor] = useState(null);
   const [busy, setBusy] = useState(null);
+  // 第一次快照到手之后，刷新期间不再卸载下面的卡片（否则用户正开着的添加表单和排障
+  // 折叠会在一次"刷新状态"里凭空消失）。首次加载与切换账号时它为 false：那时还没有
+  // 可展示的数据，宁可晚一点出现，也不先画一个"还没有授权"的假空态。
+  const [loaded, setLoaded] = useState(false);
   const mounted = useRef(true);
   const sequence = useRef(0);
   const savedConfigKey = JSON.stringify(snapshot.config);
@@ -743,6 +421,8 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
     return () => { mounted.current = false; sequence.current += 1; };
   }, []);
 
+  // 草稿只在**快照真的变了**时重置：用户拨动开关只改草稿，不改快照，所以不会被这里
+  // 抹掉；保存成功、刷新、切换账号或来源增删改动了快照，草稿才跟着回到已保存的值。
   useEffect(() => {
     setConfigDraft(normalizeCloudConfig(snapshot.config, snapshot.providerId));
     setConfirmConfig(false);
@@ -752,6 +432,7 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
     const next = normalizeCloudSnapshot(value, selected);
     if (!mounted.current) return next;
     setSnapshot(next);
+    setLoaded(true);
     setPhase('ready');
     return next;
   }, []);
@@ -794,6 +475,7 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
     setGrantFeedback(null);
     setConfigFeedback(null);
     setConfirmConfig(false);
+    setLoaded(false);
     void load(selected);
   }, [load]);
 
@@ -803,12 +485,23 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
     return applySnapshot(value, selected);
   }, [cloud, providerId, applySnapshot]);
 
+  // 来源增删会改 Host 上的空间白名单；不刷新快照，下一次写配置就会用旧值把它覆盖掉
+  // （`settingsSet` 是整份替换）。
+  const syncAfterSourcesChange = useCallback(async () => {
+    try {
+      await refreshSnapshot(providerId);
+    } catch {
+      // 快照刷新失败不改变来源操作的结果，也不该把错误抛给来源面板。
+    }
+  }, [refreshSnapshot, providerId]);
+
   /**
    * 「一并开启」：由 SourcesPanel 触发，只把 `enabled` 与 `domains.knowledge` 打开。
    *
    * 写入的是**合并后的完整配置**：`settingsSet` 是整份替换，任何一个漏掉的字段都会
    * 静默关掉用户其它开关（`groupDisks` 尤其危险——它是来源自己写进白名单的空间）。
-   * 因此以当前草稿为底，而不是只发两个字段。
+   * 因此以当前草稿为底，而不是只发两个字段。来源增删之后调用方已经先刷新过快照，
+   * 草稿也随快照重置，所以这里拿到的就是最新的那一份。
    */
   const turnOnKnowledge = useCallback(async () => {
     if (!cloud || !providerId) {
@@ -831,21 +524,19 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
     }
   }, [cloud, providerId, configDraft, applySnapshot]);
 
-  // 来源增删会改 Host 上的空间白名单；不刷新快照，下一次保存配置表单就会用旧草稿
-  // 把那项新授权覆盖掉（`settingsSet` 是整份替换）。
-  const syncAfterSourcesChange = useCallback(async () => {
-    try {
-      await refreshSnapshot(providerId);
-    } catch {
-      // 快照刷新失败不改变来源操作的结果，也不该把错误抛给来源面板。
-    }
-  }, [refreshSnapshot, providerId]);
-
   const writeDisabled = !snapshot.account.ready || busy !== null || phase !== 'ready';
   const configDirty = JSON.stringify(configDraft) !== savedConfigKey;
+  // 任何一次"从关到开"都要先确认：保存即扩大本插件可读取的云内容范围。
   const enabling = configDraft.enabled && !snapshot.config.enabled
     || CLOUD_DOMAIN_OPTIONS.some(({ id }) => configDraft.domains[id] && !snapshot.config.domains[id]);
   const anyDomainEnabled = configDraft.enabled || Object.values(configDraft.domains).some(Boolean);
+  // 开关卡下面那行说明只在该说实话的时候说实话：只有"这次保存会新开一个范围"才是警告；
+  // 已经开着且没改动时，列一下当前开着什么就够了。
+  const enabledItems = [
+    configDraft.enabled ? t('enabled') : null,
+    ...DOMAIN_SWITCH_ORDER.filter((id) => configDraft.domains[id])
+      .map((id) => t(CLOUD_DOMAIN_OPTIONS.find((option) => option.id === id).labelKey)),
+  ].filter(Boolean).join('、');
   const updateConfig = (patch) => {
     setConfigDraft((current) => normalizeCloudConfig({ ...current, ...patch }, providerId));
     setConfigFeedback(null); setConfirmConfig(false);
@@ -933,143 +624,133 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
     await load(providerId);
   };
 
-  const searchGroups = useCallback(async (keyword) => {
-    const result = await unwrapRemote(cloud.groupsSearch(providerId, keyword));
-    return Array.isArray(result) ? result : result?.items ?? [];
-  }, [cloud, providerId]);
-  const resolveGroups = useCallback(async (ids) => {
-    const result = await unwrapRemote(cloud.groupsResolve(providerId, ids));
-    return Array.isArray(result) ? result : result?.items ?? [];
-  }, [cloud, providerId]);
-  // 云盘群组空间没有名称搜索接口，只能整列表枚举；Host 已把条目收敛成
-  // `{ spaceId, name }`（见 `cloud/management.mjs` 的 `listGroupDisks`）。
-  const loadGroupDisks = useCallback(async (selected) => {
-    if (!cloud || !selected) return [];
-    // 老 Host 没有声明这个方法：读属性本身可能抛（Cordis 服务代理会拒绝未声明的嵌套
-    // 属性），所以要包起来，并给面板一个稳定 code 去显示，而不是一个 TypeError。
-    let call;
-    try {
-      call = cloud.groupDisksList;
-    } catch {
-      call = undefined;
-    }
-    if (typeof call !== 'function') {
-      throw Object.assign(new Error('groupDisksList is not exposed by this Host'), {
-        code: 'ECPAN_CLOUD_REMOTE_METHOD_MISSING',
-      });
-    }
-    const result = await unwrapRemote(call.call(cloud, selected));
-    return Array.isArray(result) ? result : [];
-  }, [cloud]);
-
   const account = snapshot.account;
   const accountName = account.displayName || account.cloudSubject;
   const accountError = account.error;
-  return h('section', { className: 'ecpan-cloud', 'aria-label': t('title'), 'aria-busy': busy !== null },
+  // 折叠区默认收起，但"有授权需要人处理"不能只藏在里面：摘要行上直接标出来。
+  const attention = snapshot.grants.filter((grant) => grantNeedsAttention(grant, account)).length;
+  return h('div', { className: 'ecpan-cloud', 'data-testid': 'ecpan-cloud-panel', 'aria-busy': busy !== null },
     h('style', null, styles),
-    h('div', null, h('h4', { className: 'ecpan-cloud__title' }, t('title')), h('p', { className: 'ecpan-cloud__copy' }, t('description'))),
     phase === 'unavailable' ? h('div', { className: 'ecpan-cloud__message', 'data-tone': 'error', role: 'alert', 'data-testid': 'remote-missing' },
       h('strong', null, t('remoteMissingTitle')), h('p', null, t('remoteMissingBody'))) : null,
-    phase !== 'unavailable' ? h('section', { className: 'ecpan-cloud__section', 'aria-labelledby': 'ecpan-cloud-account' },
+    phase !== 'unavailable' ? h('section', { className: 'ecpan-cloud__section', 'aria-labelledby': 'ecpan-cloud-account', 'data-testid': 'account-card' },
       h('div', { className: 'ecpan-cloud__heading' }, h('div', null,
-        h('h4', { className: 'ecpan-cloud__subtitle', id: 'ecpan-cloud-account' }, t('accountTitle')),
+        h('h3', { className: 'ecpan-cloud__title', id: 'ecpan-cloud-account' }, t('accountTitle')),
         h('p', { className: 'ecpan-cloud__help' }, t('accountDescription'))),
       h('div', { className: 'ecpan-cloud__actions' },
         h('span', { className: 'ecpan-cloud__badge', 'data-tone': account.ready ? 'success' : 'warning', 'data-testid': 'account-ready' },
           t(account.ready ? 'accountReady' : 'accountNotReady')),
         h(Button, { onClick: () => void load(providerId), disabled: phase === 'loading' || busy !== null, 'data-testid': 'refresh-cloud' },
           phase === 'loading' ? t('refreshing') : t('refresh')))),
-      h('label', { className: 'ecpan-cloud__field' }, h('span', { className: 'ecpan-cloud__label' }, t('providerLabel')),
+      // 只有一个账号时不渲染下拉：一个只有一项的 select 只是噪音；账号标识在「技术信息」里。
+      providers.length > 1 ? h('label', { className: 'ecpan-cloud__field' }, h('span', { className: 'ecpan-cloud__label' }, t('providerLabel')),
         h('select', {
-          className: 'ecpan-cloud__select', value: providerId, disabled: busy !== null || providers.length === 0,
+          className: 'ecpan-cloud__select', value: providerId, disabled: busy !== null,
           'data-testid': 'provider-select', onChange: (event) => changeProvider(event.target.value),
-        }, providers.length === 0 ? h('option', { value: '' }, '—') : providers.map((provider) => h('option', { key: provider.providerId, value: provider.providerId }, provider.providerId)))),
+        }, providers.map((provider) => h('option', { key: provider.providerId, value: provider.providerId }, provider.providerId)))) : null,
       providers.length === 0 && phase !== 'loading' ? h('p', { className: 'ecpan-cloud__message', 'data-tone': 'warning', 'data-testid': 'no-providers' }, t('noProviders')) : null,
       h('dl', { className: 'ecpan-cloud__meta' },
         h('div', null, h('dt', null, t('accountName')), h('dd', { 'data-testid': 'account-name' }, accountName || t('unidentified'))),
         h('div', null, h('dt', null, t('accountMobile')), h('dd', null, account.mobile || t('notProvided'))),
         h('div', null, h('dt', null, t('writeAccess')), h('dd', null,
           phase !== 'ready' ? t('writeLoading') : !account.ready ? t('writeRevokeOnly') : busy !== null ? t('writeBusy') : t('writeReady')))),
-      h('details', null, h('summary', null, t('technicalInfo')),
-        h('p', { className: 'ecpan-cloud__help' }, `${t('currentEpoch')}: `, h('code', null, String(account.accountEpoch ?? '—'))),
-        h('p', { className: 'ecpan-cloud__help' }, `${t('cloudSubject')}: `, h('code', null, account.cloudSubject ?? t('unidentified'))),
-        status?.contractVersion ? h('p', { className: 'ecpan-cloud__help' }, `contractVersion: ${status.contractVersion}`) : null),
+      h('details', { className: 'ecpan-cloud__inline' },
+        h('summary', null, h('span', { className: 'ecpan-cloud__chevron', 'aria-hidden': true }), t('technicalInfo')),
+        h('div', { className: 'ecpan-cloud__inline-body' },
+          h('p', { className: 'ecpan-cloud__help' }, `${t('providerId')}: `, h('code', null, providerId || '—')),
+          h('p', { className: 'ecpan-cloud__help' }, `${t('currentEpoch')}: `, h('code', null, String(account.accountEpoch ?? '—'))),
+          h('p', { className: 'ecpan-cloud__help' }, `${t('cloudSubject')}: `, h('code', null, account.cloudSubject ?? t('unidentified'))),
+          status?.contractVersion ? h('p', { className: 'ecpan-cloud__help' }, `contractVersion: ${status.contractVersion}`) : null)),
       !account.ready && phase === 'ready' ? h('div', { className: 'ecpan-cloud__message', 'data-tone': 'warning', role: 'note', 'data-testid': 'account-not-ready' },
         t('notReadyHelp'), accountError ? h('p', null, t('accountError', { code: accountError.code, reason: accountError.reason ? ` / ${accountError.reason}` : '' })) : null) : null,
       phase === 'error' ? h('div', { className: 'ecpan-cloud__message', 'data-tone': 'error', role: 'alert', 'data-testid': 'cloud-load-error' },
         h('p', null, `${t('loadFailed')} ${t(cloudErrorKey(loadError))}`),
         h(Button, { onClick: () => void load(providerId), 'data-testid': 'retry-cloud' }, t('retry'))) : null) : null,
-    // 用户面的「知识库来源」放在**最上面**（账号卡之后、开关与白名单之前）：这是用户
-    // 唯一真正要做的决定——"把哪个空间接进来当知识库"。开关、白名单、Grant 都是它的
-    // 后台接线，放下面对普通用户只是噪音。
-    phase === 'ready' && providerId ? h(SourcesPanel, {
+    // 用户面的「知识库来源」是这一页真正要做的决定——"把哪个空间接进来当知识库"。
+    // 账号、开关、授权记录都是它的后台接线：账号卡只回答"连的是谁"，授权记录收在折叠里。
+    // 刷新期间（phase 不是 ready、但快照已经到手过）不卸载这三块：卸载再挂载会让用户
+    // 正开着的添加表单和排障折叠在一次"刷新状态"里凭空消失。来源面板按 providerId 做
+    // key，切换账号时仍会整体换掉；授权行的动作在非 ready 时本来就全部禁用。
+    providerId && (phase === 'ready' || loaded) ? h(SourcesPanel, {
       key: providerId,
       remote: cloud,
       providerId,
-      config: configDraft,
+      config: snapshot.config,
       t,
       onTurnOnKnowledge: turnOnKnowledge,
       onSourcesChanged: syncAfterSourcesChange,
     }) : null,
-    phase === 'ready' && providerId ? h('form', { className: 'ecpan-cloud__section', onSubmit: saveConfig, 'aria-label': t('configTitle'), 'data-testid': 'config-form' },
-      h('div', null, h('h4', { className: 'ecpan-cloud__subtitle' }, t('configTitle')),
-        h('p', { className: 'ecpan-cloud__help' }, t('configDescription')), h('p', { className: 'ecpan-cloud__help' }, t('serviceNote'))),
-      h(SwitchRow, { label: t('enabled'), description: t('enabledDescription'), checked: configDraft.enabled,
-        disabled: writeDisabled, onChange: (enabled) => updateConfig({ enabled }), testId: 'config-enabled' }),
-      CLOUD_DOMAIN_OPTIONS.map((domain) => h(SwitchRow, {
-        key: domain.id, label: t(domain.labelKey), description: t(domain.descriptionKey), checked: configDraft.domains[domain.id],
-        disabled: writeDisabled, testId: `config-domain-${domain.id}`,
+    // 「云内容开关」是这一页**唯一**的全局开关，也是用户唯一能"关掉云访问"的路径，
+    // 所以它必须留在正常视野里，不能像授权记录那样收进折叠。授权群与云盘群组空间
+    // 两个分区已从这里拿掉：前者只在策略面板里授权，后者就是上面的「知识库来源」。
+    providerId && (phase === 'ready' || loaded) ? h('form', {
+      className: 'ecpan-cloud__section', onSubmit: saveConfig, 'aria-labelledby': 'ecpan-cloud-config',
+      'data-testid': 'config-form',
+    },
+    h('div', { className: 'ecpan-cloud__heading' }, h('div', null,
+      h('h3', { className: 'ecpan-cloud__title', id: 'ecpan-cloud-config' }, t('configTitle')),
+      h('p', { className: 'ecpan-cloud__help' }, t('configDescription')))),
+    h(SwitchRow, {
+      label: t('enabled'), description: t('enabledDescription'), checked: configDraft.enabled,
+      disabled: writeDisabled, onChange: (enabled) => updateConfig({ enabled }), testId: 'config-enabled',
+    }),
+    DOMAIN_SWITCH_ORDER.map((id) => {
+      const domain = CLOUD_DOMAIN_OPTIONS.find((option) => option.id === id);
+      return h(SwitchRow, {
+        key: domain.id, label: t(domain.labelKey), description: t(domain.descriptionKey),
+        checked: configDraft.domains[domain.id], disabled: writeDisabled, testId: `config-domain-${domain.id}`,
         onChange: (enabled) => updateConfig({ domains: { ...configDraft.domains, [domain.id]: enabled } }),
-      })),
-      h('section', null, h('h5', { className: 'ecpan-cloud__label' }, t('groupsTitle')), h(AuthorizedGroupPicker, {
-        value: configDraft.groups.authorizedGroupIds, disabled: writeDisabled, search: searchGroups, resolve: resolveGroups, t,
-        onChange: (authorizedGroupIds) => updateConfig({ groups: { authorizedGroupIds } }),
-      })),
-      // 云盘群组空间是独立命名空间，必须单独授权；只建 Grant 不够（见 `SpaceIdList` 注释）。
-      h('section', null,
-        h('h5', { className: 'ecpan-cloud__label' }, t('groupDisksTitle')),
-        h('p', { className: 'ecpan-cloud__help' }, t('groupDisksHelp')),
-        h(SpaceIdList, {
-          value: configDraft.groupDisks.authorizedSpaceIds, disabled: writeDisabled, t,
-          providerId, load: loadGroupDisks,
-          onChange: (authorizedSpaceIds) => updateConfig({ groupDisks: { authorizedSpaceIds } }),
-        })),
-      h('p', { className: anyDomainEnabled ? 'ecpan-cloud__message' : 'ecpan-cloud__help', 'data-tone': anyDomainEnabled ? 'warning' : undefined, role: 'note' },
-        t(anyDomainEnabled ? 'expandWarning' : 'allOff')),
-      confirmConfig ? h('div', { className: 'ecpan-cloud__confirm', role: 'alert', 'data-testid': 'config-confirm' },
-        h('strong', null, t('confirmConfigTitle')), h('p', null, t('confirmConfigBody')),
-        h('div', { className: 'ecpan-cloud__actions' },
-          h(Button, { onClick: () => setConfirmConfig(false), disabled: busy === 'settings' }, t('backEdit')),
-          h(Button, { kind: 'primary', onClick: () => void persistConfig(), disabled: busy !== null, 'data-testid': 'config-confirm-save' },
-            busy === 'settings' ? t('saving') : t('confirmEnableSave')))) : null,
-      h(Feedback, { feedback: configFeedback, testId: 'config-feedback' }),
-      h('div', { className: 'ecpan-cloud__actions' }, h(Button, {
-        type: 'submit', kind: 'primary', disabled: writeDisabled || !configDirty || confirmConfig, 'data-testid': 'config-save',
-      }, busy === 'settings' ? t('saving') : t('saveConfig')))) : null,
-    phase === 'ready' && providerId ? h('section', { className: 'ecpan-cloud__section', 'aria-labelledby': 'ecpan-cloud-grants' },
-      h('div', { className: 'ecpan-cloud__heading' }, h('div', null,
-        h('h4', { className: 'ecpan-cloud__subtitle', id: 'ecpan-cloud-grants' }, t('grantTitle')),
-        h('p', { className: 'ecpan-cloud__help' }, t('grantDescription'))),
-      h(Button, { kind: 'primary', onClick: () => setEditor({ mode: 'create', key: 'create' }),
-        disabled: writeDisabled || Boolean(editor), title: !account.ready ? t('notReadyHelp') : undefined, 'data-testid': 'grant-add' }, t('addGrant'))),
-      editor ? h(GrantEditor, {
-        key: editor.key, mode: editor.mode, grant: editor.grant, busy: busy === 'grant-save',
-        writeDisabled: writeDisabled && busy !== 'grant-save', onCancel: () => setEditor(null), onSave: saveGrant,
-        onRefresh: () => void refreshAfterConflict(), t,
-      }) : null,
-      failure ? h('div', { className: 'ecpan-cloud__message', 'data-tone': 'error', role: 'alert', 'data-testid': 'cloud-failure' },
-        t(cloudErrorKey(failure)), isCloudRevisionConflict(failure) ? h('div', null,
-          h(Button, { onClick: () => void refreshAfterConflict(), disabled: busy !== null, 'data-testid': 'grant-refresh-conflict' }, t('refreshLatest'))) : null) : null,
-      h(Feedback, { feedback: grantFeedback, testId: 'grant-feedback' }),
-      snapshot.grants.length === 0 ? h('div', null,
-        h('strong', { 'data-testid': 'grants-empty' }, t('emptyGrantTitle')), h('p', { className: 'ecpan-cloud__help' }, t('emptyGrantBody')),
-        h('details', null, h('summary', null, t('developerExample')),
-          h('p', { className: 'ecpan-cloud__help' }, `${t('currentProvider')}: `, h('code', null, providerId)),
-          h('pre', null, h('code', null, "export const inject = ['ecpanCloud'];")),
-          h('p', { className: 'ecpan-cloud__help' }, t('devInject')), h('p', { className: 'ecpan-cloud__help' }, t('devCall'))))
-        : h('ul', { className: 'ecpan-cloud__list' }, snapshot.grants.map((grant) => h(GrantRow, {
-          key: `${grant.grantId}:${grant.revision}`, grant, account, busy, phase, t, locale,
-          onEdit: () => setEditor({ mode: 'edit', grant, key: `${grant.grantId}:${grant.revision}` }),
-          onToggle: () => toggleGrant(grant), onConfirm: (allowMapping) => confirmGrant(grant, allowMapping),
-        })))) : null);
+      });
+    }),
+    h('p', {
+      className: enabling ? 'ecpan-cloud__message' : 'ecpan-cloud__help',
+      'data-tone': enabling ? 'warning' : undefined, role: 'note',
+    }, !anyDomainEnabled ? t('allOff') : enabling ? t('expandWarning') : t('enabledSummary', { items: enabledItems })),
+    confirmConfig ? h('div', { className: 'ecpan-cloud__confirm', role: 'alert', 'data-testid': 'config-confirm' },
+      h('strong', null, t('confirmConfigTitle')), h('p', null, t('confirmConfigBody')),
+      h('div', { className: 'ecpan-cloud__actions' },
+        h(Button, { onClick: () => setConfirmConfig(false), disabled: busy === 'settings' }, t('backEdit')),
+        h(Button, { kind: 'primary', onClick: () => void persistConfig(), disabled: busy !== null, 'data-testid': 'config-confirm-save' },
+          busy === 'settings' ? t('saving') : t('confirmEnableSave')))) : null,
+    h(Feedback, { feedback: configFeedback, testId: 'config-feedback' }),
+    h('div', { className: 'ecpan-cloud__actions' }, h(Button, {
+      type: 'submit', kind: 'primary', disabled: writeDisabled || !configDirty || confirmConfig, 'data-testid': 'config-save',
+    }, busy === 'settings' ? t('saving') : t('saveConfig')))) : null,
+    // 页面可以在来源与排障之间插入别的块（云空间页把策略面板放在这里）。
+    children,
+    providerId && (phase === 'ready' || loaded) ? h('details', { className: 'ecpan-cloud__details', 'data-testid': 'grants-advanced' },
+      h('summary', null,
+        h('span', { className: 'ecpan-cloud__chevron', 'aria-hidden': true }),
+        h('span', { className: 'ecpan-cloud__details-title' }, t('advancedTitle')),
+        h('span', { className: 'ecpan-cloud__details-hint' },
+          phase === 'loading' ? t('writeLoading') : t('advancedSummary', { count: snapshot.grants.length })),
+        attention > 0 ? h('span', { className: 'ecpan-cloud__badge', 'data-tone': 'warning', 'data-testid': 'grants-attention' },
+          t('advancedAttention', { count: attention })) : null),
+      h('div', { className: 'ecpan-cloud__details-body' },
+        h('div', { className: 'ecpan-cloud__heading' }, h('div', null,
+          h('h3', { className: 'ecpan-cloud__title' }, t('grantTitle')),
+          h('p', { className: 'ecpan-cloud__help' }, t('grantDescription'))),
+        h(Button, { kind: 'primary', onClick: () => setEditor({ mode: 'create', key: 'create' }),
+          disabled: writeDisabled || Boolean(editor), title: !account.ready ? t('notReadyHelp') : undefined, 'data-testid': 'grant-add' }, t('addGrant'))),
+        editor ? h(GrantEditor, {
+          key: editor.key, mode: editor.mode, grant: editor.grant, busy: busy === 'grant-save',
+          writeDisabled: writeDisabled && busy !== 'grant-save', onCancel: () => setEditor(null), onSave: saveGrant,
+          onRefresh: () => void refreshAfterConflict(), t,
+        }) : null,
+        failure ? h('div', { className: 'ecpan-cloud__message', 'data-tone': 'error', role: 'alert', 'data-testid': 'cloud-failure' },
+          t(cloudErrorKey(failure)), isCloudRevisionConflict(failure) ? h('div', null,
+            h(Button, { onClick: () => void refreshAfterConflict(), disabled: busy !== null, 'data-testid': 'grant-refresh-conflict' }, t('refreshLatest'))) : null) : null,
+        h(Feedback, { feedback: grantFeedback, testId: 'grant-feedback' }),
+        snapshot.grants.length === 0 ? h('div', null,
+          h('strong', { 'data-testid': 'grants-empty' }, t('emptyGrantTitle')), h('p', { className: 'ecpan-cloud__help' }, t('emptyGrantBody')),
+          h('details', { className: 'ecpan-cloud__inline' }, h('summary', null, h('span', { className: 'ecpan-cloud__chevron', 'aria-hidden': true }), t('developerExample')),
+            h('div', { className: 'ecpan-cloud__inline-body' },
+              h('p', { className: 'ecpan-cloud__help' }, `${t('currentProvider')}: `, h('code', null, providerId)),
+              h('pre', null, h('code', null, "export const inject = ['ecpanCloud'];")),
+              h('p', { className: 'ecpan-cloud__help' }, t('devInject')), h('p', { className: 'ecpan-cloud__help' }, t('devCall')))))
+          : h('ul', { className: 'ecpan-cloud__list' }, snapshot.grants.map((grant) => h(GrantRow, {
+            key: `${grant.grantId}:${grant.revision}`, grant, account, busy, phase, t, locale,
+            onEdit: () => setEditor({ mode: 'edit', grant, key: `${grant.grantId}:${grant.revision}` }),
+            onToggle: () => toggleGrant(grant), onConfirm: (allowMapping) => confirmGrant(grant, allowMapping),
+          }))))) : null);
 }

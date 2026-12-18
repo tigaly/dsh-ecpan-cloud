@@ -4,6 +4,7 @@ import { TYPERT_REMOTE } from './remote-contribution.mjs';
 import { createKbToggle } from './kb-toggle.mjs';
 import { createKbCardViews } from './kb-card.mjs';
 import { registerEcpanSpacePage } from './space-page.mjs';
+import { unwrapRemote } from './model.mjs';
 
 export const inject = ['remote', 'slots', 'locale'];
 export const BUNDLE = '@tigaly/dsh-ecpan-cloud';
@@ -155,6 +156,103 @@ function presentationMetaOf(props) {
     if (isObjectLike(value) && (Array.isArray(value.hits) || value.document !== undefined)) return value;
   }
   return undefined;
+}
+
+/** The dotted service name the cloud Remote mounts under (`remote-contribution.mjs`). */
+const CLOUD_REMOTE_NAMESPACE = 'remote.ecpanCloud';
+
+/**
+ * The cloud Remote namespace, or `undefined` when it is not mounted.
+ *
+ * Two reads, cheapest first, and **both** guarded, because this Context only
+ * declares `inject = ['remote']`: a Cordis service proxy throws
+ * `cannot get property "ecpanCloud" without inject` for a nested service the
+ * declaring scope never listed, and that throw would land in the pill's effect —
+ * taking the composer down over a status read. `ctx.get(name)` is the
+ * inject-free registry lookup (it answers `undefined` while the service is
+ * absent), so it is tried first; the plain property read stays as the fallback
+ * for a Host that hands the facade in a wrapper rather than a Context.
+ *
+ * @param {object} ctx the Client context the surfaces were registered on
+ * @returns {object|undefined}
+ */
+function cloudRemoteNamespaceOf(ctx) {
+  try {
+    if (typeof ctx?.get === 'function') {
+      const provided = ctx.get(CLOUD_REMOTE_NAMESPACE);
+      if (isObjectLike(provided)) return provided;
+    }
+  } catch {
+    // A Context that refuses the lookup falls through to the declared property.
+  }
+  try {
+    const nested = ctx?.remote?.ecpanCloud;
+    return isObjectLike(nested) ? nested : undefined;
+  } catch {
+    // An undeclared nested service on the proxy: from here it is simply not mounted.
+    return undefined;
+  }
+}
+
+/**
+ * The status row out of one `kbStatus` answer, total by construction.
+ *
+ * Two shapes are real and both must read:
+ * - the Gateway envelope `{ ok: true, value }` / `{ ok: false, error }` the
+ *   browser facade answers (`dsh-api-gateway/client` `invoke()`; `model.mjs:362`
+ *   `unwrapRemote` is the package's own decoder for it) — note that a failed
+ *   Remote method **resolves** this envelope instead of throwing, so a reader
+ *   that only catches would report the failure as a reading;
+ * - the bare row, which is what an in-process caller (and every test double)
+ *   hands over.
+ *
+ * Anything else — a failed envelope, a non-object, a missing `value` — is
+ * `{ unready: true }`, never `{ enabled: false }`.
+ *
+ * @param {unknown} result whatever `kbStatus()` resolved to
+ * @returns {object|Promise<object>} the row, or the degraded one
+ */
+function kbStatusRowOf(result) {
+  if (!isObjectLike(result) || typeof result.ok !== 'boolean') {
+    return isObjectLike(result) ? result : { unready: true };
+  }
+  return Promise.resolve(unwrapRemote(result))
+    .then((row) => (isObjectLike(row) ? row : { unready: true }))
+    .catch(() => ({ unready: true }));
+}
+
+/**
+ * Build the `readKbStatus` projection the pill consumes: one call, one reading.
+ *
+ * Deliberately **not** a cache and **not** state. The pill is a projection of the
+ * Session log (`kb-toggle.mjs`), so holding the last reading would create a
+ * second source of truth that keeps showing "on" after a rejected `/kb` command.
+ * Every call therefore resolves the namespace and reads the Remote again — the
+ * namespace is resolved per call rather than captured, because these surfaces are
+ * registered *before* `$mount()` and the namespace does not exist yet at that
+ * point.
+ *
+ * The projection is total: a missing namespace, a missing method, a throw, a
+ * rejection, a failed Gateway envelope and a non-object all answer
+ * `{ unready: true }` — the degraded row `kb-toggle.mjs` renders as an honestly
+ * "unknown" pill. It never fabricates `enabled: false` ("off") for a switch
+ * nobody managed to read, and it never escalates into the render layer.
+ *
+ * @param {object} ctx the Client context owning the `remote` service
+ * @returns {(sessionId?: string) => Promise<object>} the `{ enabled, durability,
+ *   pending, roots, unready? }` row `../remote.mjs:160` produces
+ */
+function createRemoteKbStatusReader(ctx) {
+  return function readKbStatus(sessionId) {
+    return Promise.resolve()
+      .then(() => {
+        const cloud = cloudRemoteNamespaceOf(ctx);
+        const kbStatus = cloud?.kbStatus;
+        if (typeof kbStatus !== 'function') return { unready: true };
+        return Promise.resolve(kbStatus.call(cloud, sessionId)).then(kbStatusRowOf);
+      })
+      .catch(() => ({ unready: true }));
+  };
 }
 
 /**
@@ -393,7 +491,15 @@ export async function apply(ctx) {
   // Remote mount — the one thing that changes what the user can do — is the event a
   // warning is for. `remote.mjs`'s degraded-panel case asserts exactly one warning.
   try {
-    const disposeKb = registerKbSurfaces(ctx, { remote: ctx.remote });
+    // `readKbStatus` is what turns the pill from a permanent "知识库 ?" into a
+    // reading: without it the mount effect in `KbPill` bails out (`typeof
+    // readKbStatus !== 'function'`), `observed` stays `undefined`, and the pill
+    // renders unknown + disabled for ever. The reader resolves the namespace
+    // lazily, so registering before `$mount()` below is still correct.
+    const disposeKb = registerKbSurfaces(ctx, {
+      remote: ctx.remote,
+      readKbStatus: createRemoteKbStatusReader(ctx),
+    });
     ctx.effect(() => disposeKb, 'ecpan-cloud-ui: knowledge-base surfaces');
   } catch (error) {
     ctx.logger?.info?.('[ecpan-cloud] the knowledge-base surfaces are unavailable in this Client', error);

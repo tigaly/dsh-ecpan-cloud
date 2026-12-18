@@ -9,7 +9,7 @@ import TestRenderer from 'react-test-renderer';
 import { apply } from '../../src/client/index.mjs';
 import { EcpanCloudPanel } from '../../src/client/panel.mjs';
 import { translator } from '../../src/client/locales.mjs';
-import { ECPAN_SPACE_PANEL_ID, registerEcpanSpacePage } from '../../src/client/space-page.mjs';
+import { ECPAN_POLICY_SLOT, ECPAN_SPACE_PANEL_ID, registerEcpanSpacePage } from '../../src/client/space-page.mjs';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -195,6 +195,42 @@ test('Client 没有注入 t 时主页面仍按自身字典渲染', async (t) => 
   const tree = await render(t, React.createElement(Page, {}));
   assert.equal(treeText(one(tree, 'space-page-title')), '云空间');
   assert.equal(tree.root.findAllByType(EcpanCloudPanel).length, 1);
+});
+
+test('主页面声明并渲染 dsh-ecpan-policy 的既有面板插槽', async (t) => {
+  const client = fakeClient({ locale: 'zh' });
+  const dispose = registerEcpanSpacePage(client.ctx, {});
+  t.after(() => dispose());
+  const main = client.cellsOf('main')[0];
+  assert.deepEqual(main.spec.children?.[ECPAN_POLICY_SLOT], { kind: 'single', scope: 'root' });
+
+  const calls = [];
+  const Page = main.Component;
+  const tree = await render(t, React.createElement(Page, {
+    t: translator('zh'),
+    renderSlot(name, owner) {
+      calls.push({ name, owner });
+      return React.createElement('div', { 'data-testid': 'policy-slot-content' }, 'policy');
+    },
+  }));
+
+  assert.deepEqual(calls, [{ name: 'ecpan-cloud.policy', owner: { view: 'page' } }]);
+  // The helper walks a *tree* (`tree.root.findAll`), so both lookups must start from
+  // the tree: passing a node in fails with "cannot read findAll of undefined".
+  assert.equal(treeText(one(tree, 'policy-slot-content')), 'policy');
+});
+
+test('页面根在全局 main flex 列内自己承担纵向滚动；无 renderSlot 时不渲染策略容器', async (t) => {
+  const client = fakeClient({ locale: 'zh' });
+  const dispose = registerEcpanSpacePage(client.ctx, {});
+  t.after(() => dispose());
+  const Page = client.cellsOf('main')[0].Component;
+  const tree = await render(t, React.createElement(Page, { t: translator('zh') }));
+  const page = one(tree, 'space-page');
+  assert.equal(page.props.style?.flex, '1 1 0%');
+  assert.equal(page.props.style?.minHeight, 0);
+  assert.equal(page.props.style?.overflowY, 'auto');
+  assert.equal(byTestId(tree, 'space-page-policy').length, 0);
 });
 
 test('侧栏图标是内联 SVG，跟随 currentColor 与侧栏尺寸', async (t) => {

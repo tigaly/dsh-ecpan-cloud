@@ -1487,6 +1487,48 @@ async function ingestGrantedRoots({
     // "checked, nothing to index" for a provider that never answered.
     throw firstError;
   }
+  // 失败分布落盘。
+  //
+  // 为什么写在这里而不是工具层：`kb_index` 的结果会被 `tools-impl.mjs` 收敛成稳定码，
+  // 而**插件行重载不会重新 import 依赖模块**——实测两次都是 `index.mjs` 已经是新的、
+  // `tools-impl.mjs` 还是旧的，于是"补了 failureReasons 却没出现"。这个模块会随重载
+  // 重新加载，所以把诊断放在这里才拿得到。
+  //
+  // 只写**去重后的**（文件名, 阶段, 码, 原因），每个组合一条，最多 40 条；不含正文、
+  // 不含地址、不含签名。
+  if (typeof dataDir === 'string' && dataDir.trim() !== '') {
+    try {
+      const seen = new Set();
+      const rows = [];
+      for (const entry of results) {
+        for (const failure of entry.result.failures) {
+          const key = `${failure?.name ?? ''}|${failure?.stage ?? ''}|${failure?.code ?? ''}|${failure?.reason ?? ''}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          if (rows.length >= 40) break;
+          rows.push({
+            name: typeof failure?.name === 'string' ? failure.name : '',
+            stage: typeof failure?.stage === 'string' ? failure.stage : '',
+            code: typeof failure?.code === 'string' ? failure.code : '',
+            reason: typeof failure?.reason === 'string' ? failure.reason : null,
+          });
+        }
+      }
+      const { writeFile } = await import('node:fs/promises');
+      const { join } = await import('node:path');
+      await writeFile(join(dataDir, 'kb-ingest-failures.json'), JSON.stringify({
+        at: new Date(now()).toISOString(),
+        totals: results.map((entry) => ({
+          rootId: entry.rootId,
+          documents: entry.result.documents,
+          filesSeen: entry.result.filesSeen,
+          skipped: entry.result.skipped,
+          failures: entry.result.failures.length,
+        })),
+        distinct: rows,
+      }, null, 2), 'utf8');
+    } catch { /* 诊断失败不能影响抓取结果 */ }
+  }
   return Object.freeze({ results: Object.freeze(results) });
 }
 

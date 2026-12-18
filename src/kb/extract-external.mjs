@@ -62,6 +62,41 @@ export const PACKAGED_EXTRACTOR_EXTENSIONS = Object.freeze([
 const here = dirname(fileURLToPath(import.meta.url));
 
 /**
+ * 魔数分派：后缀说"我是 OOXML"，内容说"我是 1997–2003 的 OLE2 二进制"。
+ *
+ * 实测背景：某空间 1334 个文件里 503 个提取失败，而本机 12 份真实 docx/xlsx/pptx/pdf
+ * 全部成功——说明不是解析器坏了，而是**那批文件的后缀在撒谎**。最典型的是 `.doc`
+ * 被另存为 `.docx`（或旧系统导出时改了扩展名）：`python-docx` 打开会抛
+ * `PackageNotFoundError`，被归成"提取器失败"，看起来像代码 bug。
+ *
+ * 这里在**起子进程之前**看一眼文件头：
+ * - OOXML（docx/pptx/xlsx/xlsm）必须是 ZIP：`50 4B 03 04`；
+ * - 若是 OLE2 复合文档：`D0 CF 11 E0 A1 B1 1A E1`，那是旧版二进制格式，应当**如实说**
+ *   "这个种类不支持"，而不是"提取失败"——前者是可解释的产品事实，后者是报警。
+ */
+const ZIP_MAGIC = Object.freeze([0x50, 0x4b, 0x03, 0x04]);
+const OLE2_MAGIC = Object.freeze([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+const OOXML_EXTENSIONS = Object.freeze(new Set(['docx', 'pptx', 'xlsx', 'xlsm']));
+
+function startsWith(byteView, magic) {
+  if (byteView.byteLength < magic.length) return false;
+  for (let index = 0; index < magic.length; index += 1) {
+    if (byteView[index] !== magic[index]) return false;
+  }
+  return true;
+}
+
+/** `null` 表示"后缀与内容不矛盾"，否则返回一个具名拒绝。 */
+function sniffOoxmlContainer(extension, byteView) {
+  if (!OOXML_EXTENSIONS.has(extension)) return null;
+  if (startsWith(byteView, ZIP_MAGIC)) return null;
+  if (startsWith(byteView, OLE2_MAGIC)) {
+    return { code: 'KB_EXTRACT_UNSUPPORTED_KIND', reason: 'legacy-ole2-container' };
+  }
+  return { code: 'KB_EXTRACT_EXTRACTOR_FAILED', reason: 'not-an-ooxml-zip' };
+}
+
+/**
  * 子进程命令行前缀：**必须**带 `-X utf8`。
  *
  * Windows 上 Python 在非 UTF-8 控制台里默认用 ANSI 代码页（本机是 GBK）写 stdout，而桥
@@ -207,6 +242,10 @@ export function createExternalExtractor({
     const view = bytes instanceof Uint8Array ? bytes : null;
     if (view === null) return refusal('KB_EXTRACT_UNSUPPORTED_KIND', 'unsupported-bytes');
     if (view.byteLength > maxInputBytes) return refusal('KB_EXTRACT_EXTRACTOR_FAILED', 'input-too-large');
+
+    // 后缀与内容矛盾时，别浪费一次子进程、也别把它报成"提取器失败"。
+    const contradiction = sniffOoxmlContainer(extension, view);
+    if (contradiction !== null) return refusal(contradiction.code, contradiction.reason);
 
     const directory = await mkdtemp(join(tempRoot ?? tmpdir(), 'kb-extract-'));
     const artifact = join(directory, `artifact.${extension}`);

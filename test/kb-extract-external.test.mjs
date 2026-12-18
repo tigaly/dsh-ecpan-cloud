@@ -11,6 +11,12 @@ import {
 } from '../src/kb/extract-external.mjs';
 import { removeDir, tempDir } from './helpers.mjs';
 
+/** OOXML 必须是 ZIP：`50 4B 03 04`。魔数分派会把不是 ZIP 的 .docx 直接拒掉，
+ *  所以测试样本必须带真文件头——这也正是真实语料里最容易出错的那一步。 */
+function ZIP_PREFIX(text) {
+  return Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from(text)]);
+}
+
 const PYTHON = 'D:\\DSH_HOME\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\python\\python.exe';
 
 /** 用真解释器 + 假桥：进程边界、超时、JSON 协议都是真的，只有"解析"是假的。 */
@@ -31,7 +37,7 @@ const SLOW = 'import time,sys\ntime.sleep(5)\nprint("{}")\n';
 test('外部提取器：成功时只取桥的正文，并把 meta 带回来', async (t) => {
   const bridgePath = await stubBridge(t, OK_TEXT);
   const extract = createExternalExtractor({ pythonPath: PYTHON, bridgePath, extensions: ['docx'] });
-  const result = await extract({ name: '制度.docx', bytes: Buffer.from('PK-fake') });
+  const result = await extract({ name: '制度.docx', bytes: ZIP_PREFIX('fake body') });
   assert.equal(result.ok, true);
   assert.equal(result.text, 'MARKER-body');
   assert.equal(result.truncated, false);
@@ -51,7 +57,7 @@ test('外部提取器：正文全空白时必须显式标 empty，不能当作"�
 test('外部提取器：桥的具名拒绝要落到稳定 code，而不是抛出去', async (t) => {
   const bridgePath = await stubBridge(t, REFUSED);
   const extract = createExternalExtractor({ pythonPath: PYTHON, bridgePath, extensions: ['xlsx'] });
-  const result = await extract({ name: 'a.xlsx', bytes: Buffer.from('PK') });
+  const result = await extract({ name: 'a.xlsx', bytes: ZIP_PREFIX('body') });
   assert.equal(result.ok, false);
   assert.equal(result.code, 'KB_EXTRACT_EXTRACTOR_FAILED');
   assert.equal(result.reason, 'boom');
@@ -60,7 +66,7 @@ test('外部提取器：桥的具名拒绝要落到稳定 code，而不是抛出
 test('外部提取器：桥吐出非 JSON 时是具名失败，不是空正文', async (t) => {
   const bridgePath = await stubBridge(t, GARBAGE);
   const extract = createExternalExtractor({ pythonPath: PYTHON, bridgePath, extensions: ['docx'] });
-  const result = await extract({ name: 'a.docx', bytes: Buffer.from('PK') });
+  const result = await extract({ name: 'a.docx', bytes: ZIP_PREFIX('body') });
   assert.equal(result.ok, false);
   assert.equal(result.reason, 'bridge-output-unreadable');
 });
@@ -69,7 +75,7 @@ test('外部提取器：超时会被杀掉并报 timeout（而不是挂住整次
   const bridgePath = await stubBridge(t, SLOW);
   const extract = createExternalExtractor({ pythonPath: PYTHON, bridgePath, extensions: ['docx'], limits: { timeoutMs: 400 } });
   const started = Date.now();
-  const result = await extract({ name: 'a.docx', bytes: Buffer.from('PK') });
+  const result = await extract({ name: 'a.docx', bytes: ZIP_PREFIX('body') });
   assert.equal(result.ok, false);
   assert.equal(result.code, 'KB_EXTRACT_EXTRACTOR_TIMEOUT');
   assert.ok(Date.now() - started < 4000, 'the timeout must actually cut the child process short');
@@ -81,14 +87,14 @@ test('外部提取器：解释器不存在时报 unavailable，不把 ENOENT 漏
     bridgePath: defaultBridgePath(),
     extensions: ['docx'],
   });
-  const result = await extract({ name: 'a.docx', bytes: Buffer.from('PK') });
+  const result = await extract({ name: 'a.docx', bytes: ZIP_PREFIX('body') });
   assert.equal(result.ok, false);
   assert.equal(result.code, 'KB_EXTRACT_EXTRACTOR_UNAVAILABLE');
 });
 
 test('外部提取器：未被探测列表接纳的扩展名不浪费一次进程', async () => {
   const extract = createExternalExtractor({ pythonPath: PYTHON, bridgePath: 'unused', extensions: ['docx'] });
-  const result = await extract({ name: 'a.zip', bytes: Buffer.from('PK') });
+  const result = await extract({ name: 'a.zip', bytes: ZIP_PREFIX('body') });
   assert.equal(result.ok, false);
   assert.equal(result.code, 'KB_EXTRACT_UNSUPPORTED_KIND');
 });
@@ -121,8 +127,32 @@ test('外部提取器：含非 GBK 字符（◀ / U+F0B7）的正文必须能过
     '',
   ].join('\n'));
   const extract = createExternalExtractor({ pythonPath: PYTHON, bridgePath, extensions: ['pptx'] });
-  const result = await extract({ name: '含符号.pptx', bytes: Buffer.from('PK') });
+  const result = await extract({ name: '含符号.pptx', bytes: ZIP_PREFIX('body') });
   assert.equal(result.ok, true, 'a non-GBK character must not fail the bridge');
   assert.ok(result.text.includes('\u25c0'));
   assert.ok(result.text.includes('\uf0b7'));
+});
+
+test('魔数分派：后缀是 .docx 但内容是旧版 OLE2 时，如实报"不支持"而不是"提取失败"', async () => {
+  // 真实语料里大量 `.doc` 被另存为 `.docx`（或旧系统导出时改了扩展名）。python-docx
+  // 打开会抛 PackageNotFoundError，过去被归成 EXTRACTOR_FAILED——看起来像解析器坏了，
+  // 实际是"这个种类本来就不支持"。这条钉住：不起子进程就能判断，且拒绝是具名的。
+  const ole2 = Buffer.concat([
+    Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+    Buffer.from('legacy-word-document'),
+  ]);
+  const extract = createExternalExtractor({ pythonPath: PYTHON, bridgePath: 'unused', extensions: ['docx'] });
+  const result = await extract({ name: '旧版制度.docx', bytes: ole2 });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'KB_EXTRACT_UNSUPPORTED_KIND');
+  assert.equal(result.reason, 'legacy-ole2-container');
+});
+
+test('魔数分派：真 ZIP 的 .docx 照常放行给桥（不能被误拦）', async (t) => {
+  const bridgePath = await stubBridge(t, OK_TEXT);
+  const zip = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('fake-zip-body')]);
+  const extract = createExternalExtractor({ pythonPath: PYTHON, bridgePath, extensions: ['docx'] });
+  const result = await extract({ name: '正常.docx', bytes: zip });
+  assert.equal(result.ok, true);
+  assert.equal(result.text, 'MARKER-body');
 });

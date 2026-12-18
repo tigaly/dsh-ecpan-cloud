@@ -220,6 +220,32 @@ node -e "const s=require('node:fs').readFileSync('lib/index.js','utf8');for(cons
 **修复后实测**：面板从「未就绪」变成「已就绪」，用户名解析出真实账号，写操作从
 「仅停用撤权可用」变成「可配置」。
 
+### 9.4 根因第 9、10 条（同日紧接着暴露，都已修）
+
+真机打通后才浮出来的两条，都属于"错误码指向错误的地方"：
+
+| # | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 9 | `kb_index` 恒报 `KB_INGEST_CRAWLER_UNAVAILABLE / missing-fetch-group-list`，看着像上游没提供 `groupDisk` 域 | `service.transport` 传进工具装配的是**状态投影**（`{ available }`）而不是 `TransportRegistry`，所以 `typeof service.transport.fn === 'function'` 恒为 false，`listOperation` 恒为 null | 解析兼容两种形态：先试注册表 `fn('groupDisk.list')`，否则退回已发布的 `ctx.ecpanCloudTransport.groupDisk.list` |
+| 10 | `kb_search` 报 `value is not lossless JSON`（索引与命中都正常） | 上游搜索结果里会带 `undefined` 属性 / `NaN` / `Date`，内核要求工具返回值可无损 JSON 往返，一个畸形字段就让**整个工具**失败 | 工具唯一出口处 `toLosslessJson()` 规范化（丢 `undefined`、非有限数→`null`、`Date`→ISO、去自定义原型），配 6 条断言 |
+
+两次都是"码在骂上游，其实是自己读错了形状"。因此本轮还顺手加了两处**形状诊断**：
+爬虫不可用时把 `kind` / `groupId` / 两个 hook 的类型写到数据目录的
+`kb-crawler-diagnostic.json`（只含类型与键名，不含语料或地址），以及让 `kb_index`
+保留自家 pipeline 的 `reason` 枚举（provider 错误仍只留 code）。
+
+### 9.5 真机已跑通（2026-12-18 08:20）
+
+链路（全程用户只做了"按名字选空间 + 点确认"）：
+
+1. 左侧「云空间」→「知识库来源」→ 搜索 `数智能力开发组管理总控表` → 添加；
+2. 后台自动：写 `groupDisks.authorizedSpaceIds=['750780']` + 建 Grant
+   （`callerId=iface:ecpan-cloud:kb`, `enabled=true`, epoch 1）+ 启用；
+3. `kb_index` → `documents: 60`、`filesSeen: 1334`、`bytesRead: 4.4MB`、
+   `skipped.unsupported: 1226`、`continues: true`（48 次 `RATE_LIMITED`，需分片续跑）；
+4. `kb_search("计提")` → 命中 1 条，`bodyIndexed: true` 且带正文摘录；
+5. `kb_read(documentId, mode:"latest")` → 返回 4681 字正文。
+
 - `sourcesAdd` 不开全局开关（见上，属设计而非缺陷）；
 - `remote.mjs#countAuthorizedRoots`（`kbStatus.roots`）只按 `grant.enabled` 计数、不比对 `accountEpoch`，
   换号后旧代际来源会短暂计进 roots；

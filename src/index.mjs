@@ -1536,6 +1536,24 @@ export async function ingestKnowledgeRootOnce({
       );
     }
     if (typeof listOperation !== 'function') {
+      // 走到这里说明 `fn` 没有抛错却给了个非函数：把两侧形状都记下来，
+      // 否则只看得到 `missing-fetch-group-list` 却不知道 registry 长什么样。
+      try {
+        const transport = typeof ctx?.get === 'function' ? ctx.get('ecpanCloudTransport') : undefined;
+        const { writeFile } = await import('node:fs/promises');
+        const { join } = await import('node:path');
+        await writeFile(join(directory, 'kb-crawler-diagnostic.json'), JSON.stringify({
+          at: new Date(now()).toISOString(),
+          code: 'KB_INGEST_CRAWLER_UNAVAILABLE',
+          reason: 'missing-fetch-group-list',
+          listOperationType: typeof listOperation,
+          serviceTransportFnType: typeof service?.transport?.fn,
+          transportServiceType: transport === undefined ? 'undefined' : typeof transport,
+          transportKeys: typeof transport === 'object' && transport !== null ? Object.keys(transport) : null,
+          groupDiskType: typeof transport?.groupDisk,
+          groupDiskListType: typeof transport?.groupDisk?.list,
+        }, null, 2), 'utf8');
+      } catch { /* a diagnostic must never replace the real refusal */ }
       throw new module.KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'missing-fetch-group-list');
     }
     pageTransport = (body) => listOperation({ providerId: target.grant.providerId, body });

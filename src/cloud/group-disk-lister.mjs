@@ -44,7 +44,13 @@ import { CloudError } from '../contract/index.mjs';
  */
 
 /** Hard limits shared by every caller, so no page of this corpus grows unbounded. */
-export const GROUP_DISK_LIMITS = Object.freeze({ maxPageSize: 50, maxPage: 100, maxDepth: 6 });
+/**
+ * `maxDepth: 6` 曾当作"目录不会更深"的假设写死，实测这个空间比它深：把页请求上限放宽后，
+ * 同一棵树的 `filesSeen` 从 1334 涨到 1681——**347 个文件在 6 层以下，索引根本看不见**，
+ * 而 `stopReason` 一直是 `max-depth`，看起来却像"抓完了"。上限可以保护一次调用，
+ * 但不该把文件藏起来：这里放到 12，调用方仍可用 `maxDepth` 自己收窄。
+ */
+export const GROUP_DISK_LIMITS = Object.freeze({ maxPageSize: 50, maxPage: 100, maxDepth: 12 });
 
 /** The exact portal endpoint the injected `fetchGroupList` must post to. */
 export const GROUP_DISK_LIST_PATH = '/drive/service/group/group?func=group:groupList';

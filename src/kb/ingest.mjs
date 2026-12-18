@@ -131,7 +131,7 @@ export class KbIngestError extends Error {
     super(typeof message === 'string' && message ? message : ERROR_MESSAGES[code]);
     this.name = 'KbIngestError';
     this.#code = code;
-    this.#reason = typeof reason === 'string' && reason ? reason.slice(0, 64) : null;
+    this.#reason = typeof reason === 'string' && reason ? reason.slice(0, 240) : null;
   }
 
   get code() { return this.#code; }
@@ -321,8 +321,8 @@ async function bytesOf(value) {
 }
 
 function failureOf(item, stage, error) {
-  const code = typeof error?.code === 'string' ? error.code.slice(0, 64) : `KB_INGEST_${stage.toUpperCase()}_FAILED`;
-  const reason = typeof error?.reason === 'string' ? error.reason.slice(0, 64) : null;
+  const code = typeof error?.code === 'string' ? error.code.slice(0, 120) : `KB_INGEST_${stage.toUpperCase()}_FAILED`;
+  const reason = typeof error?.reason === 'string' ? error.reason.slice(0, 240) : null;
   return {
     id: typeof item?.id === 'string' ? item.id : String(item?.id ?? ''),
     name: typeof item?.name === 'string' ? item.name : '',
@@ -571,8 +571,8 @@ export async function ingestKnowledgeRoot({
           id: typeof item?.id === 'string' ? item.id : String(item?.id ?? ''),
           name: typeof item?.name === 'string' ? item.name : '',
           stage: 'extract',
-          code: typeof extracted?.code === 'string' ? extracted.code.slice(0, 64) : 'KB_INGEST_EXTRACT_FAILED',
-          reason: typeof extracted?.reason === 'string' ? extracted.reason.slice(0, 64) : null,
+          code: typeof extracted?.code === 'string' ? extracted.code.slice(0, 120) : 'KB_INGEST_EXTRACT_FAILED',
+          reason: typeof extracted?.reason === 'string' ? extracted.reason.slice(0, 240) : null,
         });
       }
       continue;

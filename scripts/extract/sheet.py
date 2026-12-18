@@ -47,10 +47,12 @@ failing the whole knowledge-base build.
 
 from __future__ import annotations
 
+
 import datetime
 import os
 import re
 import shutil
+import sys
 import tempfile
 import zipfile
 from typing import Sequence

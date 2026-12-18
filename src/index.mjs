@@ -1595,6 +1595,21 @@ export async function ingestKnowledgeRootOnce({
     now,
     ...(signal === undefined ? {} : { signal }),
   });
+  // 爬虫的四种拒绝共用一个错误码，排障时必须知道是哪一条。这里在**调用前**记一份形状：
+  // 只含类型与键名，不含语料、地址或文件名；单个小文件，覆盖写。
+  try {
+    const { writeFile } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    await writeFile(join(directory, 'kb-crawler-diagnostic.json'), JSON.stringify({
+      at: new Date(now()).toISOString(),
+      rootId: target.root.rootId ?? null,
+      kind: target.kind === undefined ? 'undefined' : target.kind,
+      groupId: target.groupId === undefined ? 'undefined' : String(target.groupId),
+      fetchGroupListType: typeof pageTransport,
+      readFileType: typeof readFile,
+      createdByUsn: createdByUsn === undefined ? 'undefined' : 'provided',
+    }, null, 2), 'utf8');
+  } catch { /* a diagnostic must never replace the real call */ }
   try {
     // `chunk` is handed to `ingest()` (not to the constructor) because that is where
     // the index handle already exists and its `progress()` can be read: the budget's

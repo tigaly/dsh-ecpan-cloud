@@ -1004,6 +1004,26 @@ function failureCodesOf(value) {
 }
 
 /**
+ * 每份失败的**去重原因**（最多 8 条），与 `failures` 的码并列返回。
+ *
+ * 为什么必须单独留一份：`failures` 为了稳定和体积只保留码，而"503 份文件都是
+ * KB_EXTRACT_EXTRACTOR_FAILED"这句话对排障毫无用处——真正要看的是 reason
+ * （`BadZipFile` / `UnicodeDecodeError` / `input-too-large` …）。它同样来自我们自己的
+ * 提取器、是短枚举串，不含语料、路径或签名。
+ */
+function failureReasonsOf(value) {
+  if (!Array.isArray(value)) return Object.freeze([]);
+  const seen = new Set();
+  for (const failure of value) {
+    const reason = failure?.reason;
+    if (typeof reason !== 'string' || reason === '') continue;
+    seen.add(reason.slice(0, 80));
+    if (seen.size >= 8) break;
+  }
+  return Object.freeze([...seen]);
+}
+
+/**
  * One root's crawl result, in the shape this tool publishes.
  *
  * The input is `src/kb/ingest.mjs`'s own result
@@ -1041,6 +1061,9 @@ function indexedRootOf(entry) {
     truncated: result.truncated,
     stopReason,
     failures: failureCodesOf(result.failures),
+    // 与 failures 并列的去重原因：排障时"503 份都是 EXTRACTOR_FAILED"没有信息量，
+    // 要看的是 reason（BadZipFile / UnicodeDecodeError / input-too-large …）。
+    ...(failureReasonsOf(result.failures).length === 0 ? {} : { failureReasons: failureReasonsOf(result.failures) }),
   });
 }
 

@@ -333,6 +333,53 @@ function failureOf(item, stage, error) {
 }
 
 /**
+ * 限流不是失败：它是"慢一点"。云盘对连续下载有明显节流，第一版抓取不加退避，结果
+ * 一次抓取里 950 条 `RATE_LIMITED`、`documents` 一个没涨——读取全部被拒，字节数为 0。
+ *
+ * 退避策略刻意保守：只对 `RATE_LIMITED` 重试，最多 3 次，间隔 400ms / 1200ms，并尊重
+ * 中止信号。别的错误（不存在、无权限、SCOPE_NOT_GRANTED）立刻失败——重试它们只是把
+ * "确定性拒绝"拖成三倍耗时。
+ */
+const RATE_LIMIT_RETRY_DELAYS = Object.freeze([400, 1200]);
+
+function isRateLimited(error) {
+  const code = typeof error?.code === 'string' ? error.code : '';
+  const reason = typeof error?.reason === 'string' ? error.reason : '';
+  return code === 'RATE_LIMITED' || reason === 'rate-limited' || reason === 'RATE_LIMITED';
+}
+
+function delay(ms, signal) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const timer = setTimeout(() => {
+      if (signal !== undefined) signal.removeEventListener?.('abort', onAbort);
+      resolvePromise(undefined);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      rejectPromise(Object.assign(new Error('aborted'), { code: 'ABORT_ERR' }));
+    };
+    if (signal?.aborted === true) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+async function readWithBackoff(readFile, item, options, signal) {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await readFile(item, options);
+    } catch (error) {
+      if (!isRateLimited(error) || attempt >= RATE_LIMIT_RETRY_DELAYS.length) throw error;
+      await delay(RATE_LIMIT_RETRY_DELAYS[attempt], signal);
+      attempt += 1;
+    }
+  }
+}
+
+/**
  * The provider directory from a walker callback context, or `undefined`.
  *
  * `walkGroupDisk` always reports `parentId` (the space root's own id for a
@@ -489,7 +536,7 @@ export async function ingestKnowledgeRoot({
     try {
       // 读入上限：纯文本按 2 MiB 的正文上限读，二进制容器（docx/xlsx/pdf）必须整份读，
       // 否则解出来的只会是损坏的 zip。`readLimitOf` 是调用方对这个事实的回答。
-      bytes = await bytesOf(await readFile(item, { maxBytes: readLimitFor(item) }));
+      bytes = await bytesOf(await readWithBackoff(readFile, item, { maxBytes: readLimitFor(item) }, signal));
     } catch (error) {
       throwIfAborted(signal);
       failures.push(failureOf(item, 'read', error));

@@ -141,7 +141,13 @@ export function createExtensionProbe({ pythonPath, bridgePath = defaultBridgePat
         }
         const parsed = parseBridgeOutput(stdout);
         const list = Array.isArray(parsed?.extensions) ? parsed.extensions : [];
-        resolvePromise(Object.freeze(list.filter((entry) => typeof entry === 'string' && entry !== '')));
+        const clean = Object.freeze(list.filter((entry) => typeof entry === 'string' && entry !== ''));
+        // **空表不缓存**：它最常见的成因不是"这台机器没有格式模块"，而是桥文件还没就位
+        // （例如刚装好旧版本、或其中一个模块正在写）。把空表固化下来，会让"装好了新版本"
+        // 和"还是没有能力"看起来一模一样——实测就踩过：装进 profile 之后仍然一直
+        // `extractionPlan: none`，直到进程重启。下一次调用重探即可。
+        if (clean.length === 0) pending = null;
+        resolvePromise(clean);
       });
     });
     return pending;

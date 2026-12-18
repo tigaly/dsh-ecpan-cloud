@@ -37,7 +37,7 @@
 // The one thing this layer does not own: the *shape* of a hit's presentation. The
 // body module owns that shape (`./tools-impl.mjs`), so the output hook delegates to
 // it instead of carrying a second copy that could drift.
-import { kbModelView, kbPresentationMeta } from './tools-impl.mjs';
+import { kbModelView, kbPresentationMeta, toLosslessJson } from './tools-impl.mjs';
 
 /**
  * The three tool names this switch owns. Frozen because it doubles as the deny
@@ -375,7 +375,10 @@ export function createKbToolDefinitions({
       throw new KbToolError(KB_DISABLED, disabledReason(toolName));
     }
     const context = Object.freeze({ agent, session, exec, describeRoots });
-    return await handler(args ?? {}, context);
+    // 内核要求工具返回值可无损 JSON 化；上游搜索结果的畸形字段（`undefined`/`NaN`/
+    // `Date`）曾让 `kb_search` 以 `value is not lossless JSON` 整体失败。在唯一的出口
+    // 处规范化一次，模型拿到的是可用结果，而不是"这个工具坏了"。
+    return toLosslessJson(await handler(args ?? {}, context));
   }
 
   const hint = rootsHint(describeRoots);

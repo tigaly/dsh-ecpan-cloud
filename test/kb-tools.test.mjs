@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { KB_PROMPT_SECTION, createKbSectionText } from '../src/kb/prompt.mjs';
+import { toLosslessJson } from '../src/kb/tools-impl.mjs';
 import {
   KB_DISABLED,
   KB_TOOL_NAMES,
@@ -274,4 +275,24 @@ test('the tool body re-checks the switch before it delegates, so a closed switch
   assert.match(blocks[0].text, /doc-1/);
   assert.equal(openSearch.parameters.type, 'object');
   assert.deepEqual([...openSearch.parameters.required], ['query']);
+});
+
+test('toLosslessJson：上游畸形字段不得让整个工具结果无法 JSON 往返', () => {
+  const source = {
+    hits: [{ documentId: "d1", score: 6.7, excerpt: undefined, when: new Date("2026-12-18T00:00:00Z") }],
+    coverage: { complete: undefined, scannedCount: Number.NaN, ratio: Number.POSITIVE_INFINITY },
+    roots: [undefined, "root-a"],
+    exotic: Object.assign(Object.create(null), { a: 1, b: undefined }),
+    neg: -0,
+    big: 10n,
+  };
+  const out = toLosslessJson(source);
+  assert.deepEqual(JSON.parse(JSON.stringify(out)), out, "must round-trip losslessly");
+  assert.deepEqual(out.hits[0].when, "2026-12-18T00:00:00.000Z");
+  assert.equal("excerpt" in out.hits[0], false, "undefined object fields are dropped");
+  assert.equal(out.coverage.scannedCount, null, "NaN becomes null instead of poisoning the result");
+  assert.equal(out.coverage.ratio, null);
+  assert.deepEqual(out.roots, [null, "root-a"], "undefined array slots keep their index");
+  assert.equal(out.neg, 0, "-0 must not survive as -0");
+  assert.equal(out.big, "10");
 });

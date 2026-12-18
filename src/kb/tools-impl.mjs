@@ -780,6 +780,47 @@ export function kbModelView(value) {
 }
 
 /**
+ * 把一个结果值规范化成"可无损 JSON 化"的形状。
+ *
+ * 为什么需要：内核校验工具返回值时必须无损往返（`JSON.parse(JSON.stringify(v))` 与 `v`
+ * 深度相等）。上游（web 通道的搜索结果）会出现 `undefined` 属性、`NaN`/`Infinity`、`Date`
+ * 或带自定义原型的对象，这些一过这条校验就让**整个工具调用失败**——实测 `kb_search` 就是
+ * 以 `value is not lossless JSON` 挂掉的，而索引与命中都正常。把一个畸形字段变成一次
+ * "工具不可用"是最差的表现：模型看到的是工具坏了，不是某条数据怪。
+ *
+ * 规则（保守，不发明数据）：
+ * - `undefined` 的对象属性 → **丢弃**（JSON 也表达不了）；
+ * - `undefined` 的数组元素 → `null`（保长度、保下标语义）；
+ * - `NaN` / `±Infinity` → `null`（JSON 没有这些值）；
+ * - `Date` → ISO 字符串；其他带 `toJSON` 的对象 → 其 `toJSON()` 结果；
+ * - 其余对象/数组 → 递归复制成普通对象，丢掉自定义原型。
+ */
+export function toLosslessJson(value) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  const type = typeof value;
+  if (type === 'number') return Number.isFinite(value) ? (Object.is(value, -0) ? 0 : value) : null;
+  if (type === 'string' || type === 'boolean') return value;
+  if (type === 'bigint') return String(value);
+  if (type !== 'object') return undefined;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (Array.isArray(value)) return value.map((item) => {
+    const converted = toLosslessJson(item);
+    return converted === undefined ? null : converted;
+  });
+  if (typeof value.toJSON === 'function') {
+    const converted = toLosslessJson(value.toJSON());
+    return converted === undefined ? null : converted;
+  }
+  const copy = {};
+  for (const key of Object.keys(value)) {
+    const converted = toLosslessJson(value[key]);
+    if (converted !== undefined) copy[key] = converted;
+  }
+  return copy;
+}
+
+/**
  * Build `kb_search`.
  *
  * @param {object} options

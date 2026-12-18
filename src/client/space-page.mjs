@@ -18,6 +18,15 @@ const h = React.createElement;
 export const ECPAN_SPACE_PANEL_ID = 'ecpan-cloud';
 
 /**
+ * The policy plugin's optional panel inside this page.
+ *
+ * The child declaration gives this page render authority; the policy package owns
+ * the occupant and its Remote. Neither package imports the other's Client modules,
+ * and an installation without dsh-ecpan-policy simply renders an empty outlet.
+ */
+export const ECPAN_POLICY_SLOT = 'ecpan-cloud.policy';
+
+/**
  * Ascending row order. The shipped rows are Plugins (`0`) and Schedules (`10`),
  * and the reference third-party entry (`dsh-workbench`) uses `11`; `12` seats the
  * Cloud Space row after them without renumbering anything.
@@ -120,12 +129,28 @@ function createSpacePage({ t, remote, mounted }) {
     // The frame carries `locale: NS`, so the Client hands over its own `t`; the
     // bound one is the fallback for a Client that renders without that seat.
     const translate = typeof props?.t === 'function' ? props.t : t;
+    const policyPanel = typeof props?.renderSlot === 'function'
+      ? h('div', { 'data-testid': 'space-page-policy' },
+        props.renderSlot(ECPAN_POLICY_SLOT, { view: 'page' }))
+      : null;
     return h('section', {
       // The panel's own section shell (padding, border, radius, tokens) — reused
       // rather than re-declared, so this page cannot drift from the detail page.
       className: 'ecpan-cloud__section',
       'data-testid': 'space-page',
       'aria-labelledby': 'ecpan-cloud-space-title',
+      // AppFrame's centre column clips overflow and its mainPanel is a flex column.
+      // minHeight:0 lets flex shrink this page to the viewport; overflowY:auto
+      // then makes the whole configuration reachable instead of clipping it.
+      style: {
+        flex: '1 1 0%',
+        minHeight: 0,
+        boxSizing: 'border-box',
+        width: '100%',
+        overflowY: 'auto',
+        overscrollBehavior: 'contain',
+        alignContent: 'start',
+      },
     },
     h('header', null,
       h('h3', {
@@ -140,7 +165,8 @@ function createSpacePage({ t, remote, mounted }) {
     // One wrapper of its own: the page's heading and the panel are separate grid
     // cells of the section shell, and the panel keeps its own internal spacing.
     h('div', { 'data-testid': 'space-page-panel' },
-      h(EcpanCloudPanel, { t: translate, remote, mounted })));
+      h(EcpanCloudPanel, { t: translate, remote, mounted })),
+    policyPanel);
   }
   return EcpanSpacePage;
 }
@@ -194,6 +220,9 @@ export function registerEcpanSpacePage(ctx, options = {}) {
       key: ECPAN_SPACE_PANEL_ID,
       // The standard `t` seat: the page renders in the Client's active language.
       locale: NS,
+      children: {
+        [ECPAN_POLICY_SLOT]: { kind: 'single', scope: 'root' },
+      },
     }, EcpanSpacePage));
 
     const stopSidebar = pageCtx.slots.inject('sidebar.panellist', () => pageCtx.slots.register({

@@ -203,6 +203,21 @@ function authorizedRootsOf(grants, spaceTitles) {
  */
 export function createKbStatusReader({ projectionHandle, grants, agentResolver, spaceTitles } = {}) {
   return function readKbStatus(agent) {
+    // Warm the space-name cache for the *next* read.
+    //
+    // `titleOf` is synchronous by contract — it can only answer from an already-warm
+    // map — and this read is synchronous too, so a name can never be awaited here.
+    // Nothing else in the Host warmed the cache, so on the live path the whole module
+    // was dead code and every root fell back to `云盘群组空间 <id>` while the unit
+    // tests stayed green (they inject a fake sync `titleOf`). `ensure()` no-ops while
+    // the list is fresh, is single-flight, waits a bounded budget and never rejects, so
+    // kicking it per read costs nothing and cannot fail the read.
+    try {
+      const warming = spaceTitles?.ensure?.();
+      if (warming && typeof warming.catch === 'function') warming.catch(() => {});
+    } catch {
+      // A name lookup must never fail a status read.
+    }
     const handle = projectionHandleOf(projectionHandle);
     if (handle === undefined) return KB_STATUS_UNREADY;
     const session = sessionOf(agent, agentResolver);

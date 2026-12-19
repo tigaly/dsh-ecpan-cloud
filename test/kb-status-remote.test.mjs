@@ -432,3 +432,44 @@ test('provider 取名失败：kbStatus 经 Remote 仍成功返回，只是 title
   assert.deepEqual(status.authorizedRoots, [], 'this Host has no Grant, so no root to title');
   assert.equal(failingTitles.snapshot().lastError, 'ecpan-cloud-unavailable');
 });
+
+test('真实取名缓存接上读取路径后，title 必须是空间真名（而不是 <id> 兜底）', async () => {
+  // 这条是本轮事故的回归钉：读取路径只用 `titleOf`（同步、只能读已预热的表），而
+  // 生产里**没有任何地方调用 ensure()**——于是整个缓存模块在真实路径上是死代码，
+  // 每个根都退化成 `云盘群组空间 <id>`，而单测全绿（它们注入的是假的同步 titleOf）。
+  const grants = {
+    list: () => [
+      { enabled: true, scopes: ['knowledge.read'], resources: [{ kind: 'group-disk', groupId: '750780', diskType: 2 }] },
+    ],
+  };
+  const toggled = createSwitch();
+  await toggled.durability();
+  toggled.toggle(' on');
+  await settle();
+
+  let listCalls = 0;
+  const titles = createSpaceTitleCache({
+    listSpaces: async () => {
+      listCalls += 1;
+      return [{ spaceId: '750780', name: '数智能力开发组管理总控表' }];
+    },
+  });
+  const read = createKbStatusReader({
+    projectionHandle: toggled.projectionHandle,
+    grants,
+    spaceTitles: titles,
+  });
+
+  // 冷读：不得抛错，退化成 <id> 标签，并且**读取本身**必须已经发起了一次刷新——
+  // 生产里没有别的调用者，所以这条断言就是"预热接上了读取路径"的证明。
+  const cold = read(toggled.agent);
+  assert.equal(cold.authorizedRoots[0].title, '云盘群组空间 750780');
+  await settle();
+  assert.equal(listCalls, 1, 'the read itself must start the warm-up (nothing else does)');
+  await titles.ensure();
+
+  const warm = read(toggled.agent);
+  assert.equal(warm.authorizedRoots[0].title, '数智能力开发组管理总控表',
+    '预热后必须给出真名——否则说明读取路径根本没接上缓存');
+  assert.equal(listCalls, 1, 'single-flight：预热后不得重复拉空间列表');
+});

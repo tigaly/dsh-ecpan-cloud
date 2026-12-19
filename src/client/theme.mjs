@@ -23,7 +23,7 @@ export const baseStyles = `
 .ecpan-cloud__heading>div{min-width:0}
 .ecpan-cloud__heading>div:first-child{flex:1 1 240px}
 .ecpan-cloud__title{margin:0;font-size:16px;line-height:1.45;font-weight:500}
-.ecpan-cloud__subtitle{margin:0;font-size:14px;line-height:1.45;font-weight:400}
+.ecpan-cloud__subtitle{margin:0;font-size:14px;line-height:1.45;font-weight:500}
 .ecpan-cloud__copy,.ecpan-cloud__help{margin:4px 0 0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.55;overflow-wrap:anywhere}
 .ecpan-cloud__badge{display:inline-flex;align-items:center;min-height:24px;padding:2px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;color:var(--dsw-alias-label-secondary);font-size:12px;white-space:nowrap}
 .ecpan-cloud__badge[data-tone=success]{border-color:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-state-success-primary)}

@@ -170,10 +170,14 @@ for (const literal of [
 // 所以客户端产物里任何 >500 的字重都是我们比宿主更重的地方——用户两次提到"字体不用加粗"，
 // 这里把它变成会自己变红的门禁，而不是每次靠眼睛发现。
 const MAX_CLIENT_FONT_WEIGHT = 500;
-for (const match of client.matchAll(/font-weight:\s*(\d{3})/gu)) {
-  const weight = Number(match[1]);
+// 两种写法都要看：CSS 的 `font-weight: 650`，和 React 内联样式的 `fontWeight: 650`
+// （结果卡片的标题就是后者——它不在 CSS 文本里，第一版门禁因此漏掉了它）。
+// 关键字也要拦：`bold`/`bolder` 与 700 等价，只匹配数字等于给它们留了后门。
+for (const match of client.matchAll(/font-?weight\s*:\s*(?:["'`]?)(\d{3}|bold|bolder)/giu)) {
+  const raw = match[1];
+  const weight = /^\d+$/u.test(raw) ? Number(raw) : 700;
   assert.ok(weight <= MAX_CLIENT_FONT_WEIGHT,
-    `Client declares font-weight ${weight}; the Host's own panels stay at 500 or below`);
+    `Client declares font-weight ${raw}; the Host's own panels stay at 500 or below`);
 }
 
 assert.ok(!client.includes('@deepseek-ai/dsh-client-ui-primitives'),

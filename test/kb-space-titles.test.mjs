@@ -192,3 +192,29 @@ test('the documented defaults stay sane', () => {
     'the pill may not wait longer than the interaction it decorates');
   assert.ok(SPACE_TITLE_RETRY_MS > 0, 'a broken provider must not be retried on every read');
 });
+
+test('慢于超时的列表结果仍会被采纳：超时只决定这次读等多久，不决定结果要不要（否则 107 个空间永远命名不了）', async () => {
+  // 真机证据：探针在 16:37 写出了 107 条带真实名称的空间，说明 provider 调用成功；但弹层
+  // 一直显示「云盘群组空间 750780」。原因是 refresh() 让列表与 2s 超时赛跑，超时赢就 return
+  // （丢弃结果）并设 30s 退避 —— 慢但可用的列表被当成失败，名字永远进不了缓存。
+  let calls = 0;
+  const cache = createSpaceTitleCache({
+    listSpaces: async () => {
+      calls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return [{ spaceId: '750780', name: '数智能力开发组管理总控表' }];
+    },
+    waitMs: 5,
+    refreshTimeoutMs: 5,
+    ttlMs: 60_000,
+    retryMs: 60_000,
+  });
+
+  await cache.ensure();
+  assert.equal(cache.titleOf('750780'), undefined, '超时先到时这一次读还没有名字');
+
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(cache.titleOf('750780'), '数智能力开发组管理总控表', '迟到结果必须被采纳');
+  assert.equal(calls, 1, '不应为一次冷缓存再打第二次 provider 调用');
+  assert.equal(cache.snapshot().lastError, null);
+});

@@ -118,6 +118,26 @@ export function createSpaceTitleCache({
   }
 
   /**
+   * Take one listing as the current names. Used by both the fast path and the
+   * late-arriving one, so the de-duplication rule cannot drift between them.
+   */
+  function adopt(listed) {
+    if (!Array.isArray(listed)) return;
+    const next = new Map();
+    for (const entry of listed) {
+      const id = idOf(entry?.spaceId);
+      const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
+      if (id === undefined || name === '' || next.has(id)) continue;
+      next.set(id, name);
+    }
+    if (next.size === 0) return;
+    names = next;
+    fetchedAt = now();
+    lastError = null;
+    retryAt = null;
+  }
+
+  /**
    * Start (or join) one refresh and resolve when it settles.
    *
    * The provider promise is raced against `refreshTimeoutMs`; the loser keeps running
@@ -142,22 +162,18 @@ export function createSpaceTitleCache({
           });
         const listed = await Promise.race([listing, timeout]);
         if (listed === undefined) {
+          // The wait is over but the request is not cancelled: adopt its result when it
+          // lands, so a slow (but working) list still names the spaces instead of being
+          // discarded and then blocked behind the retry backoff.
+          listing.then((late) => {
+            if (late === undefined) return;
+            adopt(late);
+          }).catch(() => {});
           if (lastError === null) lastError = 'SPACE_LIST_TIMEOUT';
           retryAt = now() + retryMs;
           return;
         }
-        if (!Array.isArray(listed)) return;
-        const next = new Map();
-        for (const entry of listed) {
-          const id = idOf(entry?.spaceId);
-          const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
-          if (id === undefined || name === '' || next.has(id)) continue;
-          next.set(id, name);
-        }
-        names = next;
-        fetchedAt = now();
-        lastError = null;
-        retryAt = null;
+        adopt(listed);
       } catch (error) {
         // Only a bug in this function reaches here; a provider failure was already
         // folded into `lastError` above. Either way a read must not fail because of it.

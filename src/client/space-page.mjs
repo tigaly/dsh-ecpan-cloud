@@ -50,7 +50,7 @@ const styles = `
 .ecpan-space{display:block;min-width:0;color:var(--dsw-alias-label-primary);font:inherit}
 .ecpan-space__column{display:grid;gap:16px;width:100%;max-width:960px;margin:0 auto;padding:24px 24px 40px}
 .ecpan-space__header{display:grid;gap:6px;min-width:0}
-.ecpan-space__title{margin:0;font-size:20px;line-height:1.4;font-weight:650}
+.ecpan-space__title{margin:0;font-size:20px;line-height:1.4;font-weight:500}
 .ecpan-space__description{margin:0;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:1.6;overflow-wrap:anywhere}
 .ecpan-space__panel{min-width:0}
 .ecpan-space .ecpan-cloud{max-width:none}

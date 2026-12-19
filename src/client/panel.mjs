@@ -43,11 +43,11 @@ const styles = `${baseStyles}
 .ecpan-cloud__scope small{color:var(--dsw-alias-label-secondary);font-size:11px}
 .ecpan-cloud__resources{display:grid;gap:10px}
 .ecpan-cloud__resource{display:grid;gap:10px;margin:0;padding:10px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px}
-.ecpan-cloud__resource legend{padding:0 5px;font-size:12px;font-weight:650}
+.ecpan-cloud__resource legend{padding:0 5px;font-size:12px;font-weight:500}
 .ecpan-cloud__resource-fields{display:grid;gap:10px}
 .ecpan-cloud__check{display:flex;align-items:flex-start;gap:7px;font-size:12px;line-height:1.5}
 .ecpan-cloud__grant-title{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
-.ecpan-cloud__grant-title>code{font-weight:650;overflow-wrap:anywhere}
+.ecpan-cloud__grant-title>code{font-weight:400;overflow-wrap:anywhere}
 .ecpan-cloud__scope-tags{display:flex;gap:6px;flex-wrap:wrap}
 .ecpan-cloud__scope-tag{display:inline-grid;gap:2px;padding:5px 7px;border-radius:6px;background:var(--dsw-alias-bg-layer-1);font-size:12px}
 .ecpan-cloud__resource-list{margin:0;padding-left:18px;font-size:12px;line-height:1.6;overflow-wrap:anywhere}

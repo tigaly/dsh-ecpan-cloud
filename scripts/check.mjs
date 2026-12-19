@@ -166,6 +166,16 @@ for (const literal of [
     `Client carries a literal colour (${found?.[0]}): colour must come from a --dsw-* theme token`);
 }
 
+// 字重上限：宿主自己的面板皮肤以 500 为主（600 只用于卡片名等少数角色，无 650），
+// 所以客户端产物里任何 >500 的字重都是我们比宿主更重的地方——用户两次提到"字体不用加粗"，
+// 这里把它变成会自己变红的门禁，而不是每次靠眼睛发现。
+const MAX_CLIENT_FONT_WEIGHT = 500;
+for (const match of client.matchAll(/font-weight:\s*(\d{3})/gu)) {
+  const weight = Number(match[1]);
+  assert.ok(weight <= MAX_CLIENT_FONT_WEIGHT,
+    `Client declares font-weight ${weight}; the Host's own panels stay at 500 or below`);
+}
+
 assert.ok(!client.includes('@deepseek-ai/dsh-client-ui-primitives'),
   'Client must inherit Host theme and must not import Harness Client implementation packages');
 

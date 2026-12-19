@@ -22,13 +22,13 @@ export const baseStyles = `
 .ecpan-cloud__heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;min-width:0}
 .ecpan-cloud__heading>div{min-width:0}
 .ecpan-cloud__heading>div:first-child{flex:1 1 240px}
-.ecpan-cloud__title{margin:0;font-size:16px;line-height:1.45;font-weight:650}
-.ecpan-cloud__subtitle{margin:0;font-size:14px;line-height:1.45;font-weight:650}
+.ecpan-cloud__title{margin:0;font-size:16px;line-height:1.45;font-weight:500}
+.ecpan-cloud__subtitle{margin:0;font-size:14px;line-height:1.45;font-weight:400}
 .ecpan-cloud__copy,.ecpan-cloud__help{margin:4px 0 0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.55;overflow-wrap:anywhere}
 .ecpan-cloud__badge{display:inline-flex;align-items:center;min-height:24px;padding:2px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;color:var(--dsw-alias-label-secondary);font-size:12px;white-space:nowrap}
 .ecpan-cloud__badge[data-tone=success]{border-color:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-state-success-primary)}
 .ecpan-cloud__badge[data-tone=warning]{border-color:var(--dsw-alias-state-warn-primary);color:var(--dsw-alias-state-warn-primary)}
-.ecpan-cloud__button{min-height:32px;padding:6px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.ecpan-cloud__button{min-height:32px;padding:6px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;font-weight:500;cursor:pointer}
 .ecpan-cloud__button[data-kind=primary]{border-color:var(--dsw-alias-brand-primary)}
 .ecpan-cloud__button[data-kind=danger]{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary)}
 .ecpan-cloud__button:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
@@ -37,7 +37,7 @@ export const baseStyles = `
 .ecpan-cloud__actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
 .ecpan-cloud__input,.ecpan-cloud__select{width:100%;min-width:0;margin:0;padding:7px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.45}
 .ecpan-cloud__field{display:grid;gap:6px;min-width:0;margin:0}
-.ecpan-cloud__label{font-size:13px;font-weight:600}
+.ecpan-cloud__label{font-size:13px;font-weight:400}
 .ecpan-cloud__grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;min-width:0}
 .ecpan-cloud__meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:0}
 .ecpan-cloud__meta>div{min-width:0}
@@ -52,7 +52,7 @@ export const baseStyles = `
 .ecpan-cloud__form{display:grid;gap:12px;min-width:0;padding:12px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px}
 .ecpan-cloud__row{display:grid;gap:10px;min-width:0;padding:12px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px}
 .ecpan-cloud__row-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
-.ecpan-cloud__row-name{font-size:14px;font-weight:650;overflow-wrap:anywhere}
+.ecpan-cloud__row-name{font-size:14px;font-weight:500;overflow-wrap:anywhere}
 .ecpan-cloud__confirm{display:grid;gap:10px;padding:10px;border:1px solid var(--dsw-alias-state-warn-primary);border-radius:7px}
 .ecpan-cloud__confirm p{margin:0;font-size:13px;line-height:1.55}
 .ecpan-cloud__options{display:grid;gap:4px;margin:0;padding:0;list-style:none;max-height:260px;overflow:auto}
@@ -67,7 +67,7 @@ export const baseStyles = `
 .ecpan-cloud__details>summary{display:flex;align-items:center;gap:10px;min-height:48px;padding:10px 20px;cursor:pointer;list-style:none;font-size:13px}
 .ecpan-cloud__details>summary::-webkit-details-marker{display:none}
 .ecpan-cloud__details>summary:focus-visible{outline-offset:-2px}
-.ecpan-cloud__details-title{font-weight:650}
+.ecpan-cloud__details-title{font-weight:500}
 .ecpan-cloud__details-hint{min-width:0;flex:1 1 auto;color:var(--dsw-alias-label-secondary);font-size:12px;overflow-wrap:anywhere}
 .ecpan-cloud__details-body{display:grid;gap:12px;min-width:0;padding:0 20px 16px}
 .ecpan-cloud__chevron{flex:0 0 auto;width:8px;height:8px;margin-right:2px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg);transition:transform .15s ease}

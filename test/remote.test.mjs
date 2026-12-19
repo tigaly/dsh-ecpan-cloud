@@ -205,6 +205,11 @@ test('真实 Cordis Client Context：嵌套 Remote 已授权且面板可渲染',
     // without a `layout` service the row must never appear.
     client.provide('layout', {});
     client.provide('locale', { register: () => () => {} });
+    // The plugin now injects `remote.commands` (the Host's own client plugins do the same),
+    // so the harness must expose that nested facade or Cordis keeps the plugin pending.
+    client.provide('remote.commands', {
+      execute: async () => ({ ok: false, error: { code: 'test-unavailable', message: 'test' } }),
+    });
     await client.plugin(clientGateway);
     await client.plugin({ inject: clientInject, apply: applyClient });
 

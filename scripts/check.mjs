@@ -121,10 +121,36 @@ for (const specifier of ['react', 'zod']) {
   assert.ok(client.includes(`require("${specifier}")`) || client.includes(`require('${specifier}')`),
     `Client must leave ${specifier} to the Web shell module table`);
 }
-for (const unknownToken of [
-  'label-tertiary', 'border-l3', 'state-business-primary', 'state-warning-primary',
-  'interactive-bg-hover', 'dsw-focus-ring',
-]) assert.ok(!client.includes(unknownToken), `Client uses a token absent from DSH 0.3.0-rc.2: ${unknownToken}`);
+// 主题 token 的两条规则。原来的门禁是「一律禁止引用」，理由写的是这些 token
+// 「absent from DSH 0.3.0-rc.2」；实测不成立：本机宿主 0.3.0-rc.4 的 `app.asar` 里
+// `--dsw-alias-border-l3` 在浅色 `body{}` 与 `body[data-ds-dark-theme]{}` 各定义一次
+// （#0000001f / #ffffff29），`--dsw-focus-ring-width` 在 `src/styles/focus.css` 里定义为
+// 2px。一律禁止的代价是 UI 永远比原版差一点（原生 `Switch.module.css` 用的正是这两个
+// token），而「拼错」和「新宿主的 token」本来是两件事，现在分开管：
+//
+// (1) 拼错的名字永远不许出现。CSS 变量拼错不会报错，只会静默丢掉整条声明。
+// (2) 比 `engines.dsh` 下限更新的 token **可以**引用，但每次必须自带回退值：
+//     只写 `var(--x)` 在老宿主上会把整条声明丢掉（开关轨道变透明、焦点圈消失），
+//     `var(--x, <fallback>)` 才退回今天已知的观感。所以这里统计的是**没有回退的用法**，
+//     必须为 0 —— 这比「出现过就红」更严，不是更松。
+for (const misspelled of ['state-warning-primary', 'dsw-alias-focus-ring']) {
+  assert.ok(!client.includes(misspelled),
+    `Client uses a token name DSH does not define: ${misspelled}（真名是 state-warn-primary / dsw-focus-ring-*）`);
+}
+const FALLBACK_GUARDED_TOKENS = Object.freeze([
+  '--dsw-alias-label-tertiary',
+  '--dsw-alias-border-l3',
+  '--dsw-alias-state-business-primary',
+  '--dsw-alias-interactive-bg-hover',
+  '--dsw-focus-ring-width',
+  '--dsw-focus-ring-color',
+]);
+for (const token of FALLBACK_GUARDED_TOKENS) {
+  // `-` 在字符类外是字面量，`/u` 模式下反而不能写成 `\\-`（IdentityEscape 只允许语法字符）。
+  const bare = new RegExp(`var\\(\\s*${token}\\s*\\)`, 'gu');
+  assert.equal((client.match(bare) ?? []).length, 0,
+    `Client uses ${token} with no fallback; write var(${token}, <fallback>) so an older Host keeps today's rendering`);
+}
 assert.ok(!client.includes('@deepseek-ai/dsh-client-ui-primitives'),
   'Client must inherit Host theme and must not import Harness Client implementation packages');
 

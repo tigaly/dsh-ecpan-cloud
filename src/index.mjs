@@ -58,6 +58,7 @@ import { join } from 'node:path';
 import { decodeCitation } from './kb/citation.mjs';
 import { mintKnowledgeCitation, requireCitationSecret } from './kb/mint.mjs';
 import { createKbProjection, installKbCommand, readKbEnabled } from './kb/state.mjs';
+import { createKbSectionText } from './kb/prompt.mjs';
 import { createSpaceTitleCache } from './kb/space-titles.mjs';
 import { registerKbOpenRoute } from './kb/open-route.mjs';
 import {
@@ -2114,6 +2115,37 @@ export async function installEcpanCloud(ctx, options = {}) {
     // switch reports itself unready and every other domain keeps working.
     logger?.warn?.('[ecpan-cloud] the KB projection could not be registered; kbStatus will report unready',
       error?.code ?? 'kb-projection-failed');
+  }
+
+  // -------------------------------------------- the knowledge-base system prompt
+  // `src/kb/prompt.mjs` had **no production caller** until this block: the rules were
+  // written, reviewed and unit-tested, but nothing ever registered them, so a model never
+  // learned that the corpus is reachable through `kb_search`/`kb_read`. The field evidence
+  // is blunt — one question spent 119.8 s on `Get-ChildItem D:\\pi -Recurse` looking for
+  // documents the index already held, and the whole turn took 22.5 minutes.
+  try {
+    const systemPrompt = serviceOf(ctx, 'systemPrompt');
+    if (isObjectLike(systemPrompt) && typeof systemPrompt.section === 'function') {
+      // Per-session: the section renders only where the switch is on, and reads the same
+      // projection the tools gate on, so the prompt cannot advertise a closed corpus.
+      const sectionText = createKbSectionText({
+        isEnabledForSession: (session) => (isObjectLike(kbProjection)
+          ? readKbEnabled({ session, projectionHandle: kbProjection })
+          : false),
+      });
+      ctx.effect(() => systemPrompt.section({
+        name: 'ecpan:kb',
+        // Between the web-search tool section (2000) and web-fetch (2100): these rules
+        // describe how to use the kb_* tools, so they belong with the other tool docs.
+        order: 2_050,
+        retirement: '知识库已关闭：本会话不再提供 kb_* 工具，其检索规则也不再适用。',
+        text: (context) => sectionText({ session: context?.session ?? context?.agent?.session }),
+      }), 'ecpan-cloud: kb prompt section');
+    }
+  } catch (error) {
+    // A Host without a system-prompt service still loads; the tools keep working.
+    logger?.warn?.('[ecpan-cloud] the knowledge-base prompt section could not be registered',
+      error?.code ?? 'kb-prompt-failed');
   }
 
   // ---------------------------------------- the picker's space names (R1, read face)

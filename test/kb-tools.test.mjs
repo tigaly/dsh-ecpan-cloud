@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { KB_PROMPT_SECTION, KB_USAGE_LINES, createKbSectionText } from '../src/kb/prompt.mjs';
 import { toLosslessJson } from '../src/kb/tools-impl.mjs';
@@ -305,4 +306,22 @@ test('提示词必须劝退递归扫盘，并说明 live 默认只等约 2 秒',
   assert.match(text, /Get-ChildItem -Recurse/u, '要点名那个实际踩过的命令');
   assert.match(text, /live:true/u, '要让模型知道需要实时语料时才传 live:true');
   assert.match(text, /coverage\.live/u, '要说明 live:false 的含义（只用了本地索引）');
+});
+
+test('知识库提示词必须真的注册进系统提示（否则规则从未到达模型）', () => {
+  // 现场证据：prompt.mjs 写好了规则却零调用方，一段 IP 问题让助手用
+  // `Get-ChildItem D:\pi -Recurse` 扫了 119.8 秒去找索引里已有的文档，整轮 22.5 分钟。
+  const source = readFileSync(new URL('../src/index.mjs', import.meta.url), 'utf8');
+  assert.match(source, /import \{ createKbSectionText \} from '\.\/kb\/prompt\.mjs';/u,
+    'index.mjs 必须导入提示词构造函数');
+  assert.match(source, /systemPrompt\.section\(\{/u, '必须调用 systemPrompt.section 注册');
+  assert.match(source, /name: 'ecpan:kb'/u, '段名固定为 ecpan:kb');
+  assert.match(source, /isEnabledForSession: \(session\) =>/u,
+    '启用判定必须按会话读投影，不能全局常开');
+});
+
+test('注册失败不能让插件装不上：systemPrompt 缺失时静默降级', () => {
+  const source = readFileSync(new URL('../src/index.mjs', import.meta.url), 'utf8');
+  assert.match(source, /const systemPrompt = serviceOf\(ctx, 'systemPrompt'\);/u, '用服务查找而不是硬依赖注入');
+  assert.match(source, /A Host without a system-prompt service still loads/u, '注释要写明降级意图');
 });

@@ -9,8 +9,7 @@ import {
   KB_PICKER_NAME_RETRY_MS,
   KB_TOGGLE_SLOT,
   apply,
-  registerKbSurfaces,
-} from '../../src/client/index.mjs';
+  registerKbSurfaces, classifyCommand } from '../../src/client/index.mjs';
 import {
   KB_COMMAND_OFF,
   KB_COMMAND_ON,
@@ -841,4 +840,19 @@ test('关闭弹层后补读链必须停止：定时器要登记，close 与卸�
     '定时器回调必须用 ref 判断弹层是否还开着');
   assert.match(SOURCE, /setOpen\(true\);\s*\r?\n\s*openNowRef\.current = true;/u,
     'openPopover 必须把 openNowRef 置真');
+});
+
+test('失败信封没有 code 时，必须把 Host 的原话带出来（否则用户只看到「操作未生效（UNKNOWN）」）', () => {
+  // 真机现象：点开关报「操作未生效（UNKNOWN）」。原因是 Host 用未编码的错误拒绝，
+  // 而我们只取 error.code / error.details.code，把 error.message 整条丢掉了。
+  const answers = [
+    { label: '无 code 有 message', answer: { ok: false, error: { message: 'session is not ready' } }, expect: 'session is not ready' },
+    { label: '有 code 有 message', answer: { ok: false, error: { code: 'test-unavailable', message: 'no gateway' } }, expect: 'no gateway' },
+  ];
+  for (const { label, answer, expect } of answers) {
+    const classified = classifyCommand(answer);
+    assert.equal(classified.kind, 'error', label);
+    assert.equal(classified.detail, expect, `${label}: Host 的消息不能被丢掉`);
+  }
+  assert.equal(classifyCommand({ ok: false, error: {} }).detail, '', '没有消息时为空串，不能编造');
 });

@@ -288,9 +288,20 @@ const KB_COMMAND_UNKNOWN = 'KB_COMMAND_UNKNOWN';
  * @param {unknown} answer whatever `execute()` resolved to
  * @returns {{kind: 'success', text: string}|{kind: 'error', text?: string, code?: string}}
  */
-function classifyCommand(answer) {
+export function classifyCommand(answer) {
   if (isObjectLike(answer) && answer.ok === false) {
-    return { kind: 'error', code: String(answer.error?.code ?? answer.error?.details?.code ?? 'UNKNOWN') };
+    // A refused call is not always coded: the Host can reject a command with a plain
+    // error ("operation did not take effect"), and reporting only `UNKNOWN` hides the one
+    // sentence that says why. Keep the code when there is one, but never drop the message.
+    const code = answer.error?.code ?? answer.error?.details?.code;
+    const message = typeof answer.error?.message === 'string'
+      ? answer.error.message
+      : typeof answer.error === 'string' ? answer.error : undefined;
+    return {
+      kind: 'error',
+      code: String(code ?? 'UNKNOWN'),
+      detail: message === undefined ? '' : message.slice(0, 200),
+    };
   }
   const value = isObjectLike(answer) && answer.ok === true ? answer.value : answer;
   if (value === undefined || value === null) return { kind: 'error', code: KB_COMMAND_UNKNOWN };
@@ -579,7 +590,10 @@ export function registerKbSurfaces(ctx, {
         setFeedback({ tone: 'success', text: outcome.text });
         applied?.();
       } else {
-        setFeedback({ tone: 'error', text: outcome.text ? outcome.text : commandFailureText(outcome.code, locale) });
+        // The code alone says nothing when the Host refused with an uncoded error, so the
+        // localized line keeps the code and the Host's own sentence follows it.
+        const base = outcome.text ? outcome.text : commandFailureText(outcome.code, locale);
+        setFeedback({ tone: 'error', text: outcome.detail ? `${base} ${outcome.detail}` : base });
         ctx.logger?.warn?.('[ecpan-cloud] the knowledge-base command did not take effect', { code: outcome.code });
       }
       await refresh();

@@ -100,6 +100,24 @@ function treeText(node) {
   return '';
 }
 
+/** The first node of a rendered tree whose prop `key` equals `value`, depth first. */
+function findNode(node, key, value) {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findNode(child, key, value);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  if (node === null || typeof node !== 'object') return undefined;
+  if (node.props?.[key] === value) return node;
+  for (const child of node.children ?? []) {
+    const found = findNode(child, key, value);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
 /** The real `output` each definition is registered with (one shared `KB_OUTPUT`). */
 function kbOutputs() {
   const definitions = createKbToolDefinitions({
@@ -215,24 +233,37 @@ test('注册存在：conversation.input.left 有 kb-toggle，tool.call.toolview 
   assert.equal(cardNames.includes('kb_index'), false, 'and it is not a card');
   for (const cell of viewCells) assert.equal(typeof cell.Component, 'function');
 
-  // The pill is not just a name: it renders a reading, and an unready reading stays
-  // "unknown + disabled" rather than turning into a confident "off".
-  const Pill = pillCells[0].Component;
+  // The control is not just a name: it renders a reading, and an unready reading
+  // stays "unknown + disabled" rather than turning into a confident "off". The
+  // button is a dropdown trigger now, so its own text is what is read — the whole
+  // tree also carries the control's stylesheet.
+  const Control = pillCells[0].Component;
   let renderer;
   TestRenderer.act(() => {
-    renderer = TestRenderer.create(React.createElement(Pill, {
+    renderer = TestRenderer.create(React.createElement(Control, {
       sessionId: 'session-1',
       kbStatus: { enabled: true, durability: 'confirmed' },
     }));
   });
-  assert.equal(treeText(renderer.toJSON()), '知识库 开');
+  const on = renderer.toJSON();
+  const onTrigger = findNode(on, 'data-kb-trigger', 'true');
+  assert.ok(onTrigger, '必须渲染出下拉触发按钮');
+  assert.equal(treeText(onTrigger), '知识库', '读到“开”且未限定时按钮文案是「知识库」');
+  assert.equal(on.props['data-kb-status'], 'on');
+  assert.equal(onTrigger.props.disabled, false, '读到状态的控件必须可点，不能是禁用态');
   TestRenderer.act(() => {
-    renderer.update(React.createElement(Pill, {
+    renderer.update(React.createElement(Control, {
       sessionId: 'session-1',
       kbStatus: { enabled: false, durability: 'unconfirmed', unready: true },
     }));
   });
-  assert.equal(treeText(renderer.toJSON()), '知识库 ?', '未就绪读数不得渲染成“关”');
+  const unready = renderer.toJSON();
+  const unreadyTrigger = findNode(unready, 'data-kb-trigger', 'true');
+  assert.ok(unreadyTrigger, '未就绪时仍然渲染出触发按钮');
+  assert.equal(treeText(unreadyTrigger), '知识库', '未就绪读数不得渲染成“关”');
+  assert.notEqual(unready.props['data-kb-status'], 'off', '未就绪读数不得被显示成关');
+  assert.equal(unready.props['data-kb-status'], 'unknown');
+  assert.equal(unreadyTrigger.props.disabled, true, '未就绪时整个控件必须禁用');
   TestRenderer.act(() => renderer.unmount());
 
   dispose();

@@ -125,6 +125,43 @@ function noop() {
 }
 
 /**
+ * Build the single side effect this package's composer surfaces may produce: one
+ * slash command through `remote.commands.execute`.
+ *
+ * `execute()` is resolved lazily at call time on purpose: a Cordis service proxy
+ * rejects an undeclared nested property, and `commands` is only guaranteed once
+ * the Client context is mounted. Reading it inside the call keeps creation pure,
+ * which is what lets `kb-toggle.mjs` and `kb-picker.mjs` stay render descriptions
+ * instead of components. Exported so the picker writes through the *same* chain
+ * rather than opening a second one.
+ *
+ * @param {object} [options]
+ * @param {object} [options.remote] the Client Remote facade; only
+ *   `commands.execute` is ever touched, and only inside a call.
+ * @param {object} [options.agent] the Agent a command runs for.
+ * @param {() => object} [options.getAgent] late agent lookup, for a Host that
+ *   re-renders across Agents.
+ * @returns {(command: string) => unknown} whatever `execute` answered (a promise
+ *   on the real facade).
+ */
+export function createKbCommandDispatcher({ remote, agent, getAgent } = {}) {
+  if (getAgent !== undefined && typeof getAgent !== 'function') {
+    throw new TypeError('createKbCommandDispatcher getAgent must be a function when given');
+  }
+  const resolveAgent = () => (typeof getAgent === 'function' ? getAgent() : agent);
+  return function dispatch(command) {
+    const execute = remote?.commands?.execute;
+    if (typeof execute !== 'function') {
+      throw Object.assign(
+        new Error('ecpan-cloud: the Client Remote exposes no commands.execute, so the knowledge switch cannot be toggled'),
+        { code: KB_TOGGLE_UNAVAILABLE },
+      );
+    }
+    return execute(resolveAgent(), command);
+  };
+}
+
+/**
  * Build the pill descriptor.
  *
  * @param {object} options
@@ -137,30 +174,8 @@ function noop() {
  * @returns {{ id: string, order: number, label: string, render: (state?: object) => object }}
  */
 export function createKbToggle({ remote, locale = 'zh', agent, getAgent } = {}) {
-  if (getAgent !== undefined && typeof getAgent !== 'function') {
-    throw new TypeError('createKbToggle getAgent must be a function when given');
-  }
   const copy = copyFor(locale);
-
-  const resolveAgent = () => (typeof getAgent === 'function' ? getAgent() : agent);
-
-  /**
-   * The single side effect this module can produce.
-   *
-   * `execute()` is resolved lazily at click time on purpose: a Cordis service proxy
-   * rejects an undeclared nested property, and `commands` is only guaranteed once
-   * the Client context is mounted. Reading it inside the click keeps creation pure.
-   */
-  const dispatch = (command) => {
-    const execute = remote?.commands?.execute;
-    if (typeof execute !== 'function') {
-      throw Object.assign(
-        new Error('ecpan-cloud: the Client Remote exposes no commands.execute, so the knowledge switch cannot be toggled'),
-        { code: KB_TOGGLE_UNAVAILABLE },
-      );
-    }
-    return execute(resolveAgent(), command);
-  };
+  const dispatch = createKbCommandDispatcher({ remote, agent, getAgent });
 
   /**
    * Render one reading. Total function of its argument: no reads outside `state`,

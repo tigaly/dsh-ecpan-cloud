@@ -290,18 +290,8 @@ test('url 为空或不可信时不得渲染成可点击链接（无 href）', ()
 });
 
 /* -------------------------------------------------------------------------- */
-/* 7. the pill's reading — the wiring bug these cases exist to keep fixed      */
+/* 7. the picker — what `apply()` registers, and what one click does           */
 /* -------------------------------------------------------------------------- */
-
-/**
- * The reported bug, in one sentence: `apply()` registered the pill **without**
- * `readKbStatus`, so `KbPill`'s effect returned early, `observed` stayed
- * `undefined`, and `toggle.render(undefined)` produced the permanent
- * 「知识库 ?」+`disabled`. The cases below therefore drive the **real** wiring —
- * `apply()` → `registerKbSurfaces()` → the registered `KbPill` → the Remote's
- * `kbStatus(agent)` — instead of hand-feeding a row to `render()`, which is what
- * the cases above already cover and which cannot catch a missing prop.
- */
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -364,14 +354,25 @@ function clientContext(remote) {
  *
  * `mounted: false` omits the namespace. That is not a hypothetical: these
  * surfaces are registered *before* `$mount()`, so the first frames of a real
- * Client look exactly like this and the pill has to survive them.
+ * Client look exactly like this and the control has to survive them.
+ *
+ * `execute` is the one write path. `fold(command)` lets a test make the Host
+ * answer a later `kbStatus` the way the real projection would, so the re-read
+ * after a command can be asserted instead of assumed.
  */
-function pillRemote({ kbStatus, mounted = true } = {}) {
+function pickerRemote({ kbStatus, mounted = true, execute, fold } = {}) {
   const seen = [];
-  const { remote, calls } = guardedRemote({
-    // `apply()` mounts the Remote; a fake that cannot mount would take the
-    // knowledge-base surfaces down with it and hide the thing under test.
+  const calls = [];
+  const { remote } = guardedRemote({
     async $mount() { return () => {}; },
+    commands: {
+      execute(agent, command) {
+        calls.push({ agent, command });
+        if (typeof execute === 'function') return execute(agent, command);
+        if (typeof fold === 'function') fold(command);
+        return Promise.resolve({ ok: true, value: { commandId: 'c1', result: { kind: 'success', text: 'ok' } } });
+      },
+    },
     ...(mounted
       ? {
         ecpanCloud: {
@@ -386,178 +387,364 @@ function pillRemote({ kbStatus, mounted = true } = {}) {
   return { remote, calls, seen };
 }
 
+/** Every node of a rendered tree, depth first. */
+function walk(node, out = []) {
+  if (Array.isArray(node)) {
+    for (const child of node) walk(child, out);
+    return out;
+  }
+  if (node === null || typeof node !== 'object') return out;
+  out.push(node);
+  for (const child of node.children ?? []) walk(child, out);
+  return out;
+}
+
+/** The text a node and its descendants carry. */
+function textOf(node) {
+  if (typeof node === 'string') return node;
+  if (node === null || typeof node !== 'object') return '';
+  return (node.children ?? []).map(textOf).join('');
+}
+
 /**
- * Mount the pill `apply()` actually registered and drain its projection effect.
+ * Mount the control `apply()` actually registered and drain its projection effect.
  * `update(sessionId)` re-renders it as the Composer would when the user switches
  * Session, which is the only legitimate reason to read the switch again.
  */
-async function mountPill(ctx, sessionId = 'session-1') {
+async function mountPicker(ctx, sessionId = 'session-1') {
   const cell = (ctx.cells.get(KB_TOGGLE_SLOT) ?? [])[0];
-  assert.ok(cell, 'conversation.input.left 必须已注册药丸');
+  assert.ok(cell, 'conversation.input.left 必须已注册知识库控件');
   let renderer;
   const settle = () => new Promise((resolve) => setImmediate(resolve));
   await TestRenderer.act(async () => {
     renderer = TestRenderer.create(React.createElement(cell.component, { sessionId }));
     await settle();
   });
+  const tree = () => renderer.toJSON();
+  const find = (key, value) => walk(tree()).filter((node) => node.props?.[key] === value);
+  const click = async (node) => {
+    assert.ok(node, '要点的控件必须存在');
+    await TestRenderer.act(async () => { node.props.onClick(); await settle(); });
+  };
   const update = async (nextSessionId) => {
     await TestRenderer.act(async () => {
       renderer.update(React.createElement(cell.component, { sessionId: nextSessionId }));
       await settle();
     });
-    return renderer.toJSON();
+    return tree();
   };
-  return { Component: cell.component, renderer, node: renderer.toJSON(), update };
+  const unmount = () => TestRenderer.act(() => renderer.unmount());
+  return { Component: cell.component, renderer, tree, find, click, update, unmount };
 }
 
-test('接线：kbStatus 读到“开”→ data-kb-status="on"、可点击，点击执行 /kb off', async () => {
-  // `session-1` is the row the brief names; `session-2` is the shape the Remote
-  // itself declares (`remote-contribution.mjs` KB_STATUS). Both must read.
-  const rows = {
-    'session-1': { enabled: true, durability: 'storage', pending: 0, roots: ['group-disk-750780'] },
-    'session-2': { enabled: false, durability: 'confirmed', pending: false, roots: 0 },
+const ROOTS = Object.freeze([
+  { rootId: 'group-disk-750780', title: '数智能力开发组管理总控表' },
+  { rootId: 'group-disk-750781', title: '乙空间' },
+  { rootId: 'group-disk-750782', title: '丙空间' },
+]);
+
+/** A healthy `kbStatus` row in the shape `remote-contribution.mjs` decodes. */
+function statusRow(overrides = {}) {
+  return {
+    enabled: true,
+    durability: 'confirmed',
+    pending: false,
+    roots: ROOTS.length,
+    selectedRoots: [],
+    authorizedRoots: ROOTS.map((root) => ({ ...root })),
+    unavailableRoots: [],
+    ...overrides,
   };
-  const { remote, calls, seen } = pillRemote({ kbStatus: (sessionId) => rows[sessionId] });
+}
+
+/* ---- 7.1 列表渲染 --------------------------------------------------------- */
+
+test('接线·列表渲染：关闭时只有下拉按钮；打开后是开关 + role=checkbox 的空间行 + 全选/清空/应用', async () => {
+  const { remote, seen } = pickerRemote({ kbStatus: () => statusRow() });
   const ctx = clientContext(remote);
   await apply(ctx);
-  const pill = await mountPill(ctx);
+  const picker = await mountPicker(ctx);
 
-  assert.equal(pill.node.props['data-kb-status'], 'on');
-  assert.equal(pill.node.props['data-kb-unready'], 'false');
-  assert.equal(pill.node.props['aria-pressed'], true);
-  assert.equal(pill.node.props.disabled, false, '读到“开”的药丸必须可点，不能是禁用态');
-  assert.equal(pill.node.children.join(''), '知识库 开');
-  // The Session the pill is mounted in, not the `agent` option: this is the
-  // argument that becomes the wire field `agentId`.
+  const root = picker.tree();
+  assert.equal(root.props['data-kb-toggle'], 'kb-toggle');
+  assert.equal(root.props['data-kb-status'], 'on');
+  assert.equal(root.props['data-kb-unready'], 'false');
+  assert.equal(root.props['data-kb-scope'], 'all');
+  const trigger = picker.find('data-kb-trigger', 'true')[0];
+  assert.equal(textOf(trigger), '知识库', '开启但未限定时按钮只写「知识库」');
+  assert.equal(trigger.props['aria-haspopup'], 'dialog');
+  assert.equal(trigger.props['aria-expanded'], false);
+  assert.equal(trigger.props.disabled, false, '读到状态的控件必须可打开');
+  assert.equal(picker.find('data-kb-popover', 'true').length, 0, '未打开时不渲染弹层');
   assert.deepEqual(seen, ['session-1']);
 
-  // A click is one `/kb` command and nothing else.
-  await TestRenderer.act(async () => { pill.node.props.onClick(); });
-  assert.deepEqual(calls, [{ agent: 'session-1', command: KB_COMMAND_OFF }],
-    'enabled=true 时点击必须执行 /kb off');
-
-  // A projection, not a cache: switching Session reads the switch again.
-  const off = await pill.update('session-2');
-  assert.deepEqual(seen, ['session-1', 'session-2'], '换会话必须重新读一次，不能复用上一次的读数');
-  assert.equal(off.props['data-kb-status'], 'off');
-  assert.equal(off.props.disabled, false);
-  assert.equal(off.children.join(''), '知识库 关');
-  await TestRenderer.act(async () => { off.props.onClick(); });
-  assert.deepEqual(calls.map((call) => call.command), [KB_COMMAND_OFF, KB_COMMAND_ON]);
-  assert.deepEqual(calls.map((call) => call.agent), ['session-1', 'session-2']);
+  await picker.click(trigger);
+  const rows = picker.find('role', 'checkbox');
+  assert.deepEqual(rows.map((row) => row.props['data-kb-row']), ROOTS.map((root) => root.rootId), '行的顺序就是 Host 的顺序');
+  assert.deepEqual(rows.map(textOf), ROOTS.map((root) => root.title));
+  assert.deepEqual(rows.map((row) => row.props['aria-checked']), [true, true, true], '未限定 = 全部已选');
+  assert.equal(picker.find('data-kb-popover', 'true')[0].props.role, 'dialog');
+  assert.equal(picker.find('data-kb-popover', 'true')[0].props['aria-label'], '知识库设置');
+  const sw = picker.find('role', 'switch')[0];
+  assert.equal(sw.props['aria-checked'], true);
+  assert.equal(sw.props.disabled, false);
+  assert.equal(picker.find('role', 'group').length, 1, '空间列表是一个有名字的分组');
+  assert.deepEqual(['all', 'clear', 'apply'].map((action) => textOf(picker.find('data-kb-action', action)[0])), ['全选', '清空', '应用']);
+  assert.equal(picker.find('data-kb-trigger', 'true')[0].props['aria-expanded'], true);
 
   assert.deepEqual(ctx.warnings, [], '一次成功的读数不得产生任何降级日志');
-  await TestRenderer.act(async () => { pill.renderer.unmount(); });
+  await picker.unmount();
 });
 
-test('接线：kbStatus 回 unready → data-kb-status="unknown" 且 disabled，点击不产生命令', async () => {
-  const { remote, calls } = pillRemote({ kbStatus: () => ({ unready: true }) });
+test('接线·列表渲染：按钮文案只报已提交读数；空列表、失效选择各有具名提示', async () => {
+  const limited = pickerRemote({ kbStatus: () => statusRow({ selectedRoots: ['group-disk-750781', 'group-disk-750782'] }) });
+  const limitedCtx = clientContext(limited.remote);
+  await apply(limitedCtx);
+  const scoped = await mountPicker(limitedCtx);
+  assert.equal(textOf(scoped.find('data-kb-trigger', 'true')[0]), '知识库 · 2 个空间');
+  assert.equal(scoped.tree().props['data-kb-scope'], 'explicit');
+  await scoped.click(scoped.find('data-kb-trigger', 'true')[0]);
+  assert.deepEqual(scoped.find('role', 'checkbox').map((row) => row.props['aria-checked']), [false, true, true]);
+  await scoped.unmount();
+
+  const empty = pickerRemote({ kbStatus: () => statusRow({ roots: 0, authorizedRoots: [] }) });
+  const emptyCtx = clientContext(empty.remote);
+  await apply(emptyCtx);
+  const none = await mountPicker(emptyCtx);
+  assert.equal(textOf(none.find('data-kb-trigger', 'true')[0]), '知识库');
+  await none.click(none.find('data-kb-trigger', 'true')[0]);
+  assert.equal(none.find('role', 'checkbox').length, 0);
+  assert.match(textOf(none.find('data-kb-popover', 'true')[0]), /还没有已授权的群组空间/u);
+  await none.unmount();
+
+  const stale = pickerRemote({
+    kbStatus: () => statusRow({ selectedRoots: ['group-disk-750781', 'group-disk-9'], unavailableRoots: ['group-disk-9'] }),
+  });
+  const staleCtx = clientContext(stale.remote);
+  await apply(staleCtx);
+  const revoked = await mountPicker(staleCtx);
+  assert.equal(textOf(revoked.find('data-kb-trigger', 'true')[0]), '知识库 · 1 个空间', '按钮只数仍在授权内的已选空间');
+  await revoked.click(revoked.find('data-kb-trigger', 'true')[0]);
+  assert.match(textOf(revoked.find('data-kb-popover', 'true')[0]), /1 个已选空间当前未授权/u);
+  await revoked.unmount();
+});
+
+/* ---- 7.2 多选后执行的命令字符串 ------------------------------------------- */
+
+test('接线·多选：暂存勾选不写任何命令；应用时只发一条 /kb spaces <id>,<id>，全选发 /kb spaces all', async () => {
+  let row = statusRow();
+  const { remote, calls } = pickerRemote({
+    kbStatus: () => row,
+    fold(command) {
+      if (command === '/kb spaces all') row = statusRow();
+      else if (command.startsWith('/kb spaces ')) {
+        row = statusRow({ selectedRoots: command.slice('/kb spaces '.length).split(',') });
+      }
+    },
+  });
   const ctx = clientContext(remote);
   await apply(ctx);
-  const pill = await mountPill(ctx);
+  const picker = await mountPicker(ctx);
+  await picker.click(picker.find('data-kb-trigger', 'true')[0]);
 
-  assert.equal(pill.node.props['data-kb-status'], 'unknown');
-  assert.equal(pill.node.props['data-kb-unready'], 'true');
-  assert.equal(pill.node.props['aria-pressed'], 'mixed');
-  assert.equal(pill.node.props.disabled, true, '读不到状态的药丸必须禁用');
-  assert.equal(pill.node.children.join(''), '知识库 ?');
-  assert.equal(pill.node.props.onClick, undefined, '未知读数不得挂点击处理');
-  // Both unknowns render 「知识库 ?」, so the title is what tells a reviewer which
-  // one it is: this is "Host 尚未就绪", not "从来没人读过".
-  assert.match(pill.node.props.title, /未就绪/u);
-  assert.deepEqual(calls, []);
+  // Staged ticks are UI state: nothing has been written yet, and the button still
+  // reports the committed reading.
+  await picker.click(picker.find('role', 'checkbox')[0]);
+  await picker.click(picker.find('role', 'checkbox')[2]);
+  assert.deepEqual(calls, [], '勾选本身不得发命令');
+  assert.equal(picker.tree().props['data-kb-dirty'], 'true');
+  assert.equal(textOf(picker.find('data-kb-trigger', 'true')[0]), '知识库', '按钮不得显示暂存勾选');
+  assert.deepEqual(picker.find('role', 'checkbox').map((node) => node.props['aria-checked']), [false, true, false]);
+  assert.equal(picker.find('data-kb-action', 'apply')[0].props.disabled, false);
+
+  await picker.click(picker.find('data-kb-action', 'apply')[0]);
+  assert.deepEqual(calls, [{ agent: 'session-1', command: '/kb spaces group-disk-750781' }], '应用 = 一条逗号分隔的命令');
+  assert.deepEqual(picker.find('role', 'checkbox').map((node) => node.props['aria-checked']), [false, true, false]);
+  assert.equal(textOf(picker.find('data-kb-trigger', 'true')[0]), '知识库 · 1 个空间', '应用后按钮文案来自重读');
+  assert.equal(picker.tree().props['data-kb-dirty'], 'false');
+
+  // Select all from a narrowed scope writes `all`, not the three ids.
+  await picker.click(picker.find('data-kb-action', 'all')[0]);
+  await picker.click(picker.find('data-kb-action', 'apply')[0]);
+  assert.deepEqual(calls.map((call) => call.command), ['/kb spaces group-disk-750781', '/kb spaces all']);
+  assert.equal(textOf(picker.find('data-kb-trigger', 'true')[0]), '知识库');
+
+  // Clear leaves nothing to apply: the Host has no "search nothing" scope, and the
+  // switch — not an empty selection — is how the knowledge base is turned off.
+  await picker.click(picker.find('data-kb-action', 'clear')[0]);
+  assert.equal(picker.find('data-kb-action', 'apply')[0].props.disabled, true);
+  assert.match(textOf(picker.find('data-kb-popover', 'true')[0]), /至少选择一个空间/u);
+  assert.deepEqual(calls.map((call) => call.command), ['/kb spaces group-disk-750781', '/kb spaces all']);
+
+  // Re-opening drops the staged ticks; the popover shows the committed reading again.
+  await picker.click(picker.find('data-kb-trigger', 'true')[0]);
+  await picker.click(picker.find('data-kb-trigger', 'true')[0]);
+  assert.deepEqual(picker.find('role', 'checkbox').map((node) => node.props['aria-checked']), [true, true, true]);
 
   assert.deepEqual(ctx.warnings, []);
-  await TestRenderer.act(async () => { pill.renderer.unmount(); });
+  await picker.unmount();
 });
 
-test('接线：kbStatus 抛错/拒绝/给非对象 → 仍是 unknown + disabled，且异常不进渲染层', async () => {
-  const failing = [
-    { name: '同步抛错', kbStatus: () => { throw new Error('kbStatus blew up'); } },
-    { name: '异步拒绝', kbStatus: () => Promise.reject(new Error('kbStatus rejected')) },
-    { name: '非对象', kbStatus: () => undefined },
-    { name: 'null', kbStatus: () => null },
-  ];
+test('接线·多选：被拒绝的应用不改变已提交读数，暂存勾选保留并显示 Host 的错误', async () => {
+  const { remote, calls } = pickerRemote({
+    kbStatus: () => statusRow(),
+    execute: () => Promise.resolve({
+      ok: true,
+      value: { commandId: 'c1', result: { kind: 'error', text: '这些知识根当前未授权，选择未生效：group-disk-9。' } },
+    }),
+  });
+  const ctx = clientContext(remote);
+  await apply(ctx);
+  const picker = await mountPicker(ctx);
+  await picker.click(picker.find('data-kb-trigger', 'true')[0]);
+  await picker.click(picker.find('role', 'checkbox')[0]);
+  await picker.click(picker.find('data-kb-action', 'apply')[0]);
 
-  for (const { name, kbStatus } of failing) {
-    const { remote, calls } = pillRemote({ kbStatus });
+  assert.deepEqual(calls.map((call) => call.command), ['/kb spaces group-disk-750781,group-disk-750782']);
+  assert.equal(textOf(picker.find('data-kb-trigger', 'true')[0]), '知识库', '被拒的应用不得改变按钮文案');
+  assert.equal(picker.tree().props['data-kb-scope'], 'all', '被拒的应用不得改变已提交的范围');
+  assert.equal(picker.tree().props['data-kb-dirty'], 'true', '暂存勾选保留，用户可以改完再试');
+  assert.equal(picker.find('role', 'alert').length, 1);
+  assert.match(textOf(picker.find('role', 'alert')[0]), /这些知识根当前未授权/u);
+  assert.equal(ctx.warnings.length, 1, '一次失败的命令记一条警告');
+  await picker.unmount();
+});
+
+/* ---- 7.3 开关命令 --------------------------------------------------------- */
+
+test('接线·开关：读数为开时点开关执行 /kb off 并重读；换会话重新读一次', async () => {
+  const rows = {
+    'session-1': statusRow({ enabled: true }),
+    'session-2': statusRow({ enabled: false, durability: 'unconfirmed' }),
+  };
+  const { remote, calls, seen } = pickerRemote({
+    kbStatus: (sessionId) => rows[sessionId],
+    fold(command) {
+      rows['session-1'] = statusRow({ enabled: command === '/kb on' });
+    },
+  });
+  const ctx = clientContext(remote);
+  await apply(ctx);
+  const picker = await mountPicker(ctx);
+  await picker.click(picker.find('data-kb-trigger', 'true')[0]);
+
+  const sw = picker.find('role', 'switch')[0];
+  assert.equal(sw.props['aria-checked'], true);
+  assert.equal(sw.props['aria-label'], '启用知识库');
+  await picker.click(sw);
+  assert.deepEqual(calls, [{ agent: 'session-1', command: '/kb off' }], 'enabled=true 时点开关必须执行 /kb off');
+  assert.equal(picker.find('role', 'switch')[0].props['aria-checked'], false, '开关停在重读的投影上');
+  assert.equal(picker.tree().props['data-kb-status'], 'off');
+  assert.equal(textOf(picker.find('data-kb-trigger', 'true')[0]), '知识库');
+
+  await picker.click(picker.find('role', 'switch')[0]);
+  assert.deepEqual(calls.map((call) => call.command), ['/kb off', '/kb on']);
+  assert.equal(picker.find('role', 'switch')[0].props['aria-checked'], true);
+
+  // A projection, not a cache: switching Session reads the switch again.
+  await picker.update('session-2');
+  assert.equal(seen.at(-1), 'session-2', '换会话必须重新读一次，不能复用上一次的读数');
+  assert.equal(picker.tree().props['data-kb-status'], 'off');
+  assert.equal(picker.tree().props['data-kb-durability'], 'unconfirmed');
+  await picker.click(picker.find('role', 'switch')[0]);
+  assert.deepEqual(calls.map((call) => call.agent), ['session-1', 'session-1', 'session-2']);
+
+  assert.deepEqual(ctx.warnings, [], '一次成功的读数不得产生任何降级日志');
+  await picker.unmount();
+});
+
+test('接线·开关：失败、未识别命令与失败的信封都不得让开关本地翻转', async () => {
+  const answers = [
+    { name: 'handler 失败', execute: () => Promise.resolve({ ok: true, value: { commandId: 'c1', result: { kind: 'error', text: '知识库已关闭' } } }), expect: /知识库已关闭/u },
+    { name: '未识别命令', execute: () => Promise.resolve({ ok: true, value: undefined }), expect: /Host 没有识别这条命令/u },
+    { name: '失败信封', execute: () => Promise.resolve({ ok: false, error: { code: 'test-unavailable', message: 'no gateway' } }), expect: /test-unavailable/u },
+    { name: '拒绝', execute: () => Promise.reject(Object.assign(new Error('boom'), { code: 'E_BOOM' })), expect: /E_BOOM/u },
+  ];
+  for (const { name, execute, expect } of answers) {
+    const { remote, calls } = pickerRemote({ kbStatus: () => statusRow(), execute });
     const ctx = clientContext(remote);
     await apply(ctx);
-    // A throw inside the projection must not reach the render layer: `mountPill`
-    // runs under `TestRenderer.act`, which rethrows anything the component raises.
-    const pill = await mountPill(ctx);
+    const picker = await mountPicker(ctx);
+    await picker.click(picker.find('data-kb-trigger', 'true')[0]);
+    await picker.click(picker.find('role', 'switch')[0]);
 
-    assert.equal(pill.node.props['data-kb-status'], 'unknown', `${name} 必须读成 unknown`);
-    assert.equal(pill.node.props['data-kb-unready'], 'true', `${name} 必须标 unready`);
-    assert.equal(pill.node.props.disabled, true, `${name} 必须禁用`);
-    assert.equal(pill.node.children.join(''), '知识库 ?', `${name} 不得伪造“关”`);
-    assert.notEqual(pill.node.children.join(''), '知识库 关', `${name} 不得把失败读成 off`);
-    assert.equal(pill.node.props.onClick, undefined);
-    assert.deepEqual(calls, [], `${name} 时点击不得发出任何 /kb 命令`);
-    // The failure is reported as a reading, not as a warning storm.
-    assert.deepEqual(ctx.warnings, [], `${name} 不得往日志里打降级警告`);
-    await TestRenderer.act(async () => { pill.renderer.unmount(); });
+    assert.deepEqual(calls.map((call) => call.command), ['/kb off'], `${name}: 仍然只发一条命令`);
+    assert.equal(picker.find('role', 'switch')[0].props['aria-checked'], true, `${name}: 开关不得本地翻转`);
+    assert.equal(picker.tree().props['data-kb-status'], 'on', `${name}: 状态属性仍是投影的读数`);
+    const alerts = picker.find('role', 'alert');
+    assert.equal(alerts.length, 1, `${name}: 弹层里有一条错误`);
+    assert.match(textOf(alerts[0]), expect, `${name}: 错误文案`);
+    assert.equal(ctx.warnings.length, 1, `${name}: 失败记一条警告`);
+    await picker.unmount();
   }
 });
 
-test('接线：Remote 尚未挂载（命名空间不存在）时也是 unknown + disabled，不炸面板', async () => {
-  const { remote, calls } = pillRemote({ mounted: false, kbStatus: () => ({ enabled: true, durability: 'confirmed', pending: false, roots: 0 }) });
+/* ---- 7.4 未 ready 禁用 ---------------------------------------------------- */
+
+test('接线·未 ready：整个控件禁用，title 说明 Host 尚未注入会话投影，文案不出现「关」，且不碰命令面', async () => {
+  const degraded = { enabled: false, durability: 'unconfirmed', pending: false, roots: 0, selectedRoots: [], authorizedRoots: [], unavailableRoots: [], unready: true };
+  const failing = [
+    { name: 'Host 降级读数', kbStatus: () => degraded, unready: 'true', title: /Host 尚未注入会话投影/u },
+    { name: '同步抛错', kbStatus: () => { throw new Error('kbStatus blew up'); }, unready: 'true', title: /Host 尚未注入会话投影/u },
+    { name: '异步拒绝', kbStatus: () => Promise.reject(new Error('kbStatus rejected')), unready: 'true', title: /Host 尚未注入会话投影/u },
+    { name: '非对象', kbStatus: () => undefined, unready: 'true', title: /Host 尚未注入会话投影/u },
+    { name: 'null', kbStatus: () => null, unready: 'true', title: /Host 尚未注入会话投影/u },
+    { name: '失败信封', kbStatus: () => ({ ok: false, error: { code: 'test-unavailable', message: 'no gateway' } }), unready: 'true', title: /Host 尚未注入会话投影/u },
+    { name: '成功但 value 不是对象', kbStatus: () => ({ ok: true, value: 7 }), unready: 'true', title: /Host 尚未注入会话投影/u },
+    { name: '从未取到读数', kbStatus: () => ({}), unready: 'false', title: /未取到状态/u },
+  ];
+
+  for (const { name, kbStatus, unready, title } of failing) {
+    const { remote, calls } = pickerRemote({ kbStatus });
+    const ctx = clientContext(remote);
+    await apply(ctx);
+    // A throw inside the projection must not reach the render layer: `mountPicker`
+    // runs under `TestRenderer.act`, which rethrows anything the component raises.
+    const picker = await mountPicker(ctx);
+    const root = picker.tree();
+    const trigger = picker.find('data-kb-trigger', 'true')[0];
+
+    assert.equal(root.props['data-kb-status'], 'unknown', `${name} 必须读成 unknown`);
+    assert.equal(root.props['data-kb-unready'], unready, `${name}: data-kb-unready`);
+    assert.equal(trigger.props.disabled, true, `${name}: 整个控件必须禁用`);
+    assert.equal(textOf(trigger), '知识库', `${name}: 文案不得伪造“关”`);
+    assert.ok(!textOf(trigger).includes('关'), `${name}: 文案里不得出现“关”`);
+    assert.match(trigger.props.title, title, `${name}: title 必须说明为什么`);
+    assert.equal(picker.find('data-kb-popover', 'true').length, 0, `${name}: 禁用时没有弹层可开`);
+    await picker.click(trigger);
+    assert.equal(picker.find('data-kb-popover', 'true').length, 0, `${name}: 点击不得打开弹层`);
+    assert.deepEqual(calls, [], `${name}: 不得发出任何 /kb 命令`);
+    // The failure is reported as a reading, not as a warning storm.
+    assert.deepEqual(ctx.warnings, [], `${name} 不得往日志里打降级警告`);
+    await picker.unmount();
+  }
+});
+
+test('接线·未 ready：Remote 尚未挂载（命名空间不存在）时同样禁用，不炸面板', async () => {
+  const { remote, calls } = pickerRemote({ mounted: false, kbStatus: () => statusRow() });
   const ctx = clientContext(remote);
   // `$mount()` below still resolves: the namespace is simply absent, which is the
   // ordering these surfaces are registered under.
   await apply(ctx);
-  const pill = await mountPill(ctx);
+  const picker = await mountPicker(ctx);
 
-  assert.equal(pill.node.props['data-kb-status'], 'unknown');
-  assert.equal(pill.node.props.disabled, true);
+  assert.equal(picker.tree().props['data-kb-status'], 'unknown');
+  assert.equal(picker.find('data-kb-trigger', 'true')[0].props.disabled, true);
   assert.deepEqual(calls, [], '没有命名空间时连命令面都不该被碰');
-  // The pill is still registered and still renders: a missing namespace costs the
+  // The control is still registered and still renders: a missing namespace costs the
   // reading, not the composer.
-  assert.equal(pill.node.type, 'button');
+  assert.equal(picker.tree().type, 'span');
   assert.deepEqual(ctx.warnings, [], '命名空间缺失是正常时序，不是要升级的警告');
-  await TestRenderer.act(async () => { pill.renderer.unmount(); });
+  await picker.unmount();
 });
 
-test('接线：Gateway 应答信封 { ok, value } 解包；{ ok: false } 读成 unknown 而不是一次读数', async () => {
-  // The browser facade does **not** throw for a failed Remote method: it resolves
-  // `{ ok: false, error }` (`dsh-api-gateway/client` `invoke()`, decoded by
-  // `model.mjs` `unwrapRemote`). A reader that only catches therefore hands the
-  // envelope to `render()`, which reads it as "no enabled field" — an unknown pill
-  // whose `data-kb-unready` claims the reading was fine. Both halves are pinned
-  // here, and the real-Cordis probe that found this is why the case exists.
-  const row = { enabled: true, durability: 'confirmed', pending: false, roots: 2 };
-  const envelopes = [
-    { name: '成功信封', answer: { ok: true, value: row }, status: 'on', unready: 'false', text: '知识库 开' },
-    {
-      name: '失败信封',
-      answer: { ok: false, error: { code: 'test-unavailable', message: 'no gateway' } },
-      status: 'unknown',
-      unready: 'true',
-      text: '知识库 ?',
-    },
-    { name: '成功但无 value', answer: { ok: true }, status: 'unknown', unready: 'true', text: '知识库 ?' },
-    { name: '成功但 value 不是对象', answer: { ok: true, value: 7 }, status: 'unknown', unready: 'true', text: '知识库 ?' },
-  ];
-
-  for (const { name, answer, status, unready, text } of envelopes) {
-    const { remote, calls } = pillRemote({ kbStatus: () => answer });
-    const ctx = clientContext(remote);
-    await apply(ctx);
-    const pill = await mountPill(ctx);
-
-    assert.equal(pill.node.props['data-kb-status'], status, `${name}: data-kb-status`);
-    assert.equal(pill.node.props['data-kb-unready'], unready, `${name}: data-kb-unready`);
-    assert.equal(pill.node.props.disabled, status === 'unknown', `${name}: disabled 与读数一致`);
-    assert.equal(pill.node.children.join(''), text, `${name}: 文案`);
-    if (status === 'on') {
-      await TestRenderer.act(async () => { pill.node.props.onClick(); });
-      assert.deepEqual(calls, [{ agent: 'session-1', command: KB_COMMAND_OFF }],
-        `${name}: 解包成功的读数必须可切换`);
-    } else {
-      assert.equal(pill.node.props.onClick, undefined, `${name}: 没有读数就没有反操作`);
-      assert.deepEqual(calls, [], `${name}: 失败不得变成一条 /kb 命令`);
-    }
-    assert.deepEqual(ctx.warnings, [], `${name}: 信封里的失败是读数，不是要打日志的异常`);
-    await TestRenderer.act(async () => { pill.renderer.unmount(); });
-  }
+test('接线：Gateway 应答信封 { ok, value } 解包后读成“开”，按钮可打开', async () => {
+  const { remote } = pickerRemote({ kbStatus: () => ({ ok: true, value: statusRow() }) });
+  const ctx = clientContext(remote);
+  await apply(ctx);
+  const picker = await mountPicker(ctx);
+  assert.equal(picker.tree().props['data-kb-status'], 'on');
+  assert.equal(picker.find('data-kb-trigger', 'true')[0].props.disabled, false);
+  assert.deepEqual(ctx.warnings, []);
+  await picker.unmount();
 });

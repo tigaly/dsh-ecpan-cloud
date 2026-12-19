@@ -1,7 +1,13 @@
 import React from 'react';
-import { en, NS, zh } from './locales.mjs';
+import { en, NS, translator, zh } from './locales.mjs';
 import { TYPERT_REMOTE } from './remote-contribution.mjs';
-import { createKbToggle } from './kb-toggle.mjs';
+import { KB_TOGGLE_UNAVAILABLE } from './kb-toggle.mjs';
+import {
+  createKbPicker,
+  kbPickerClearSelection,
+  kbPickerSelectAll,
+  kbPickerToggleSelection,
+} from './kb-picker.mjs';
 import { createKbCardViews } from './kb-card.mjs';
 import { registerEcpanSpacePage } from './space-page.mjs';
 import { unwrapRemote } from './model.mjs';
@@ -29,20 +35,6 @@ const MAX_RENDERED_JSON = 262_144;
 
 const h = React.createElement;
 
-const PILL_STYLE = Object.freeze({
-  display: 'inline-flex',
-  alignItems: 'center',
-  minHeight: '28px',
-  padding: '2px 10px',
-  border: '1px solid var(--dsw-alias-border-l2)',
-  borderRadius: '999px',
-  background: 'transparent',
-  color: 'inherit',
-  font: 'inherit',
-  fontSize: '12px',
-  cursor: 'pointer',
-});
-
 const CARD_STYLE = Object.freeze({
   display: 'grid',
   gap: '4px',
@@ -58,9 +50,9 @@ const CARD_BADGE_STYLE = Object.freeze({ color: 'var(--dsw-alias-state-warn-prim
 const CARD_LINE_STYLE = Object.freeze({ fontSize: '12px', opacity: 0.85 });
 
 /**
- * The two strings that belong to the wiring rather than to a card or a pill: the
- * card modules own their own copy, and duplicating a whole dictionary here would
- * create a second translation surface.
+ * The two strings that belong to the wiring rather than to a card or to the picker:
+ * the card and picker modules own their own copy, and duplicating a whole
+ * dictionary here would create a second translation surface.
  */
 const SHELL_COPY = Object.freeze({
   zh: Object.freeze({
@@ -167,7 +159,7 @@ const CLOUD_REMOTE_NAMESPACE = 'remote.ecpanCloud';
  * Two reads, cheapest first, and **both** guarded, because this Context only
  * declares `inject = ['remote']`: a Cordis service proxy throws
  * `cannot get property "ecpanCloud" without inject` for a nested service the
- * declaring scope never listed, and that throw would land in the pill's effect —
+ * declaring scope never listed, and that throw would land in the picker's effect —
  * taking the composer down over a status read. `ctx.get(name)` is the
  * inject-free registry lookup (it answers `undefined` while the service is
  * absent), so it is tried first; the plain property read stays as the fallback
@@ -222,10 +214,10 @@ function kbStatusRowOf(result) {
 }
 
 /**
- * Build the `readKbStatus` projection the pill consumes: one call, one reading.
+ * Build the `readKbStatus` projection the picker consumes: one call, one reading.
  *
- * Deliberately **not** a cache and **not** state. The pill is a projection of the
- * Session log (`kb-toggle.mjs`), so holding the last reading would create a
+ * Deliberately **not** a cache and **not** state. The picker is a projection of the
+ * Session log (`kb-picker.mjs`), so holding the last reading would create a
  * second source of truth that keeps showing "on" after a rejected `/kb` command.
  * Every call therefore resolves the namespace and reads the Remote again — the
  * namespace is resolved per call rather than captured, because these surfaces are
@@ -234,13 +226,14 @@ function kbStatusRowOf(result) {
  *
  * The projection is total: a missing namespace, a missing method, a throw, a
  * rejection, a failed Gateway envelope and a non-object all answer
- * `{ unready: true }` — the degraded row `kb-toggle.mjs` renders as an honestly
- * "unknown" pill. It never fabricates `enabled: false` ("off") for a switch
+ * `{ unready: true }` — the degraded row `kb-picker.mjs` renders as an honestly
+ * "unknown" control. It never fabricates `enabled: false` ("off") for a switch
  * nobody managed to read, and it never escalates into the render layer.
  *
  * @param {object} ctx the Client context owning the `remote` service
  * @returns {(sessionId?: string) => Promise<object>} the `{ enabled, durability,
- *   pending, roots, unready? }` row `../remote.mjs:160` produces
+ *   pending, roots, selectedRoots, authorizedRoots, unavailableRoots?, unready? }`
+ *   row `../remote.mjs` produces
  */
 function createRemoteKbStatusReader(ctx) {
   return function readKbStatus(sessionId) {
@@ -255,24 +248,153 @@ function createRemoteKbStatusReader(ctx) {
   };
 }
 
+/** The code a settled command carries when the Host did not resolve the line at all. */
+const KB_COMMAND_UNKNOWN = 'KB_COMMAND_UNKNOWN';
+
 /**
- * Register the knowledge-base surfaces: the switch pill and the two result cards.
+ * Classify what `remote.commands.execute` answered for one `/kb …` line.
  *
- * Everything here is a projection, never a second source of truth: the pill's only
- * effect is `remote.commands.execute(…, '/kb on|off')` (inside `kb-toggle.mjs`) and
- * the cards only draw the `presentationMeta` a tool call already produced.
+ * The method resolves `undefined` when the line does not parse or names an unknown
+ * command, `{ commandId, result: { kind, text } }` when a handler settled, and the
+ * browser facade wraps either in `{ ok, value }` / `{ ok: false, error }`. Each is
+ * a different thing the user must be told differently, so none of them is
+ * collapsed into a generic failure here.
+ *
+ * @param {unknown} answer whatever `execute()` resolved to
+ * @returns {{kind: 'success', text: string}|{kind: 'error', text?: string, code?: string}}
+ */
+function classifyCommand(answer) {
+  if (isObjectLike(answer) && answer.ok === false) {
+    return { kind: 'error', code: String(answer.error?.code ?? answer.error?.details?.code ?? 'UNKNOWN') };
+  }
+  const value = isObjectLike(answer) && answer.ok === true ? answer.value : answer;
+  if (value === undefined || value === null) return { kind: 'error', code: KB_COMMAND_UNKNOWN };
+  const result = value.result;
+  if (result?.kind === 'success') {
+    return { kind: 'success', text: typeof result.text === 'string' ? result.text : '' };
+  }
+  return {
+    kind: 'error',
+    text: typeof result?.text === 'string' ? result.text : '',
+    code: typeof result?.code === 'string' ? result.code : undefined,
+  };
+}
+
+/** The picker copy for a command that settled without a message of its own. */
+function commandFailureText(code, locale) {
+  const t = translator(locale);
+  if (code === KB_COMMAND_UNKNOWN) return t('kbPickerCommandUnknown');
+  if (code === KB_TOGGLE_UNAVAILABLE) return t('kbPickerCommandUnavailable');
+  return t('kbPickerCommandFailed', { code: code ?? 'UNKNOWN' });
+}
+
+/**
+ * The picker's stylesheet.
+ *
+ * Colour is **only** ever a DSH token (`--dsw-alias-*`) that DSH 0.3.0-rc.2 defines
+ * (`scripts/check.mjs` fails the build on a token that release does not have), and
+ * the one translucent value is mixed from a token rather than written as a literal.
+ * The measurements are the shipped permission/model triggers': a 28px chip, a 13px
+ * label, a chevron that rotates when open.
+ */
+const PICKER_STYLES = `
+.ecpan-kb{display:inline-flex;align-items:center;min-width:0;font:inherit}
+.ecpan-kb *{box-sizing:border-box}
+.ecpan-kb__trigger{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:220px;height:28px;padding:0 4px 0 8px;border:none;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:20px;font-weight:500;cursor:pointer}
+.ecpan-kb__trigger:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
+.ecpan-kb__trigger:disabled{cursor:default;opacity:.6}
+.ecpan-kb__trigger:focus-visible,.ecpan-kb__switch:focus-visible,.ecpan-kb__row:focus-visible,.ecpan-kb__action:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.ecpan-kb__icon{display:inline-flex;flex:0 0 auto}
+.ecpan-kb__icon svg{width:16px;height:16px}
+.ecpan-kb__label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ecpan-kb__chevron{display:inline-flex;flex:0 0 auto;transition:transform 120ms ease}
+.ecpan-kb__chevron[data-open=true]{transform:rotate(180deg)}
+.ecpan-kb__popover{position:fixed;z-index:1100;display:grid;gap:8px;min-width:260px;max-width:min(360px,calc(100vw - 16px));padding:10px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-overlay);box-shadow:0 8px 24px color-mix(in srgb,var(--dsw-alias-label-primary) 18%,transparent);color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5}
+.ecpan-kb__head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}
+.ecpan-kb__head-label{min-width:0;font-weight:600}
+.ecpan-kb__switch{position:relative;flex:0 0 auto;width:36px;height:20px;padding:2px;border:0;border-radius:999px;background:var(--dsw-alias-border-l2);cursor:pointer}
+.ecpan-kb__switch[aria-checked=true]{background:var(--dsw-alias-brand-primary)}
+.ecpan-kb__switch:disabled{cursor:default;opacity:.5}
+.ecpan-kb__thumb{display:block;width:16px;height:16px;border-radius:50%;background:var(--dsw-alias-label-secondary);transition:transform 120ms ease}
+.ecpan-kb__switch[aria-checked=true] .ecpan-kb__thumb{transform:translateX(16px);background:var(--dsw-alias-bg-base)}
+.ecpan-kb__switch[aria-checked=mixed] .ecpan-kb__thumb{opacity:.6}
+.ecpan-kb__list{display:grid;gap:2px;min-width:0;max-height:240px;overflow:auto}
+.ecpan-kb__row{display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:6px 8px;border:none;border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:13px;line-height:1.45;text-align:left;cursor:pointer}
+.ecpan-kb__row:hover:not(:disabled),.ecpan-kb__action:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
+.ecpan-kb__row:disabled,.ecpan-kb__action:disabled{cursor:default;opacity:.55}
+.ecpan-kb__box{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:16px;height:16px;border:1px solid var(--dsw-alias-border-l2);border-radius:4px;background:var(--dsw-alias-bg-layer-1)}
+.ecpan-kb__row[aria-checked=true] .ecpan-kb__box{border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-bg-base)}
+.ecpan-kb__box svg{width:12px;height:12px}
+.ecpan-kb__name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ecpan-kb__note{margin:0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.ecpan-kb__note[data-tone=error]{color:var(--dsw-alias-state-error-primary)}
+.ecpan-kb__note[data-tone=warning]{color:var(--dsw-alias-state-warn-primary)}
+.ecpan-kb__footer{display:flex;gap:6px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1)}
+.ecpan-kb__action{flex:1 1 auto;min-height:28px;padding:4px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;cursor:pointer}
+.ecpan-kb__action[data-kind=primary]{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}
+.ecpan-kb__sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+@container (max-width:460px){.ecpan-kb__label{display:none}}
+@media(prefers-reduced-motion:reduce){.ecpan-kb__chevron,.ecpan-kb__thumb{transition:none}}
+`;
+
+function icon(paths, extra = {}) {
+  return h('svg', {
+    width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
+    strokeWidth: 1.25, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, focusable: false,
+    ...extra,
+  }, ...paths.map((d) => h('path', { key: d, d })));
+}
+
+const DatabaseIcon = () => icon([
+  'M3 4.2c0-1 2.24-1.8 5-1.8s5 .8 5 1.8-2.24 1.8-5 1.8-5-.8-5-1.8Z',
+  'M3 4.2v7.6c0 1 2.24 1.8 5 1.8s5-.8 5-1.8V4.2',
+  'M3 8c0 1 2.24 1.8 5 1.8s5-.8 5-1.8',
+]);
+const ChevronIcon = () => icon(['M4.5 6.5 8 10l3.5-3.5']);
+const CheckIcon = () => icon(['M3.5 8.4l2.9 2.9L12.5 5'], { strokeWidth: 1.6 });
+
+/**
+ * `react-dom` is a module-table external of the Web shell, and the Node test
+ * runtime has neither a DOM nor a `require`. The portal is therefore taken from
+ * the bundle's own `require` when there is one, and the popover renders in place
+ * when there is none — which is exactly the environment the unit tests run in.
+ */
+function portalOf() {
+  if (typeof require !== 'function') return undefined;
+  try {
+    const mod = require('react-dom');
+    return typeof mod?.createPortal === 'function' ? mod.createPortal : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const createPortal = portalOf();
+
+/**
+ * Register the knowledge-base surfaces: the composer picker (a dropdown of the
+ * authorized group spaces with the on/off switch) and the two result cards.
+ *
+ * Everything here is a projection, never a second source of truth: the picker's
+ * only effect is `remote.commands.execute(…, '/kb on|off|spaces …')` (inside
+ * `kb-picker.mjs`) and the cards only draw the `presentationMeta` a tool call
+ * already produced. The component below keeps **only** UI state — whether the
+ * popover is open, the staged ticks, a busy flag and the last command's message —
+ * and re-reads `kbStatus` after every settled command, on open, and when the
+ * window regains focus.
  *
  * @param {object} ctx the Client context (`slots` is required)
  * @param {object} [options]
  * @param {object} [options.remote] the Client Remote facade; only
- *   `commands.execute` is ever touched (at click time).
+ *   `commands.execute` is ever touched (at command time).
  * @param {string} [options.locale] `zh` (default) or `en`.
  * @param {(agentId?: string) => object|Promise<object>} [options.readKbStatus]
  *   optional projection read. Its result is the `{ enabled, durability, pending,
- *   roots, unready? }` row `../remote.mjs` documents; a throw or a non-object reads
- *   as `{ unready: true }` (unknown), never as "off". Omitted, the pill reads "?".
- * @param {object|string} [options.agent] the Agent (or Session id) a click runs for;
- *   a mounted pill replaces it with the `sessionId` owner prop.
+ *   roots, selectedRoots, authorizedRoots, unavailableRoots?, unready? }` row
+ *   `../remote.mjs` documents; a throw or a non-object reads as `{ unready: true }`
+ *   (unknown), never as "off". Omitted, the control stays unknown and disabled.
+ * @param {object|string} [options.agent] the Agent (or Session id) a command runs
+ *   for; a mounted control replaces it with the `sessionId` owner prop.
  * @returns {() => void} an idempotent disposer that removes both slots
  */
 export function registerKbSurfaces(ctx, {
@@ -291,66 +413,343 @@ export function registerKbSurfaces(ctx, {
   }
 
   const copy = SHELL_COPY[localeOf(locale)];
-  // The Agent a click runs for is resolved **at click time**: the slot prop
-  // `sessionId` is only known once the pill mounts, and a click must never use an
-  // identity that has since changed.
+  const t = translator(locale);
+  // The Agent a command runs for is resolved **at command time**: the slot prop
+  // `sessionId` is only known once the control mounts, and a command must never
+  // use an identity that has since changed.
   const agentRef = { current: agent };
-  const toggle = createKbToggle({ remote, locale, getAgent: () => agentRef.current });
+  const picker = createKbPicker({ remote, locale, agent, getAgent: () => agentRef.current });
   const { views } = createKbCardViews({ locale });
   const disposers = [];
 
-  /** The pill: renders one reading of the switch, and a click is one `/kb` command. */
-  function KbPill(props) {
+  /** The composer control: one reading of `kbStatus`, drawn as a dropdown. */
+  function KbPicker(props) {
     const sessionId = typeof props?.sessionId === 'string' && props.sessionId ? props.sessionId : undefined;
-    const supplied = props?.kbStatus ?? props?.state;
+    const supplied = isObjectLike(props?.kbStatus) ? props.kbStatus : isObjectLike(props?.state) ? props.state : undefined;
     const [observed, setObserved] = React.useState(undefined);
+    const [open, setOpen] = React.useState(false);
+    const [selection, setSelection] = React.useState(null);
+    const [busy, setBusy] = React.useState(false);
+    const [feedback, setFeedback] = React.useState(null);
+    const [position, setPosition] = React.useState(null);
+    const alive = React.useRef(true);
+    const ticket = React.useRef(0);
+    const busyRef = React.useRef(false);
+    const triggerRef = React.useRef(null);
+    const popoverRef = React.useRef(null);
+    const popoverId = React.useId();
 
     React.useEffect(() => {
-      if (sessionId === undefined) return;
-      agentRef.current = sessionId;
-    }, [sessionId]);
+      alive.current = true;
+      return () => { alive.current = false; };
+    }, []);
 
     React.useEffect(() => {
-      if (typeof readKbStatus !== 'function' || sessionId === undefined) return undefined;
-      let live = true;
-      Promise.resolve()
-        .then(() => readKbStatus(sessionId))
-        .then((row) => {
-          if (live) setObserved(isObjectLike(row) ? row : { unready: true });
-        })
-        .catch(() => {
-          // An unreadable switch is an unknown switch — never a fabricated "off".
-          if (live) setObserved({ unready: true });
-        });
-      return () => { live = false; };
+      if (sessionId !== undefined) agentRef.current = sessionId;
     }, [sessionId]);
 
-    const description = toggle.render(isObjectLike(supplied) ? supplied : observed);
-    const onClick = description.disabled ? undefined : () => {
+    const refresh = React.useCallback(async () => {
+      if (sessionId === undefined || typeof readKbStatus !== 'function') {
+        setObserved({ unready: true });
+        return;
+      }
+      const mine = ++ticket.current;
       try {
-        Promise.resolve(description.onClick()).catch((error) => {
-          ctx.logger?.warn?.('[ecpan-cloud] the knowledge switch command failed', error);
-        });
+        const row = await readKbStatus(sessionId);
+        if (alive.current && mine === ticket.current) setObserved(isObjectLike(row) ? row : { unready: true });
+      } catch {
+        // An unreadable switch is an unknown switch — never a fabricated "off".
+        if (alive.current && mine === ticket.current) setObserved({ unready: true });
+      }
+    }, [sessionId]);
+
+    React.useEffect(() => { void refresh(); }, [refresh]);
+
+    // A change made elsewhere (a typed `/kb on`, another window) is not pushed to
+    // this Client, so the reading is refreshed whenever the window regains focus.
+    React.useEffect(() => {
+      if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
+      const onFocus = () => { void refresh(); };
+      window.addEventListener('focus', onFocus);
+      return () => window.removeEventListener('focus', onFocus);
+    }, [refresh]);
+
+    /**
+     * Send one command and re-read. `send` is the description's own effect, so the
+     * write always travels the `kb-picker.mjs` chain; `applied` runs only after a
+     * success and drops the staged ticks, because the fresh reading now carries them.
+     */
+    const run = React.useCallback(async (send, applied) => {
+      if (busyRef.current || typeof send !== 'function') return;
+      busyRef.current = true;
+      setBusy(true);
+      let outcome;
+      try {
+        outcome = classifyCommand(await send());
       } catch (error) {
-        // No command surface at all: the pill stays where it is and the failure is
-        // logged, because a locally inverted switch would be a second truth.
-        ctx.logger?.warn?.('[ecpan-cloud] the knowledge switch command failed', error);
+        outcome = { kind: 'error', code: error?.code === KB_TOGGLE_UNAVAILABLE ? KB_TOGGLE_UNAVAILABLE : String(error?.code ?? 'UNKNOWN') };
+      }
+      if (!alive.current) return;
+      if (outcome.kind === 'success') {
+        setFeedback({ tone: 'success', text: outcome.text });
+        applied?.();
+      } else {
+        setFeedback({ tone: 'error', text: outcome.text ? outcome.text : commandFailureText(outcome.code, locale) });
+        ctx.logger?.warn?.('[ecpan-cloud] the knowledge-base command did not take effect', { code: outcome.code });
+      }
+      await refresh();
+      if (!alive.current) return;
+      busyRef.current = false;
+      setBusy(false);
+    }, [refresh]);
+
+    const openPopover = React.useCallback(() => {
+      setOpen(true);
+      setSelection(null);
+      setFeedback(null);
+      setPosition(null);
+      // Opening is the moment a user is about to act on the scope, so it is also
+      // the moment to make sure the rows are not a stale list from minutes ago.
+      void refresh();
+    }, [refresh]);
+
+    const closePopover = React.useCallback((returnFocus) => {
+      setOpen(false);
+      setSelection(null);
+      setPosition(null);
+      if (returnFocus === true) {
+        try { triggerRef.current?.focus?.(); } catch { /* a detached trigger cannot take focus */ }
+      }
+    }, []);
+
+    const state = isObjectLike(supplied) ? supplied : observed;
+    const description = picker.render(state, { open, selection, busy, feedback });
+    const { button, popover } = description;
+
+    // Placement: above the trigger when the composer sits at the bottom (the docked
+    // composer is the common case), below when there is more room there, clamped to
+    // the viewport so a narrow window never pushes a row off-screen.
+    const place = React.useCallback(() => {
+      const trigger = triggerRef.current;
+      const node = popoverRef.current;
+      if (!trigger || !node || typeof window === 'undefined' || typeof trigger.getBoundingClientRect !== 'function') return;
+      const anchor = trigger.getBoundingClientRect();
+      const width = node.offsetWidth ?? 0;
+      const height = node.offsetHeight ?? 0;
+      const margin = 8;
+      const gap = 6;
+      const viewportWidth = window.innerWidth ?? 0;
+      const viewportHeight = window.innerHeight ?? 0;
+      const above = anchor.top - margin;
+      const below = viewportHeight - anchor.bottom - margin;
+      const openAbove = above >= height || above >= below;
+      const rawTop = openAbove ? anchor.top - gap - height : anchor.bottom + gap;
+      const top = Math.max(margin, Math.min(rawTop, viewportHeight - margin - height));
+      const left = Math.max(margin, Math.min(anchor.left, viewportWidth - margin - width));
+      setPosition((current) => (current !== null && current.top === top && current.left === left
+        ? current
+        : { top, left }));
+    }, []);
+
+    React.useLayoutEffect(() => {
+      if (!open) return undefined;
+      place();
+      if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
+      window.addEventListener('resize', place);
+      window.addEventListener('scroll', place, true);
+      return () => {
+        window.removeEventListener('resize', place);
+        window.removeEventListener('scroll', place, true);
+      };
+    }, [open, place, popover.rows.length, popover.dirty, busy, feedback]);
+
+    // Focus enters the list when the popover opens: the first row, or the switch
+    // when there is no row. The list is where the choice is made, so a stray
+    // Space/Enter must not land on the switch instead.
+    React.useEffect(() => {
+      if (!open) return;
+      const node = popoverRef.current;
+      if (!node || typeof document === 'undefined') return;
+      const target = node.querySelector?.('[data-kb-row]:not(:disabled)')
+        ?? node.querySelector?.('[data-kb-switch]:not(:disabled)')
+        ?? node.querySelector?.('button:not(:disabled)');
+      try { target?.focus?.({ preventScroll: true }); } catch { /* a headless renderer has nothing to focus */ }
+    }, [open]);
+
+    // Dismissal: a pointer press outside, Escape, or focus leaving for something
+    // that is neither the popover nor its trigger.
+    React.useEffect(() => {
+      if (!open || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined;
+      const inside = (target) => {
+        if (target === null || typeof target !== 'object') return false;
+        const inPopover = typeof popoverRef.current?.contains === 'function' && popoverRef.current.contains(target);
+        const inTrigger = typeof triggerRef.current?.contains === 'function' && triggerRef.current.contains(target);
+        return inPopover || inTrigger;
+      };
+      const onPointerDown = (event) => { if (!inside(event.target)) closePopover(false); };
+      const onKeyDown = (event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        closePopover(true);
+      };
+      const onFocusIn = (event) => { if (!inside(event.target)) closePopover(false); };
+      document.addEventListener('pointerdown', onPointerDown, true);
+      document.addEventListener('keydown', onKeyDown, true);
+      document.addEventListener('focusin', onFocusIn, true);
+      return () => {
+        document.removeEventListener('pointerdown', onPointerDown, true);
+        document.removeEventListener('keydown', onKeyDown, true);
+        document.removeEventListener('focusin', onFocusIn, true);
+      };
+    }, [open, closePopover]);
+
+    /**
+     * Popover keys. Every control is a native button, so Tab, Space and Enter work
+     * without help; what this adds is Escape, Arrow/Home/End walking, and a soft
+     * wrap — Tab past the last control and Shift+Tab before the first close the
+     * popover and return focus to the trigger, so the keyboard never leaves the
+     * composer through the end of the document (where the portal renders).
+     */
+    const onPopoverKeyDown = (event) => {
+      const node = popoverRef.current;
+      if (!node || typeof node.querySelectorAll !== 'function') return;
+      const items = [...node.querySelectorAll('button:not(:disabled)')];
+      const active = typeof document === 'undefined' ? null : document.activeElement;
+      const index = items.indexOf(active);
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (items.length === 0) return;
+        const next = index === -1
+          ? (event.key === 'ArrowDown' ? 0 : items.length - 1)
+          : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+        items[next]?.focus?.();
+        return;
+      }
+      if (event.key === 'Home' || event.key === 'End') {
+        event.preventDefault();
+        (event.key === 'Home' ? items[0] : items[items.length - 1])?.focus?.();
+        return;
+      }
+      if (event.key === 'Tab') {
+        const last = items.length - 1;
+        if ((event.shiftKey && index <= 0) || (!event.shiftKey && index === last)) {
+          event.preventDefault();
+          closePopover(true);
+        }
       }
     };
 
-    return h('button', {
-      type: 'button',
+    const popoverNode = !open ? null : h('div', {
+      ref: popoverRef,
+      id: popoverId,
+      role: 'dialog',
+      'aria-label': t('kbPickerPopoverLabel'),
+      className: 'ecpan-kb__popover',
+      'data-kb-popover': 'true',
+      style: position === null
+        ? { top: -9999, left: -9999, visibility: 'hidden' }
+        : { top: position.top, left: position.left },
+      onKeyDown: onPopoverKeyDown,
+    },
+    h('div', { className: 'ecpan-kb__head' },
+      h('span', { className: 'ecpan-kb__head-label' }, t('kbPickerSwitchLabel')),
+      h('button', {
+        type: 'button',
+        role: 'switch',
+        className: 'ecpan-kb__switch',
+        'aria-checked': popover.switch.checked,
+        'aria-label': t('kbPickerSwitchLabel'),
+        title: popover.switch.title,
+        disabled: popover.switch.disabled,
+        'data-kb-switch': 'true',
+        onClick: () => { void run(popover.switch.onClick); },
+      }, h('span', { className: 'ecpan-kb__thumb' }))),
+    h('div', { className: 'ecpan-kb__list', role: 'group', 'aria-label': popover.listLabel },
+      popover.rows.map((row) => h('button', {
+        key: row.rootId,
+        type: 'button',
+        role: 'checkbox',
+        'aria-checked': row.checked,
+        disabled: row.disabled,
+        title: `${row.title} · ${row.rootId}`,
+        className: 'ecpan-kb__row',
+        'data-kb-row': row.rootId,
+        'data-kb-checked': row.checked ? 'true' : 'false',
+        onClick: () => setSelection((current) => kbPickerToggleSelection(state, current, row.rootId)),
+      },
+      h('span', { className: 'ecpan-kb__box', 'aria-hidden': true }, row.checked ? h(CheckIcon) : null),
+      h('span', { className: 'ecpan-kb__name' }, row.title)))),
+    popover.rows.length === 0 && description.status !== 'unknown'
+      ? h('p', { className: 'ecpan-kb__note', role: 'status' }, t('kbPickerEmpty'))
+      : null,
+    popover.notes.map((note, index) => h('p', {
+      key: `note-${index}`,
+      className: 'ecpan-kb__note',
+      'data-tone': note.tone,
+      'data-kb-note': note.tone,
+      role: note.tone === 'error' ? 'alert' : 'status',
+    }, note.text)),
+    h('div', { className: 'ecpan-kb__footer' },
+      h('button', {
+        type: 'button',
+        className: 'ecpan-kb__action',
+        'data-kb-action': 'all',
+        disabled: popover.footer.selectAll.disabled,
+        onClick: () => setSelection(kbPickerSelectAll(state)),
+      }, popover.footer.selectAll.label),
+      h('button', {
+        type: 'button',
+        className: 'ecpan-kb__action',
+        'data-kb-action': 'clear',
+        disabled: popover.footer.clear.disabled,
+        onClick: () => setSelection(kbPickerClearSelection()),
+      }, popover.footer.clear.label),
+      h('button', {
+        type: 'button',
+        className: 'ecpan-kb__action',
+        'data-kind': 'primary',
+        'data-kb-action': 'apply',
+        disabled: popover.footer.apply.disabled,
+        onClick: () => { void run(popover.footer.apply.onClick, () => setSelection(null)); },
+      }, popover.footer.apply.label)));
+
+    return h('span', {
+      className: 'ecpan-kb',
       'data-kb-toggle': description.id,
-      'data-kb-status': description.status,
-      'data-kb-unready': description.attrs['data-kb-unready'],
-      'data-kb-durability': description.attrs['data-kb-durability'],
-      'data-kb-pending': description.attrs['data-kb-pending'],
-      title: description.title,
-      'aria-pressed': description.ariaPressed,
-      disabled: description.disabled,
-      onClick,
-      style: description.disabled ? { ...PILL_STYLE, opacity: 0.6, cursor: 'default' } : PILL_STYLE,
-    }, description.text);
+      ...description.attrs,
+      'data-kb-open': open ? 'true' : 'false',
+      'data-kb-busy': busy ? 'true' : 'false',
+      'data-kb-dirty': popover.dirty ? 'true' : 'false',
+    },
+    h('style', null, PICKER_STYLES),
+    h('button', {
+      ref: triggerRef,
+      type: 'button',
+      className: 'ecpan-kb__trigger',
+      'aria-haspopup': 'dialog',
+      'aria-expanded': open,
+      'aria-controls': open ? popoverId : undefined,
+      title: button.title,
+      disabled: button.disabled,
+      'data-kb-trigger': 'true',
+      // A disabled trigger has no click in a real DOM, and the guard keeps that
+      // true for a programmatic activation too.
+      onClick: () => { if (button.disabled) return; if (open) closePopover(false); else openPopover(); },
+      onKeyDown: (event) => {
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+        event.preventDefault();
+        if (button.disabled) return;
+        if (!open) openPopover();
+      },
+    },
+    h('span', { className: 'ecpan-kb__icon' }, h(DatabaseIcon)),
+    h('span', { className: 'ecpan-kb__label' }, button.text),
+    h('span', { className: 'ecpan-kb__chevron', 'data-open': open ? 'true' : 'false' }, h(ChevronIcon))),
+    h('span', { className: 'ecpan-kb__sr', role: 'status', 'aria-live': 'polite' }, feedback?.text ?? ''),
+    popoverNode === null
+      ? null
+      : (createPortal && typeof document !== 'undefined' ? createPortal(popoverNode, document.body) : popoverNode));
   }
 
   /**
@@ -406,10 +805,10 @@ export function registerKbSurfaces(ctx, {
   try {
     registerCell(disposers, ctx, KB_TOGGLE_SLOT, {
       name: KB_TOGGLE_SLOT,
-      id: toggle.id,
-      order: toggle.order,
-      label: toggle.label,
-    }, KbPill);
+      id: picker.id,
+      order: picker.order,
+      label: picker.label,
+    }, KbPicker);
     for (const view of views) {
       registerCell(disposers, ctx, KB_TOOLVIEW_SLOT, {
         name: KB_TOOLVIEW_SLOT,
@@ -491,9 +890,9 @@ export async function apply(ctx) {
   // Remote mount — the one thing that changes what the user can do — is the event a
   // warning is for. `remote.mjs`'s degraded-panel case asserts exactly one warning.
   try {
-    // `readKbStatus` is what turns the pill from a permanent "知识库 ?" into a
-    // reading: without it the mount effect in `KbPill` bails out (`typeof
-    // readKbStatus !== 'function'`), `observed` stays `undefined`, and the pill
+    // `readKbStatus` is what turns the control from a permanent "unknown" into a
+    // reading: without it the mount effect in `KbPicker` bails out (`typeof
+    // readKbStatus !== 'function'`), `observed` stays `undefined`, and the control
     // renders unknown + disabled for ever. The reader resolves the namespace
     // lazily, so registering before `$mount()` below is still correct.
     const disposeKb = registerKbSurfaces(ctx, {

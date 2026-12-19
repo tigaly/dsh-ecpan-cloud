@@ -37,7 +37,7 @@ export const baseStyles = `
 .ecpan-cloud__actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
 .ecpan-cloud__input,.ecpan-cloud__select{width:100%;min-width:0;margin:0;padding:7px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.45}
 .ecpan-cloud__field{display:grid;gap:6px;min-width:0;margin:0}
-.ecpan-cloud__label{font-size:13px;font-weight:400}
+.ecpan-cloud__label{font-size:13px;font-weight:500}
 .ecpan-cloud__grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;min-width:0}
 .ecpan-cloud__meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:0}
 .ecpan-cloud__meta>div{min-width:0}

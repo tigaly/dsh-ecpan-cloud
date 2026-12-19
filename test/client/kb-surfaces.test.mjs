@@ -9,7 +9,10 @@ import {
   KB_PICKER_NAME_RETRY_MS,
   KB_TOGGLE_SLOT,
   apply,
-  registerKbSurfaces, classifyCommand } from '../../src/client/index.mjs';
+  classifyCommand,
+  inject,
+  registerKbSurfaces,
+} from '../../src/client/index.mjs';
 import { createKbCommandDispatcher } from '../../src/client/kb-toggle.mjs';
 import {
   KB_COMMAND_OFF,
@@ -882,4 +885,14 @@ test('run() 必须用 finally 复位 busy：否则一次异常/挂起就把开�
     'busyRef 必须在 finally 里复位，任何早退或异常都不能留下 busy=true');
   assert.doesNotMatch(SOURCE, /if \(!alive\.current\) return;\s*\r?\n\s*await refresh\(\);\s*\r?\n\s*if \(!alive\.current\) return;\s*\r?\n\s*busyRef\.current = false;/u,
     '不能只在正常路径上复位 busy');
+});
+
+test('客户端必须把 remote.commands 单独注入：只声明 remote 时 Cordis 会拒绝深层读', () => {
+  // 真机错误原文：`cannot get property "remote.commands" without inject`。
+  // 宿主自己的 client 插件就是分开声明的（dsh-client-ui-commands 的 inject 里同时有
+  // 'remote' 与 'remote.commands'），漏了它开关就永远「操作未生效（UNKNOWN）」。
+  assert.ok(Array.isArray(inject), 'inject 必须是数组');
+  assert.ok(inject.includes('remote.commands'),
+    `inject 必须包含 'remote.commands'，实际是 ${JSON.stringify(inject)}`);
+  assert.ok(inject.includes('slots'), '面板挂载点仍需 slots');
 });

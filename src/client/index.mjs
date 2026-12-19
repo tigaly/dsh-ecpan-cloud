@@ -12,7 +12,10 @@ import { createKbCardViews } from './kb-card.mjs';
 import { registerEcpanSpacePage } from './space-page.mjs';
 import { unwrapRemote } from './model.mjs';
 
-export const inject = ['remote', 'slots', 'locale'];
+// `remote.commands` is its own inject entry: the Host's own client plugins list it
+// separately (`['inputTriggers','sessions','remote','remote.commands']`), and without it
+// Cordis refuses the nested read with "cannot get property remote.commands without inject".
+export const inject = ['remote', 'remote.commands', 'slots', 'locale'];
 export const BUNDLE = '@tigaly/dsh-ecpan-cloud';
 
 /**

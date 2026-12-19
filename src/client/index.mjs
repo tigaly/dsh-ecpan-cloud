@@ -598,7 +598,13 @@ export function registerKbSurfaces(ctx, {
         // A throw from `send()` or a hung `refresh()` used to leave `busy` true for ever,
         // which renders a disabled switch: the control stopped responding with no message.
         const code = String(error?.code ?? 'UNKNOWN');
-        if (alive.current) setFeedback({ tone: 'error', text: commandFailureText(code, locale) });
+        // A throw carries the only explanation there is (a TypeError from the Remote, a
+        // rejected promise): dropping it leaves the user with a bare UNKNOWN.
+        const detail = typeof error?.message === 'string' ? error.message.slice(0, 200) : '';
+        if (alive.current) {
+          const base = commandFailureText(code, locale);
+          setFeedback({ tone: 'error', text: detail === '' ? base : `${base} ${detail}` });
+        }
         // A thrown command is the same refusal as an error envelope: it must be recorded,
         // otherwise a switch that threw leaves no trace anywhere.
         ctx.logger?.warn?.('[ecpan-cloud] the knowledge-base command did not take effect', { code });

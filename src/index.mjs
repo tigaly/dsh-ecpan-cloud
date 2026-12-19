@@ -2124,9 +2124,28 @@ export async function installEcpanCloud(ctx, options = {}) {
   const spaceTitles = createSpaceTitleCache({
     listSpaces: async () => {
       const providerId = knowledgeProviderIdOf(service);
-      if (providerId === undefined) return [];
-      const management = createEcpanCloudManagement(service);
-      return management.groupDisksList(providerId);
+      // TEMPORARY probe: 弹层里的空间名仍是「云盘群组空间 <id>」，需要区分两种原因——
+      // providerId 取不到（返回空表）还是 groupDisksList 抛错/返回空。写到 dataDir 下。
+      const probe = async (payload) => {
+        try {
+          const { writeFile } = await import('node:fs/promises');
+          await writeFile(join(directory, 'kb-space-titles-probe.json'),
+            JSON.stringify({ at: new Date().toISOString(), ...payload }, null, 2), 'utf8');
+        } catch { /* probe only */ }
+      };
+      if (providerId === undefined) {
+        await probe({ providerId: null, spaces: null, error: 'no-provider-id' });
+        return [];
+      }
+      try {
+        const management = createEcpanCloudManagement(service);
+        const listed = await management.groupDisksList(providerId);
+        await probe({ providerId, spaces: Array.isArray(listed) ? listed.length : null, sample: (listed ?? []).slice(0, 3) });
+        return listed;
+      } catch (error) {
+        await probe({ providerId, spaces: null, error: String(error?.code ?? error?.message ?? error) });
+        throw error;
+      }
     },
   });
 

@@ -361,7 +361,6 @@ const PICKER_STYLES = `
 .ecpan-kb__switch[aria-checked=mixed] .ecpan-kb__thumb{opacity:.6}
 .ecpan-kb__list{display:grid;gap:2px;min-width:0;max-height:240px;overflow:auto}
 .ecpan-kb__row{display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:6px 8px;border:none;border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:13px;line-height:1.45;text-align:left;cursor:pointer}
-.ecpan-kb__row:hover:not(:disabled),.ecpan-kb__action:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
 .ecpan-kb__row:disabled,.ecpan-kb__action:disabled{cursor:default;opacity:.55}
 .ecpan-kb__box{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:16px;height:16px;border:1px solid var(--dsw-alias-border-l2);border-radius:4px;background:var(--dsw-alias-bg-base)}
 .ecpan-kb__row[aria-checked=true] .ecpan-kb__box{border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-bg-base)}

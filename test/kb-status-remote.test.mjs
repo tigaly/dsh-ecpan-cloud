@@ -142,12 +142,30 @@ function assertWireContract() {
     [{ name: 'agent', wire: 'agentId', source: 'lookup', lookup: 'agent' }],
   );
   const parse = descriptor.result.create();
-  assert.deepEqual(parse.parse({ enabled: true, durability: 'confirmed', pending: false, roots: 2 }),
-    { enabled: true, durability: 'confirmed', pending: false, roots: 2 });
-  assert.equal(parse.parse({ enabled: false, durability: 'unconfirmed', pending: false, roots: 0, unready: true }).unready, true,
-    'the degraded reading must survive the Client codec');
+  const scope = {
+    selectedRoots: ['group-disk-750780'],
+    authorizedRoots: [{ rootId: 'group-disk-750780', title: '数智能力开发组' }],
+    unavailableRoots: [],
+  };
+  assert.deepEqual(
+    parse.parse({ enabled: true, durability: 'confirmed', pending: false, roots: 2, ...scope }),
+    { enabled: true, durability: 'confirmed', pending: false, roots: 2, ...scope },
+  );
+  assert.equal(parse.parse({
+    enabled: false,
+    durability: 'unconfirmed',
+    pending: false,
+    roots: 0,
+    selectedRoots: [],
+    authorizedRoots: [],
+    unready: true,
+  }).unready, true, 'the degraded reading must survive the Client codec');
   assert.throws(() => parse.parse({ enabled: true, durability: 'maybe', pending: false, roots: 0 }),
     'durability is a two-value witness, not free text');
+  // The scope is part of the wire contract, not decoration: a Host answer without it
+  // would leave the picker unable to tell "all roots" from "the field was dropped".
+  assert.throws(() => parse.parse({ enabled: true, durability: 'confirmed', pending: false, roots: 0 }),
+    'selectedRoots/authorizedRoots are required fields of kbStatus');
 }
 
 test('开启态：投影 stateOf 返回 { enabled: true } 时 kbStatus 返回 enabled:true 且 durability:confirmed', async (t) => {
@@ -159,7 +177,16 @@ test('开启态：投影 stateOf 返回 { enabled: true } 时 kbStatus 返回 en
   await settle();
 
   assert.deepEqual(readerFor(toggled.projectionHandle)(toggled.agent), {
-    enabled: true, durability: 'confirmed', pending: false, roots: 2,
+    enabled: true,
+    durability: 'confirmed',
+    pending: false,
+    roots: 2,
+    selectedRoots: [],
+    authorizedRoots: [
+      { rootId: 'drive--2-recursive', title: '个人云盘（递归）' },
+      { rootId: 'group-101-202', title: '群文件 101' },
+    ],
+    unavailableRoots: [],
   });
   assert.equal(toggled.session.id, SESSION_ID, 'the Agent still names its own Session');
 
@@ -178,7 +205,13 @@ test('开启态：投影 stateOf 返回 { enabled: true } 时 kbStatus 返回 en
   assert.equal(typeof ctx.ecpanCloud.kbStatus, 'function');
   // `roots` here comes from the real (empty) Grant store, not the fake facade.
   assert.deepEqual(await ctx.ecpanCloud.kbStatus(toggled.agent), {
-    enabled: true, durability: 'confirmed', pending: false, roots: 0,
+    enabled: true,
+    durability: 'confirmed',
+    pending: false,
+    roots: 0,
+    selectedRoots: [],
+    authorizedRoots: [],
+    unavailableRoots: [],
   });
 });
 
@@ -223,7 +256,14 @@ test('未就绪降级：projectionHandle 为 undefined 时返回 unready:true �
 
   assert.doesNotThrow(() => reader(agent));
   assert.deepEqual(reader(agent), {
-    enabled: false, durability: 'unconfirmed', pending: false, roots: 0, unready: true,
+    enabled: false,
+    durability: 'unconfirmed',
+    pending: false,
+    roots: 0,
+    selectedRoots: [],
+    authorizedRoots: [],
+    unavailableRoots: [],
+    unready: true,
   });
 
   // A lazy getter that has not seen the registration yet is the same answer.
@@ -235,4 +275,75 @@ test('未就绪降级：projectionHandle 为 undefined 时返回 unready:true �
   const unreadable = readerFor({ stateOf: () => ({ nope: true }) });
   assert.doesNotThrow(() => unreadable(agent));
   assert.equal(unreadable(agent).unready, true);
+});
+
+/* -------------------------------------------------------------------------- */
+/* the scope half of the reading (`/kb spaces …`)                              */
+/* -------------------------------------------------------------------------- */
+
+test('selectedRoots 来自同一条日志折叠：/kb spaces 后可见，/kb spaces all 后回到空', async () => {
+  const toggled = createSwitch();
+  await toggled.durability();
+  toggled.toggle(' on');
+  toggled.toggle(' spaces group-101-202');
+  await settle();
+
+  const narrowed = readerFor(toggled.projectionHandle)(toggled.agent);
+  assert.deepEqual(narrowed.selectedRoots, ['group-101-202']);
+  assert.deepEqual(narrowed.unavailableRoots, [], 'the selected root is still granted');
+  assert.equal(narrowed.enabled, true, '限定范围不移动开关');
+
+  toggled.toggle(' spaces all');
+  await settle();
+  assert.deepEqual(readerFor(toggled.projectionHandle)(toggled.agent).selectedRoots, [],
+    '空数组是"未限定"，不是"选了零个"');
+});
+
+test('选中但已撤销的根如实出现在 unavailableRoots，而不是被悄悄丢掉', async () => {
+  const toggled = createSwitch();
+  await toggled.durability();
+  toggled.toggle(' on');
+  toggled.toggle(' spaces group-101-202,group-disk-404404');
+  await settle();
+
+  const status = readerFor(toggled.projectionHandle)(toggled.agent);
+  assert.deepEqual(status.selectedRoots, ['group-101-202', 'group-disk-404404'],
+    'the user\'s choice is reported verbatim');
+  assert.deepEqual(status.unavailableRoots, ['group-disk-404404'],
+    'a revoked space is named as unavailable, never silently dropped');
+  assert.deepEqual(status.authorizedRoots.map((root) => root.rootId).sort(),
+    ['drive--2-recursive', 'group-101-202'].sort());
+});
+
+test('authorizedRoots 的 title 使用空间名缓存，缺名时回退为可读标签', async () => {
+  const grants = {
+    list: () => [
+      {
+        enabled: true,
+        scopes: ['knowledge.read'],
+        resources: [
+          { kind: 'group-disk', groupId: '750780', diskType: 2 },
+          { kind: 'group-disk', groupId: '517025', diskType: 2 },
+        ],
+      },
+    ],
+  };
+  const titles = { titleOf: (spaceId) => (String(spaceId) === '750780' ? '数智能力开发组' : undefined) };
+  const toggled = createSwitch();
+  await toggled.durability();
+  toggled.toggle(' on');
+  await settle();
+
+  const status = createKbStatusReader({
+    projectionHandle: toggled.projectionHandle,
+    grants,
+    spaceTitles: titles,
+  })(toggled.agent);
+
+  assert.deepEqual(status.authorizedRoots, [
+    { rootId: 'group-disk-517025', title: '云盘群组空间 517025' },
+    { rootId: 'group-disk-750780', title: '数智能力开发组' },
+  ].sort((left, right) => left.title.localeCompare(right.title, 'zh-Hans-CN')));
+  assert.equal(status.authorizedRoots.every((root) => typeof root.title === 'string' && root.title !== ''), true,
+    'every root must carry a non-empty title: a blank label reads as a broken picker');
 });

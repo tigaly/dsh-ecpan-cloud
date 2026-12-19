@@ -131,7 +131,9 @@ test('/kb on turns the switch on and /kb off turns it off', async () => {
     flush: async () => true,
   });
 
-  assert.deepEqual(harness.read(), { enabled: false, durability: 'unconfirmed', pending: false });
+  assert.deepEqual(harness.read(), {
+    enabled: false, spaces: [], durability: 'unconfirmed', pending: false,
+  });
 
   const turnedOn = await harness.execute('/kb on');
   assert.equal(turnedOn.kind, 'success');
@@ -375,9 +377,11 @@ test('v2 的纯规则：只有 on/off 移动开关，` index` 的成功 settle �
   assert.ok(harness.state().settledSeq > settledByOn);
 });
 
-test('v2 规则被版本化：rulesVersion 1 的旧行被丢弃，同一行标成 2 就通过', () => {
+test('规则被版本化：旧 rulesVersion 的行被丢弃，只有当前版本的行能播种折叠', () => {
   const harness = createHarness();
-  const row = { enabled: false, pending: {}, rulesVersion: 1, settledSeq: 3, inheritedEventCount: 0 };
+  const row = {
+    enabled: false, spaces: [], pending: {}, rulesVersion: 1, settledSeq: 3, inheritedEventCount: 0,
+  };
 
   // A v1 row may record "off" whose cause was an index run, so it cannot be trusted
   // and is rejected; the kernel then folds the key from `init` again, replaying every
@@ -386,12 +390,16 @@ test('v2 规则被版本化：rulesVersion 1 的旧行被丢弃，同一行标�
     () => harness.projection.stateSchema.parse(row),
     (error) => error instanceof KbStateError && error.code === 'kb-state-invalid',
   );
-  assert.equal(KB_RULES_VERSION, 2, 'the v1 bug is only fixed if the rules revision moved');
+  assert.equal(KB_RULES_VERSION, 3, 'a rules change is only safe if the stored rules version moved');
 
   // The same row under the current revision parses, which proves the refusal above is
   // about the rules version and not about some other field.
-  const accepted = harness.projection.stateSchema.parse({ ...row, rulesVersion: 2 });
+  const accepted = harness.projection.stateSchema.parse({ ...row, rulesVersion: 3 });
   assert.equal(accepted.enabled, false);
+  // A v2 row has no search scope at all, so it is unreconstructable for the same
+  // reason: the fold must replay `/kb spaces …` from the log instead of inheriting a
+  // scope field that was never written.
+  assert.throws(() => harness.projection.stateSchema.parse({ ...row, rulesVersion: 2 }));
 });
 
 test('on → index → off：中间那次 index 不改变最终结果', async () => {
@@ -559,4 +567,253 @@ test('index 成功不推进 settledSeq：durability 仍按上一次开关 settle
   assert.ok(harness.state().settledSeq > afterOn.settledSeq);
   assert.equal(flushes, 2);
   assert.equal(harness.read().durability, 'confirmed');
+});
+
+/* -------------------------------------------------------------------------- */
+/* the search scope (`/kb spaces …`)                                          */
+/* -------------------------------------------------------------------------- */
+
+const SPACE_A = 'group-disk-750780';
+const SPACE_B = 'group-disk-517025';
+
+/** The Host's "are these roots authorized?" check, as `index.mjs` wires it. */
+function authorizeKnown(...known) {
+  return async ({ rootIds }) => ({ rejected: rootIds.filter((rootId) => !known.includes(rootId)) });
+}
+
+test('/kb spaces 收窄检索范围，/kb spaces all 清空限定，两者都不移动开关', async () => {
+  const harness = createHarness();
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => true,
+    authorizeRoots: authorizeKnown(SPACE_A, SPACE_B),
+  });
+
+  await harness.execute('/kb on');
+  assert.deepEqual([...harness.read().spaces], [], '尚未选择时是"未限定"');
+
+  const narrowed = await harness.execute(`/kb spaces ${SPACE_A},${SPACE_B}`);
+  assert.equal(narrowed.kind, 'success');
+
+  // Normalized: deduplicated and sorted, so two Sessions that ticked the same boxes in
+  // another order fold to the same state (and a test compares values, not click order).
+  assert.deepEqual([...harness.read().spaces], [SPACE_A, SPACE_B].sort());
+  assert.equal(harness.read().enabled, true, '限定范围不是开关，不能顺带改动 enabled');
+
+  // A one-space re-selection replaces, never appends.
+  await harness.execute(`/kb spaces ${SPACE_B}`);
+  assert.deepEqual([...harness.read().spaces], [SPACE_B]);
+
+  const cleared = await harness.execute('/kb spaces all');
+  assert.equal(cleared.kind, 'success');
+  assert.deepEqual([...harness.read().spaces], []);
+  assert.equal(harness.read().enabled, true, '"all" 只清空限定');
+
+  // The scope is independent of the switch in the other direction too.
+  await harness.execute(`/kb spaces ${SPACE_A}`);
+  await harness.execute('/kb off');
+  assert.equal(harness.read().enabled, false);
+  assert.deepEqual([...harness.read().spaces], [SPACE_A], '关掉开关不会清掉用户选的检索范围');
+});
+
+test('/kb spaces 只接受当前已授权的根：被拒的 settle 不改变已生效的范围', async () => {
+  const harness = createHarness();
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => true,
+    authorizeRoots: authorizeKnown(SPACE_A),
+  });
+
+  await harness.execute(`/kb spaces ${SPACE_A}`);
+  assert.deepEqual([...harness.read().spaces], [SPACE_A]);
+
+  // A root outside the Grant is refused by name and the previous scope survives: a
+  // half-applied selection would be a widening nobody approved.
+  const refused = await harness.execute(`/kb spaces ${SPACE_A},group-disk-999999`);
+  assert.equal(refused.kind, 'error');
+  assert.match(refused.text, /未授权/u);
+  assert.deepEqual([...harness.read().spaces], [SPACE_A]);
+
+  // The same for a shape that can never be a root id: it is refused before the Host
+  // is even asked (no authorization round trip for garbage).
+  const malformed = await harness.execute('/kb spaces ../../etc/passwd');
+  assert.equal(malformed.kind, 'error');
+  assert.deepEqual([...harness.read().spaces], [SPACE_A]);
+
+  // And a bare `/kb spaces` is a usage error, never "clear the scope".
+  const bare = await harness.execute('/kb spaces');
+  assert.equal(bare.kind, 'error');
+  assert.deepEqual([...harness.read().spaces], [SPACE_A]);
+});
+
+test('/kb spaces 未接线时拒绝，而不是接受一个没人校验过的范围', async () => {
+  const harness = createHarness();
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => true,
+  });
+
+  const unwired = await harness.execute(`/kb spaces ${SPACE_A}`);
+  assert.equal(unwired.kind, 'error');
+  assert.match(unwired.text, /未接线/u);
+  assert.deepEqual([...harness.read().spaces], []);
+});
+
+test('授权校验抛错时按稳定 code 报错，范围不变', async () => {
+  const harness = createHarness();
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => true,
+    authorizeRoots: async () => {
+      throw Object.assign(new Error('grant store is offline at C:\\secret\\grants.json'), {
+        code: 'GRANT_STORE_UNAVAILABLE',
+      });
+    },
+  });
+
+  const failed = await harness.execute(`/kb spaces ${SPACE_A}`);
+  assert.equal(failed.kind, 'error');
+  assert.match(failed.text, /GRANT_STORE_UNAVAILABLE/u);
+  assert.equal(failed.text.includes('secret'), false, 'the provider message must not leak a path');
+  assert.deepEqual([...harness.read().spaces], []);
+});
+
+test('范围写入与开关写入一样需要 durable witness：一次 flush 确认两者', async () => {
+  const harness = createHarness();
+  let flushes = 0;
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => {
+      flushes += 1;
+      return true;
+    },
+    authorizeRoots: authorizeKnown(SPACE_A),
+  });
+
+  await harness.execute(`/kb spaces ${SPACE_A}`);
+  await settle();
+  assert.equal(harness.read().durability, 'confirmed', '范围 settle 也必须被 flush 确认');
+  assert.equal(flushes, 1);
+});
+
+test('a subagent fork must not inherit a scope from its parent either', () => {
+  const harness = createHarness({
+    header: { origin: 'subagent', parentSession: 'session-parent' },
+    inheritedEventCount: 4,
+  });
+
+  // The parent's `/kb spaces` run + settle sit inside the inherited prefix.
+  harness.append('command/run', { commandId: 'cmd-parent-1', name: 'kb', args: ` spaces ${SPACE_A}` }, { seq: 0 });
+  harness.append('command/done', { commandId: 'cmd-parent-1', kind: 'success' }, { seq: 1 });
+  harness.append('command/run', { commandId: 'cmd-parent-2', name: 'kb', args: ' on' }, { seq: 2 });
+  harness.append('command/done', { commandId: 'cmd-parent-2', kind: 'success' }, { seq: 3 });
+
+  assert.equal(harness.read().enabled, false, 'a child does not inherit the switch');
+  assert.deepEqual([...harness.read().spaces], [], 'a child does not inherit the scope either');
+});
+
+test('/kb status 报告开关与范围的当前折叠值', async () => {
+  const harness = createHarness();
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => true,
+    authorizeRoots: authorizeKnown(SPACE_A),
+  });
+
+  await harness.execute('/kb on');
+  await harness.execute(`/kb spaces ${SPACE_A}`);
+
+  const definition = harness.commands.get('kb');
+  // A real command invocation carries the Agent that owns the Session, which is what
+  // lets `/kb status` read the same fold `kbStatus` reads.
+  const report = await definition.handler({
+    commandId: 'cmd-status',
+    agent: { id: SESSION_ID, session: harness.session },
+    rawInput: ' status',
+    attachments: Object.freeze([]),
+    signal: new AbortController().signal,
+  });
+  assert.equal(report.kind, 'success');
+  assert.match(report.text, /已开启/u);
+  assert.match(report.text, /1 个空间/u);
+});
+
+/* -------------------------------------------------------------------------- */
+/* upgrade equivalence: a dropped row must cost nothing but the derived value   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * What the kernel does after it refuses a stored row: fold the key from `init` again
+ * over the Session's recorded events (`sessionProjections` decodes a checkpoint through
+ * `stateSchema.parse` and re-folds that key when it throws). Replaying here is the only
+ * way to test the claim "nothing is lost", because the claim *is* about the log.
+ */
+function refoldFromLog(harness) {
+  const projection = createKbProjection();
+  let state = projection.init(harness.session.header, harness.session.inheritedEventCount);
+  for (const event of harness.session.snapshotEvents()) state = projection.apply(state, event);
+  return state;
+}
+
+test('升级等价性①：v1 状态行被丢弃后重放日志，历史 /kb on 仍然读出 enabled:true', async () => {
+  const harness = createHarness();
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => true,
+  });
+  await harness.execute('/kb on');
+  assert.equal(harness.read().enabled, true);
+
+  // The row a v1 Host stored: `enabled` only, and — in the historical bug — `false`
+  // because a successful `/kb index` folded as "off". It must not seed a v3 fold.
+  const v1Row = { enabled: false, pending: {}, rulesVersion: 1, settledSeq: 0, inheritedEventCount: 0 };
+  assert.throws(
+    () => harness.projection.stateSchema.parse(v1Row),
+    (error) => error instanceof KbStateError && error.code === 'kb-state-invalid',
+  );
+
+  // Re-folding the same Session log is the migration: the historical `/kb on` lands,
+  // so an upgraded Session keeps the switch its user actually set.
+  const refolded = refoldFromLog(harness);
+  assert.equal(refolded.enabled, true, '重放必须恢复历史上那次 /kb on');
+  assert.deepEqual([...refolded.spaces], [], 'v1 没有范围字段，重放后就是"未限定"');
+  const handle = { stateOf: () => refolded };
+  assert.equal(readKbEnabled({ session: harness.session, projectionHandle: handle }).enabled, true,
+    '升级后的读面（kbStatus 与工具 gate 同源）读到的仍是 true');
+});
+
+test('升级等价性②：历史 /kb spaces 在丢弃旧行后重放成 selectedRoots=[x]', async () => {
+  const harness = createHarness();
+  await installKbCommand({
+    ctx: harness.ctx,
+    projectionHandle: harness.projectionHandle,
+    flush: async () => true,
+    authorizeRoots: authorizeKnown(SPACE_A),
+  });
+  await harness.execute('/kb on');
+  await harness.execute(`/kb spaces ${SPACE_A}`);
+
+  // A v2 row (enabled + pending, no scope) cannot be reinterpreted either: it would
+  // read as "the user cleared the scope", which is the opposite of what they did.
+  const v2Row = {
+    enabled: true, pending: {}, rulesVersion: 2, settledSeq: 0, inheritedEventCount: 0,
+  };
+  assert.throws(() => harness.projection.stateSchema.parse(v2Row));
+
+  const refolded = refoldFromLog(harness);
+  assert.deepEqual([...refolded.spaces], [SPACE_A], '重放必须恢复历史上那次 /kb spaces');
+  assert.equal(refolded.enabled, true);
+  const handle = { stateOf: () => refolded };
+  assert.deepEqual(
+    [...readKbEnabled({ session: harness.session, projectionHandle: handle }).spaces],
+    [SPACE_A],
+    'kbStatus/工具读到的范围必须与重放结果一致',
+  );
 });

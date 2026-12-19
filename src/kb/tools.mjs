@@ -288,7 +288,10 @@ function rootsHint(describeRoots) {
     const text = candidate.trim();
     if (text && !roots.includes(text)) roots.push(text);
   }
-  return roots.length > 0 ? ` 当前可检索根：${roots.join('；')}。` : '';
+  // "authorized", not "searchable": a Session scope (`/kb spaces`) may narrow what this
+  // call actually searches, and this hint is projected once per registration, so it
+  // cannot know that scope. Claiming "currently searchable" would be a static lie.
+  return roots.length > 0 ? ` 已授权根（本会话可用 /kb spaces 收窄）：${roots.join('；')}。` : '';
 }
 
 /**
@@ -387,6 +390,7 @@ export function createKbToolDefinitions({
     Object.freeze({
       name: 'kb_search',
       description: '在本会话授权范围内的群组空间/云盘群组空间里检索内部资料，命中带 documentId（用 kb_read 读正文）；'
+        + '若本会话用 /kb spaces 限定了检索空间，只在这些空间内检索（rootIds 只能在限定范围内再收窄，不能放宽）；'
         + '结果里的 coverage 描述实际扫描覆盖度，evidenceState 描述摘录新鲜度。'
         + `${hint}`,
       parameters: KB_SEARCH_PARAMETERS,
@@ -409,6 +413,7 @@ export function createKbToolDefinitions({
     Object.freeze({
       name: 'kb_index',
       description: '把本会话已授权根里的资料抓成本地正文索引（显式触发、有上限、可续跑）。'
+        + '若本会话用 /kb spaces 限定了检索空间，只给这些空间建索引；'
         + '当 kb_search 返回的 bodyIndex.ok 为 false（本地索引还没建）或结果被 truncated 时，调用它把正文索引建起来；'
         + '单次最多新增 chunk 个文档（默认 120，上限 500），未跑完时结果里的 continues 为 true，'
         + '按 chunk 再调用几次即可继续推进同一批资料。'

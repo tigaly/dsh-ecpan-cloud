@@ -1047,3 +1047,92 @@ test('kbModelView 投影 kb_index 结果：抓取回执全在，非白名单字�
   assert.equal('providerQuota' in view.totals, false);
   assert.equal(JSON.stringify(view).includes('薪资表'), false);
 });
+
+/* -------------------------------------------------------------------------- */
+/* the session search scope (`/kb spaces …`) — the body half                   */
+/* -------------------------------------------------------------------------- */
+
+const SCOPE_A = `group-disk-${AUTHORIZED}`;
+const SCOPE_B = 'group-disk-517025-dir-b';
+
+test('未显式给 rootIds 时，kb_search 默认只搜会话选中的空间', async () => {
+  const calls = { searchKnowledge: [], readIndex: [] };
+  const kbSearch = createKbSearch({
+    searchKnowledge: async (input) => {
+      calls.searchKnowledge.push(input);
+      return { hits: [metadataHit({ documentId: 'doc-a' })], coverage: { complete: 'unknown', scannedCount: 1 }, roots: [SCOPE_B] };
+    },
+    readIndex: async (input) => {
+      calls.readIndex.push(input);
+      return [];
+    },
+    authorizedGroupIds: () => [AUTHORIZED, '517025'],
+    rootsFor: () => [SCOPE_B],
+    now: () => CLOCK,
+  });
+
+  const result = await kbSearch({ query: '规划' }, { session: { id: 's-1' } });
+  assert.deepEqual(calls.searchKnowledge[0].rootIds, [SCOPE_B], '默认 rootIds 必须是会话选中的空间');
+  assert.deepEqual(calls.searchKnowledge[0].selection, [SCOPE_B]);
+  assert.deepEqual(calls.readIndex[0].rootIds, [SCOPE_B], '本地正文检索同样只能查选中的空间');
+  assert.equal(result.hits.length, 1);
+});
+
+test('显式 rootIds 越出会话范围时拒绝，且不发起任何检索', async () => {
+  const calls = { searchKnowledge: [], readIndex: [] };
+  const kbSearch = createKbSearch({
+    searchKnowledge: async (input) => {
+      calls.searchKnowledge.push(input);
+      return { hits: [], coverage: { complete: 'unknown', scannedCount: 0 }, roots: [] };
+    },
+    readIndex: async (input) => {
+      calls.readIndex.push(input);
+      return [];
+    },
+    authorizedGroupIds: () => [AUTHORIZED, '517025'],
+    rootsFor: () => [SCOPE_B],
+    now: () => CLOCK,
+  });
+
+  await assert.rejects(
+    () => kbSearch({ query: '规划', rootIds: [SCOPE_A] }, { session: { id: 's-1' } }),
+    rejection((error) => {
+      assert.equal(error.code, 'KB_SELECTION_UNAVAILABLE');
+      assert.equal(error.reason, 'requested-roots-outside-selection');
+      return true;
+    }),
+  );
+  assert.deepEqual(calls.searchKnowledge, [], '越权的 rootIds 不得被送去扫描');
+  assert.deepEqual(calls.readIndex, []);
+});
+
+test('kb_index 同样按会话范围收窄，且越权 rootIds 被拒绝', async () => {
+  const runCalls = [];
+  const kbIndex = createKbIndex({
+    runIndex: async (input) => {
+      runCalls.push(input);
+      return {
+        results: [{
+          rootId: SCOPE_B,
+          result: {
+            documents: 1, filesSeen: 1, bytesRead: 10,
+            skipped: { unsupported: 0, tooLarge: 0, unchanged: 0 },
+            truncated: false, stopReason: null, failures: [],
+          },
+        }],
+      };
+    },
+    rootsFor: () => [SCOPE_B],
+    now: () => CLOCK,
+  });
+
+  await kbIndex({}, { session: { id: 's-1' } });
+  assert.deepEqual(runCalls[0].rootIds, [SCOPE_B], '未指定根时默认只给选中的空间建索引');
+  assert.deepEqual(runCalls[0].selection, [SCOPE_B]);
+
+  await assert.rejects(
+    () => kbIndex({ rootIds: [SCOPE_A] }, { session: { id: 's-1' } }),
+    rejection((error) => error.code === 'KB_SELECTION_UNAVAILABLE'),
+  );
+  assert.equal(runCalls.length, 1, '被拒的调用不得触发一次爬取');
+});

@@ -56,6 +56,18 @@ const KB_UPSTREAM_INVALID = 'KB_UPSTREAM_INVALID';
 const KB_READ_EMPTY = 'KB_READ_EMPTY';
 
 /**
+ * The named refusal of a **session scope that cannot be honoured**.
+ *
+ * The `/kb spaces …` selection is a host-side narrowing, not a model argument, so a
+ * call can legitimately arrive with a selection that authorizes nothing (every chosen
+ * space was revoked, or the model asked for a root outside the selection). Answering
+ * that as `NO_EVIDENCE` would say "the corpus has no match", which is false; this code
+ * says "nothing was searched, and here is why". It never widens the search — an empty
+ * intersection must not degrade to "all authorized roots".
+ */
+export const KB_SELECTION_UNAVAILABLE = 'KB_SELECTION_UNAVAILABLE';
+
+/**
  * A `documentId` read was asked for where no resolver exists.
  *
  * `citationId` is the token the *Host* holds; the model only sees a `documentId`
@@ -70,6 +82,7 @@ export const KB_READ_LATEST_UNAVAILABLE = 'KB_READ_LATEST_UNAVAILABLE';
 /** The codes this file raises itself. Passthrough codes are listed below. */
 export const KB_IMPL_ERROR_CODES = Object.freeze([
   KB_NO_EVIDENCE,
+  KB_SELECTION_UNAVAILABLE,
   CITATION_MISSING_PARSER_VERSION,
   KB_INVALID_ARGUMENT,
   KB_SCOPE_UNAVAILABLE,
@@ -137,6 +150,8 @@ const GROUP_SCOPED_KINDS = Object.freeze([
 
 const ERROR_MESSAGES = Object.freeze({
   [KB_NO_EVIDENCE]: '在已授权范围内没有找到可引用的内容（这是"本次未命中"，不是"不存在"）。',
+  [KB_SELECTION_UNAVAILABLE]:
+    '本会话限定的检索空间没有可搜索的内容：选中的空间已撤销或不在授权内，因此本次没有检索任何空间（不会放宽为搜索全部空间）。',
   [CITATION_MISSING_PARSER_VERSION]:
     '引用缺少 revision.parserVersion：解析器版本不明的旧引用一律拒绝（fail-closed）。',
   [KB_INVALID_ARGUMENT]: 'kb 工具参数不合法。',
@@ -361,6 +376,46 @@ function rootIdsOf(value) {
   // An explicitly empty list means "no constraint": the roots a call may reach are
   // decided by the Grant inside the caller, never by this argument.
   return ids.length > 0 ? Object.freeze(ids) : undefined;
+}
+
+/**
+ * The **session scope** the Host resolved for this call, or `undefined` for "no
+ * narrowing".
+ *
+ * The scope is not a tool argument: the model cannot ask for it and cannot widen it.
+ * It comes from the `/kb spaces` fold in the Session log (`./state.mjs`), which is the
+ * only reason this function takes a *context* rather than the model's arguments. A
+ * Host that wires no `rootsFor` keeps the previous behaviour (every authorized root),
+ * which is exactly "no narrowing".
+ */
+function selectionOf(rootsFor, context) {
+  if (typeof rootsFor !== 'function') return undefined;
+  const value = rootsFor(context);
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'selection-not-an-array');
+  const ids = [];
+  for (const entry of value) {
+    const id = textOf(entry);
+    if (id === undefined) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'selection-entry-not-a-root-id');
+    if (!ids.includes(id)) ids.push(id);
+  }
+  return ids.length > 0 ? Object.freeze(ids) : undefined;
+}
+
+/**
+ * The roots one call may actually reach: the model's request intersected with the
+ * session scope.
+ *
+ * The direction is the security property. A model may narrow within the selection but
+ * can never widen past it, and an intersection that becomes empty is returned as an
+ * empty array (the caller refuses) rather than as `undefined`, because `undefined`
+ * means "no constraint" and would silently turn "search these two spaces" into
+ * "search everything authorized".
+ */
+function narrowRoots(requested, selection) {
+  if (selection === undefined) return requested;
+  if (requested === undefined) return selection;
+  return Object.freeze(requested.filter((id) => selection.includes(id)));
 }
 
 function limitOf(value) {
@@ -836,22 +891,40 @@ export function toLosslessJson(value) {
  * @param {() => string[]} options.authorizedGroupIds
  *   the *current* grant whitelist. Read on every call, never cached: revoking a
  *   space must take effect on the next search, not on the next restart.
+ * @param {(context: object) => string[] | undefined} [options.rootsFor]
+ *   the **session scope** (`/kb spaces`) resolved against the Session behind this
+ *   call: the root ids the user limited the knowledge base to, or `undefined` for
+ *   "every authorized root". It is host-side input, never a tool argument.
  * @param {() => number} [options.now]
- * @returns {(args: object) => Promise<object>}
+ * @returns {(args: object, context?: object) => Promise<object>}
  *   Accepts `{ query, rootIds?, limit?, maxDepth?, maxItemsPerRoot?, strictFreshness? }`
  *   — exactly the parameters `./tools.mjs` publishes for `kb_search`.
- * @throws {@link KbToolImplError} `NO_EVIDENCE` when nothing survives filtering.
+ * @throws {@link KbToolImplError} `NO_EVIDENCE` when nothing survives filtering;
+ *   `KB_SELECTION_UNAVAILABLE` when the session scope leaves nothing to search (that
+ *   is *not* a miss and must never read as "the corpus has no answer").
  */
-export function createKbSearch({ searchKnowledge, readIndex, authorizedGroupIds, now = Date.now } = {}) {
+export function createKbSearch({
+  searchKnowledge, readIndex, authorizedGroupIds, rootsFor, now = Date.now,
+} = {}) {
   assertFunction(searchKnowledge, 'searchKnowledge');
   assertFunction(readIndex, 'readIndex');
   assertFunction(authorizedGroupIds, 'authorizedGroupIds');
   assertFunction(now, 'now');
+  if (rootsFor !== undefined && typeof rootsFor !== 'function') {
+    throw new TypeError('createKbSearch rootsFor must be a function when given');
+  }
 
-  return async function kbSearch(args = {}) {
+  return async function kbSearch(args = {}, context = {}) {
     if (!isObjectLike(args)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'arguments-not-an-object');
     const query = queryOf(args.query);
     const rootIds = rootIdsOf(args.rootIds);
+    // Read the scope before the request, like the authorization whitelist below: a
+    // selection that leaves nothing to search must refuse, not return an empty answer.
+    const selection = selectionOf(rootsFor, context);
+    const scopedRoots = narrowRoots(rootIds, selection);
+    if (Array.isArray(scopedRoots) && scopedRoots.length === 0) {
+      throw new KbToolImplError(KB_SELECTION_UNAVAILABLE, 'requested-roots-outside-selection');
+    }
     const limit = limitOf(args.limit);
     const scanControls = scanControlsOf(args);
     const strictFreshness = strictFreshnessOf(args.strictFreshness);
@@ -870,12 +943,23 @@ export function createKbSearch({ searchKnowledge, readIndex, authorizedGroupIds,
     // envelope is still validated first, metadata hits are still admitted first
     // (that is what decides result order and which source labels a duplicate), the
     // scope filter still runs there, and a metadata failure still decides the call.
-    const metadataPass = searchKnowledge({ query, rootIds, limit, ...scanControls });
+    const metadataPass = searchKnowledge({
+      query,
+      rootIds: scopedRoots,
+      ...(selection === undefined ? {} : { selection }),
+      limit,
+      ...scanControls,
+    });
     // Deferred one microtask for two reasons: a synchronous throw from `readIndex`
     // lands in `bodySettled` (it used to land in the `try` around the await), and it
     // keeps the metadata pass first in the event order the tests observe.
     const bodySettled = Promise.resolve()
-      .then(() => readIndex({ rootIds, query, limit }))
+      .then(() => readIndex({
+        rootIds: scopedRoots,
+        ...(selection === undefined ? {} : { selection }),
+        query,
+        limit,
+      }))
       // A local failure for a call that is already failing on the metadata side is
       // *consumed* here: that rejection may be thrown past without ever being
       // awaited, and an unhandled one would crash instead of returning the error
@@ -1122,8 +1206,12 @@ function indexedRootOf(entry) {
  * @param {object} options
  * @param {(input: {rootIds?: string[], chunk: number}) => Promise<object>} options.runIndex
  *   the injected crawl entry point (the Host owns grants, transport and the index).
+ * @param {(context: object) => string[] | undefined} [options.rootsFor]
+ *   the session scope (`/kb spaces`), the same host-side input `kb_search` takes: a
+ *   crawl is bounded by it, so "index these two spaces" cannot quietly become "index
+ *   every authorized space".
  * @param {() => number} [options.now]
- * @returns {(args: object) => Promise<object>}
+ * @returns {(args: object, context?: object) => Promise<object>}
  *   Accepts `{ rootIds?, chunk? }` — exactly the parameters `./tools.mjs` publishes
  *   for `kb_index` — and resolves to
  *   `{ observedAt, chunk, roots, totals, continues }`:
@@ -1133,18 +1221,30 @@ function indexedRootOf(entry) {
  *   - `continues`: `true` when any root reported `truncated` — calling again with a
  *     fresh `chunk` keeps advancing the same corpus.
  */
-export function createKbIndex({ runIndex, now = Date.now } = {}) {
+export function createKbIndex({ runIndex, rootsFor, now = Date.now } = {}) {
   assertFunction(runIndex, 'runIndex');
   assertFunction(now, 'now');
+  if (rootsFor !== undefined && typeof rootsFor !== 'function') {
+    throw new TypeError('createKbIndex rootsFor must be a function when given');
+  }
 
-  return async function kbIndex(args = {}) {
+  return async function kbIndex(args = {}, context = {}) {
     if (!isObjectLike(args)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'arguments-not-an-object');
     const rootIds = rootIdsOf(args.rootIds);
     const chunk = chunkOf(args.chunk);
+    const selection = selectionOf(rootsFor, context);
+    const scopedRoots = narrowRoots(rootIds, selection);
+    if (Array.isArray(scopedRoots) && scopedRoots.length === 0) {
+      throw new KbToolImplError(KB_SELECTION_UNAVAILABLE, 'requested-roots-outside-selection');
+    }
 
     let envelope;
     try {
-      envelope = await runIndex({ rootIds, chunk });
+      envelope = await runIndex({
+        rootIds: scopedRoots,
+        ...(selection === undefined ? {} : { selection }),
+        chunk,
+      });
     } catch (error) {
       // The pipeline's stable code is kept (`KB_INGEST_CRAWLER_UNAVAILABLE`,
       // `KB_INDEX_SERVICE_INVALID_ARGUMENT`, …); its message is not, because a

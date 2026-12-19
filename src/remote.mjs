@@ -57,6 +57,9 @@ const KB_STATUS_UNREADY = Object.freeze({
   durability: 'unconfirmed',
   pending: false,
   roots: 0,
+  selectedRoots: Object.freeze([]),
+  authorizedRoots: Object.freeze([]),
+  unavailableRoots: Object.freeze([]),
   unready: true,
 });
 
@@ -116,26 +119,56 @@ function sessionOf(agent, agentResolver) {
 }
 
 /**
- * How many knowledge roots the Grants currently authorize.
+ * The locally derivable display name of one knowledge root.
  *
- * Best effort by contract: `roots` is decoration on the pill, so an unreadable
- * or half-loaded Grant store degrades to `0` instead of failing a read that the
- * switch itself can still answer. Only enabled Grants carrying `knowledge.read`
- * count, and the same root appearing in two Grants is one root.
+ * `title` is what the picker renders; a missing space name must still produce a
+ * title a person can act on, so the fallback names the *kind* and the id rather than
+ * the empty string (an empty label is indistinguishable from "the picker is broken").
  */
-function countAuthorizedRoots(grants) {
-  try {
-    const listed = typeof grants?.list === 'function' ? grants.list() : grants;
-    if (!Array.isArray(listed)) return 0;
-    const roots = new Set();
-    for (const grant of listed) {
-      if (!isObjectLike(grant) || grant.enabled === false) continue;
-      for (const root of knowledgeRootsFromGrant(grant)) roots.add(root.rootId);
-    }
-    return roots.size;
-  } catch {
-    return 0;
+function rootTitleOf(root, spaceTitles) {
+  const resource = root?.resource ?? {};
+  if (resource.kind === 'group-disk') {
+    const name = typeof spaceTitles?.titleOf === 'function' ? spaceTitles.titleOf(resource.groupId) : undefined;
+    return typeof name === 'string' && name !== '' ? name : `云盘群组空间 ${resource.groupId}`;
   }
+  if (resource.kind === 'drive-root') {
+    return resource.recursive === true ? '个人云盘（递归）' : '个人云盘';
+  }
+  if (resource.kind === 'group-space') return `群文件 ${resource.groupId}`;
+  return root?.rootId ?? '未知知识根';
+}
+
+/**
+ * Every root the knowledge tools may currently search, in picker order.
+ *
+ * The set is the same one the tool bodies fan out over (`knowledgeGrantsOf` in
+ * `index.mjs`): enabled Grants carrying `knowledge.read`, one entry per distinct
+ * `rootId`. Deduplicating here is what keeps the picker's count and `kb_search`'s
+ * reachable roots agreeing — two Grants over one space is one checkbox.
+ */
+function authorizedRootsOf(grants, spaceTitles) {
+  const listed = (() => {
+    try {
+      const value = typeof grants?.list === 'function' ? grants.list() : grants;
+      return Array.isArray(value) ? value : [];
+    } catch {
+      return [];
+    }
+  })();
+  const byRootId = new Map();
+  for (const grant of listed) {
+    if (!isObjectLike(grant) || grant.enabled === false) continue;
+    for (const root of knowledgeRootsFromGrant(grant)) {
+      if (!byRootId.has(root.rootId)) {
+        byRootId.set(root.rootId, Object.freeze({ rootId: root.rootId, title: rootTitleOf(root, spaceTitles) }));
+      }
+    }
+  }
+  return Object.freeze([...byRootId.values()]
+    .sort((left, right) => {
+      const byTitle = left.title.localeCompare(right.title, 'zh-Hans-CN');
+      return byTitle !== 0 ? byTitle : left.rootId.localeCompare(right.rootId, 'en');
+    }));
 }
 
 /**
@@ -151,13 +184,16 @@ function countAuthorizedRoots(grants) {
  * @param {object|(() => object)} [options.projectionHandle] the registered unit,
  *   or a getter for a Host that registers it after this Remote is constructed.
  * @param {{ list?: () => object[] }} [options.grants] the Grant facade
- *   (`service.grants`); its `list()` feeds `roots`.
+ *   (`service.grants`); its `list()` feeds `roots`/`authorizedRoots`.
+ * @param {{ titleOf?: (spaceId: unknown) => string|undefined }} [options.spaceTitles]
+ *   the space-name cache (`./kb/space-titles.mjs`); absent, a `group-disk` root is
+ *   titled `云盘群组空间 <id>` — never left blank.
  * @param {(agentId: string) => object|undefined} [options.agentResolver]
  *   optional id → Agent lookup for an in-process caller.
  * @returns {(agent: object|string) => Readonly<object>} the total read: it never
  *   throws, and answers {@link KB_STATUS_UNREADY} when the switch is unreadable.
  */
-export function createKbStatusReader({ projectionHandle, grants, agentResolver } = {}) {
+export function createKbStatusReader({ projectionHandle, grants, agentResolver, spaceTitles } = {}) {
   return function readKbStatus(agent) {
     const handle = projectionHandleOf(projectionHandle);
     if (handle === undefined) return KB_STATUS_UNREADY;
@@ -171,11 +207,27 @@ export function createKbStatusReader({ projectionHandle, grants, agentResolver }
       // the only honest reading, and it must not become an RPC failure.
       return KB_STATUS_UNREADY;
     }
+    const authorizedRoots = authorizedRootsOf(grants, spaceTitles);
+    const authorizedIds = new Set(authorizedRoots.map((root) => root.rootId));
+    // `selectedRoots` is the user's stored choice, **not** intersected with the live
+    // Grant list: a scope that outlived its Grant is a fact the UI has to be able to
+    // show ("you picked a space that is gone"), and silently dropping it would make
+    // the picker look like it forgot a choice the session log still records.
+    const selectedRoots = Array.isArray(status.spaces) ? Object.freeze([...status.spaces]) : Object.freeze([]);
+    const unavailableRoots = Object.freeze(selectedRoots.filter((rootId) => !authorizedIds.has(rootId)));
     return Object.freeze({
       enabled: status.enabled === true,
       durability: status.durability === 'confirmed' ? 'confirmed' : 'unconfirmed',
       pending: status.pending === true,
-      roots: countAuthorizedRoots(grants),
+      // `roots` keeps its original meaning — a **decoration** count of the authorized
+      // roots — and is derived from the same list as `authorizedRoots`, so the two can
+      // never disagree because of two code paths. If a caller ever sees them diverge
+      // (an older Host computing `roots` differently), `authorizedRoots` is the
+      // authoritative list and `roots` is only a number to render.
+      roots: authorizedRoots.length,
+      selectedRoots,
+      authorizedRoots,
+      unavailableRoots,
     });
   };
 }
@@ -201,11 +253,28 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
       return undefined;
     }
   };
-  const readKbStatus = createKbStatusReader({
+  const readKbStatusNow = createKbStatusReader({
     projectionHandle: kb.projectionHandle,
     grants: service?.grants,
     agentResolver: resolveAgentById,
+    spaceTitles: kb.spaceTitles,
   });
+  /**
+   * The published read, warmed by the name cache.
+   *
+   * `kbStatus` must not fail because a space name could not be fetched, so `ensure()`
+   * is caught here and never re-thrown; the reader then answers with whatever titles it
+   * can derive locally. The wait is bounded inside the cache (`space-titles.mjs`), which
+   * is also what keeps a slow provider from stalling the pill's mount.
+   */
+  const readKbStatus = async (agent) => {
+    try {
+      await kb.spaceTitles?.ensure?.();
+    } catch {
+      // A cache that cannot refresh answers with fallback titles, not an error.
+    }
+    return readKbStatusNow(agent);
+  };
 
   class EcpanCloudController extends TypertRemoteService {
     constructor(host, facade) {

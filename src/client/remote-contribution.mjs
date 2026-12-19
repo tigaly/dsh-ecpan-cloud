@@ -149,11 +149,27 @@ const AGENT_ID = () => z.string().min(1).max(512);
 // `unready` is only present on the degraded reading (no projection handle, no
 // Session, unreadable state). It is not a failure: the pill renders it as
 // "unknown + disabled" instead of inventing a switch position.
+//
+// `selectedRoots` / `authorizedRoots` / `unavailableRoots` are the **scope** half of
+// the same reading (`/kb spaces`). They are declared here and nowhere else because the
+// codec is the wire boundary: a field missing from this object is silently stripped by
+// zod, so omitting them would make the picker render "no roots" while the Host kept
+// answering with a real list. `rootId` is the exact string `kb_search.rootIds` and
+// `/kb spaces` take — never a bare space id.
+const KB_ROOT = () => z.object({
+  rootId: z.string().min(1).max(512),
+  title: z.string().min(1).max(512),
+});
 const KB_STATUS = () => z.object({
   enabled: z.boolean(),
   durability: z.enum(['confirmed', 'unconfirmed']),
   pending: z.boolean(),
   roots: z.number().int().nonnegative(),
+  // 空数组 = 未限定（搜全部已授权根），与 `/kb spaces all` 的语义一致。
+  selectedRoots: z.array(z.string().min(1).max(512)),
+  authorizedRoots: z.array(KB_ROOT()),
+  // 选中但当前已撤销/未授权的根：前端可忽略，但它让"为什么没有结果"有答案。
+  unavailableRoots: z.array(z.string().min(1).max(512)).optional(),
   unready: z.boolean().optional(),
 });
 
@@ -202,7 +218,9 @@ const methods = {
     parameters: [], result: STATUS,
   },
   kbStatus: {
-    description: '读取某会话的知识库开关（/kb）状态：是否开启、持久化是否确认、是否有切换在途，以及已授权知识根数。',
+    description: '读取某会话的知识库开关（/kb）状态与检索范围：是否开启、持久化是否确认、是否有切换在途、'
+      + '当前限定的 knowledge root（selectedRoots，空=未限定）、可选的全部已授权根（authorizedRoots，含展示名），'
+      + '以及选中但已失效的根（unavailableRoots）。',
     parameters: [lookupParameter('agent', 'agentId', 'agent', '目标会话的 Agent 标识（Session id）。', AGENT_ID)],
     result: KB_STATUS,
   },

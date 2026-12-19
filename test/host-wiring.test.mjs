@@ -80,12 +80,12 @@ function createFakeAgentTools() {
  * A Cordis-like context: tool registry, agent registry, Session projection, an
  * event table and a logger, which is exactly the surface the install touches.
  */
-function createFakeHost({ enabled = false, agents = [], lookupOnly = false } = {}) {
+function createFakeHost({ enabled = false, spaces = [], agents = [], lookupOnly = false } = {}) {
   const services = new Map();
   const listeners = new Map();
   const effects = [];
   const logs = [];
-  const state = { enabled: enabled === true };
+  const state = { enabled: enabled === true, spaces: [...spaces] };
   const tools = createFakeToolRegistry();
   /**
    * The command registry double: `/kb` is registered here or nowhere. Before this
@@ -104,7 +104,15 @@ function createFakeHost({ enabled = false, agents = [], lookupOnly = false } = {
     },
   };
   const projection = {
-    stateOf: () => ({ enabled: state.enabled, rulesVersion: 1, settledSeq: 0, pending: {} }),
+    stateOf: () => ({
+      enabled: state.enabled,
+      // The scope travels with the switch (see `kb/state.mjs`): the tool bodies narrow
+      // the search by this array, which is why the double carries it.
+      spaces: [...state.spaces],
+      rulesVersion: 3,
+      settledSeq: 0,
+      pending: {},
+    }),
   };
   const ctx = {
     services,
@@ -706,4 +714,119 @@ test('the address register is bounded: an evicted documentId fails with the same
   const result = await read.execute({ documentId: kept, mode: 'latest' }, execWith(EXEC.agent));
   assert.equal(result.documentId, kept, 'the newest addresses are still resolvable');
   installed.dispose();
+});
+
+/* -------------------------------------------------------------------------- */
+/* the search scope (`/kb spaces …`) — the Host half                           */
+/* -------------------------------------------------------------------------- */
+
+const SPACE_A_ROOT = 'group-disk-750780-dir-root';
+const SPACE_B_ROOT = 'group-disk-517025-dir-b';
+
+/** Two granted cloud-disk spaces, one hit shape, every call recorded. */
+function twoSpaceService() {
+  return createFakeService({
+    grants: [
+      groupDiskGrant(),
+      groupDiskGrant({
+        grantId: 'grant-disk-b',
+        resources: [{ kind: 'group-disk', groupId: '517025', dirId: 'dir-b' }],
+      }),
+    ],
+  });
+}
+
+test('R14: 会话范围只查选中的根，且模型无法用 rootIds 放宽它', async () => {
+  const service = twoSpaceService();
+  const ctx = createFakeHost({ enabled: true, spaces: [SPACE_B_ROOT] });
+  const installed = installKbTools({
+    ctx,
+    service,
+    config: { citationSecret: SECRET },
+    env: {},
+    projectionHandle: ctx.projection,
+  });
+
+  const search = ctx.tools.registered.get('kb_search');
+  await search.execute({ query: '周报' }, execWith(EXEC.agent));
+  // One request, and only for the selected root: the unselected space must not be
+  // asked at all (a scan is a provider call the user's scope did not authorize).
+  assert.deepEqual(service.calls.search.map((entry) => entry.input.rootIds), [[SPACE_B_ROOT]]);
+
+  // The model asking for a root outside the scope narrows to nothing; it must refuse
+  // instead of silently searching that root (which would be a scope bypass).
+  await assert.rejects(
+    () => search.execute({ query: '周报', rootIds: [SPACE_A_ROOT] }, execWith(EXEC.agent)),
+    (error) => {
+      assert.equal(error.code, 'KB_SELECTION_UNAVAILABLE');
+      return true;
+    },
+  );
+
+  // Asking for the selected root itself is allowed and stays within the scope.
+  await search.execute({ query: '周报', rootIds: [SPACE_B_ROOT] }, execWith(EXEC.agent));
+  assert.deepEqual(service.calls.search.at(-1).input.rootIds, [SPACE_B_ROOT]);
+  installed.dispose();
+});
+
+test('R14b: 选中的根全都不在授权内时拒绝，且绝不放宽成"查全部"', async () => {
+  const service = twoSpaceService();
+  const ctx = createFakeHost({ enabled: true, spaces: ['group-disk-999999'] });
+  const installed = installKbTools({
+    ctx,
+    service,
+    config: { citationSecret: SECRET },
+    env: {},
+    projectionHandle: ctx.projection,
+  });
+
+  await assert.rejects(
+    () => ctx.tools.registered.get('kb_search').execute({ query: '周报' }, execWith(EXEC.agent)),
+    (error) => {
+      assert.equal(error.code, 'KB_SELECTION_UNAVAILABLE');
+      // 让模型能解释"为什么没结果"：只报被选中、且当前没被任何 Grant 覆盖的根。
+      assert.deepEqual(error.details?.unavailableRoots, ['group-disk-999999']);
+      return true;
+    },
+  );
+  assert.deepEqual(service.calls.search, [], '不得向任何未选中的空间发请求');
+  installed.dispose();
+});
+
+test('R14c: 未限定（空范围）时保持原行为：所有已授权根都会被查询', async () => {
+  const service = twoSpaceService();
+  const ctx = createFakeHost({ enabled: true, spaces: [] });
+  const installed = installKbTools({
+    ctx,
+    service,
+    config: { citationSecret: SECRET },
+    env: {},
+    projectionHandle: ctx.projection,
+  });
+
+  await ctx.tools.registered.get('kb_search').execute({ query: '周报' }, execWith(EXEC.agent));
+  assert.deepEqual(service.calls.search.map((entry) => entry.input.rootIds).sort(),
+    [[SPACE_A_ROOT], [SPACE_B_ROOT]].sort());
+  installed.dispose();
+});
+
+test('R15: `/kb spaces` 在命令里按真实 Grant 校验；`spaces all` 永远允许', async () => {
+  const dataDir = await tempDir('host-wiring-spaces-');
+  const ctx = createFakeHost({ enabled: true });
+  const installed = await installEcpanCloud(ctx, {
+    config: { dataDir, citationSecret: SECRET },
+    remote: false,
+  });
+
+  const definition = ctx.commands.registered.get('kb');
+  // This Host's Grant store is empty: a root nobody granted must be refused by name.
+  const refused = await definition.handler({ rawInput: 'spaces group-disk-750780-dir-root' });
+  assert.equal(refused.kind, 'error');
+  assert.match(refused.text, /未授权/u);
+
+  // Clearing the scope needs no Grant: it is the absence of a constraint.
+  const cleared = await definition.handler({ rawInput: 'spaces all' });
+  assert.equal(cleared.kind, 'success');
+
+  await installed.close();
 });

@@ -44,6 +44,7 @@ import { CloudConfigStore } from './cloud/config.mjs';
 import { CloudConnection } from './cloud/connection.mjs';
 import { CloudGrantStore } from './cloud/grants.mjs';
 import { knowledgeRootsFromGrant } from './cloud/knowledge.mjs';
+import { createEcpanCloudManagement } from './cloud/management.mjs';
 import { defaultCloudDataDir, legacyCloudDataDir } from './cloud/paths.mjs';
 import { createEcpanCloudService } from './cloud/service.mjs';
 import {
@@ -57,10 +58,12 @@ import { join } from 'node:path';
 import { decodeCitation } from './kb/citation.mjs';
 import { mintKnowledgeCitation, requireCitationSecret } from './kb/mint.mjs';
 import { createKbProjection, installKbCommand, readKbEnabled } from './kb/state.mjs';
+import { createSpaceTitleCache } from './kb/space-titles.mjs';
 import { registerKbOpenRoute } from './kb/open-route.mjs';
 import {
   KbToolImplError,
   KB_READ_LATEST_UNAVAILABLE,
+  KB_SELECTION_UNAVAILABLE,
   createKbIndex,
   createKbRead,
   createKbSearch,
@@ -301,6 +304,46 @@ function knowledgeGrantOf(service, grantId) {
   } catch {
     return null;
   }
+}
+
+/**
+ * The provider whose account can name the spaces a knowledge root points at.
+ *
+ * Names come from the space-list plane, so the lookup needs a provider. The order is
+ * deliberate: the Grant that authorizes a cloud-disk root already names the provider
+ * the search runs under, so it wins; the connected bot is the fallback for a Host
+ * whose picker is being read *before* anything was granted (there is then nothing to
+ * name yet, but a refresh is still harmless and warms the cache for the first pick).
+ *
+ * `undefined` means "no provider to ask" — the caller then skips the lookup instead of
+ * inventing one, because a wrong provider would label spaces with another account's
+ * names.
+ */
+function knowledgeProviderIdOf(service) {
+  try {
+    const listed = typeof service?.grants?.list === 'function' ? service.grants.list() : [];
+    for (const grant of Array.isArray(listed) ? listed : []) {
+      if (!isObjectLike(grant) || grant.enabled !== true) continue;
+      if (typeof grant.providerId !== 'string' || grant.providerId === '') continue;
+      if (knowledgeRootsFromGrant(grant).some((root) => root.resource?.kind === 'group-disk')) {
+        return grant.providerId;
+      }
+    }
+  } catch {
+    // A damaged Grant store is not a provider source; fall through to the connection.
+  }
+  try {
+    const bots = service?.status?.()?.connection?.bots;
+    if (Array.isArray(bots)) {
+      const ready = bots.find((bot) => bot?.ready === true && typeof bot.providerId === 'string' && bot.providerId);
+      if (ready !== undefined) return ready.providerId;
+      const first = bots.find((bot) => typeof bot?.providerId === 'string' && bot.providerId);
+      if (first !== undefined) return first.providerId;
+    }
+  } catch {
+    // No connected bot: nothing to name.
+  }
+  return undefined;
 }
 
 /**
@@ -612,6 +655,38 @@ export function installKbTools({
     return readKbEnabled({ session, projectionHandle });
   }
 
+  /**
+   * The `/kb spaces` scope of one Session, as `tools-impl` takes it.
+   *
+   * `undefined` means "no narrowing" — the documented behaviour for an empty scope.
+   * A projection that cannot be read answers `undefined` too, and that is *not* a
+   * widening in practice: the same unreadable projection already reads as a closed
+   * switch, so the gate refuses the call before this value is ever consulted. What
+   * this function must never do is turn "the scope is unreadable" into a fabricated
+   * selection, because a fabricated scope is a search the user did not ask for.
+   */
+  function selectionOf(session) {
+    if (!isObjectLike(projectionHandle) || typeof projectionHandle.stateOf !== 'function') return undefined;
+    try {
+      const state = readKbEnabled({ session, projectionHandle });
+      const spaces = Array.isArray(state.spaces) ? state.spaces : [];
+      return spaces.length > 0 ? spaces : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The scope of the Session a tool call runs for.
+   *
+   * `createKbSearch`/`createKbIndex` hand over their frozen call context, and the one
+   * field this needs is `session` — the Agent's own Session, never an id the model
+   * supplied.
+   */
+  function selectionForContext(context) {
+    return selectionOf(isObjectLike(context) ? context.session : undefined);
+  }
+
   function callFor(grant, reason) {
     return callContextFor(grant, reason);
   }
@@ -773,9 +848,14 @@ export function installKbTools({
    * counts summed, and `complete` only ever *downgraded* — a failed root or an
    * unknown-completeness space never reads as `true`.
    */
-  async function searchKnowledge({ query, rootIds, maxDepth, maxItemsPerRoot }) {
+  async function searchKnowledge({ query, rootIds, selection, maxDepth, maxItemsPerRoot }) {
     const grants = knowledgeGrantsOf(service);
     const requested = Array.isArray(rootIds) ? new Set(rootIds) : null;
+    // The session scope is a **hard** narrowing that the model cannot widen: it is
+    // applied to the Grant roots before the model's own `rootIds` request is even
+    // looked at, so "search everything" is impossible while a scope is set.
+    const scoped = Array.isArray(selection) && selection.length > 0 ? new Set(selection) : null;
+    const covered = new Set();
     const hits = [];
     const roots = [];
     const failures = [];
@@ -787,7 +867,9 @@ export function installKbTools({
     let firstError;
 
     for (const grant of grants) {
-      const available = knowledgeRootsFromGrant(grant);
+      const available = knowledgeRootsFromGrant(grant)
+        .filter((root) => scoped === null || scoped.has(root.rootId));
+      for (const root of available) covered.add(root.rootId);
       const selected = requested === null
         ? available
         : available.filter((root) => requested.has(root.rootId));
@@ -833,6 +915,20 @@ export function installKbTools({
       }
     }
 
+    // A scope that no enabled Grant covers means **nothing was searched**. Returning an
+    // empty hit list would read as "the corpus has no answer", and falling back to every
+    // authorized root would silently widen a permission the user narrowed on purpose.
+    // Both are wrong, so the call refuses by name.
+    if (scoped !== null && covered.size === 0) {
+      // The details name **only** the roots the user selected and the Grants no longer
+      // cover. That set is derived from the session scope, never from the Grant store,
+      // so the refusal cannot disclose a space the caller was never allowed to know:
+      // every id here was already written into this Session's log by a validated
+      // `/kb spaces`, and the model may legitimately explain "this space is gone".
+      throw new KbToolImplError(KB_SELECTION_UNAVAILABLE, 'selection-not-authorized', {
+        unavailableRoots: Object.freeze([...scoped].filter((rootId) => !covered.has(rootId))),
+      });
+    }
     if (answered === 0 && firstError !== undefined) throw firstError;
     const complete = anyIncomplete ? false : (anyUnknown ? 'unknown' : true);
     return {
@@ -936,20 +1032,30 @@ export function installKbTools({
    * Host may only read a document it has itself handed out, and the index hit carries
    * the address (root, space, folder) the crawl stored it under.
    *
-   * @param {{rootIds?: string[], query: string, limit?: number}} input
+   * @param {{rootIds?: string[], selection?: string[], query: string, limit?: number}} input
    * @returns {Promise<object[]>} local hits, `createKbSearch`'s `readIndex` shape
    */
-  async function readIndex({ rootIds, query, limit = KB_INDEX_DEFAULT_LIMIT } = {}) {
+  async function readIndex({ rootIds, selection, query, limit = KB_INDEX_DEFAULT_LIMIT } = {}) {
     const requested = Array.isArray(rootIds) && rootIds.length > 0
       ? new Set(rootIds.map((rootId) => String(rootId)))
       : null;
+    // The local mirror is narrowed by the same session scope as the metadata pass:
+    // an index row for a space the user unchecked must not resurface as a body hit.
+    const scoped = Array.isArray(selection) && selection.length > 0
+      ? new Set(selection.map((rootId) => String(rootId)))
+      : null;
+    const effective = scoped === null
+      ? requested
+      : requested === null
+        ? scoped
+        : new Set([...requested].filter((rootId) => scoped.has(rootId)));
     const hits = [];
     let answered = 0;
     let firstError = null;
     for (const grant of knowledgeGrantsOf(service)) {
       for (const root of knowledgeRootsFromGrant(grant)) {
         if (root.resource?.kind !== 'group-disk') continue;
-        if (requested !== null && !requested.has(root.rootId)) continue;
+        if (effective !== null && !effective.has(root.rootId)) continue;
         let opened;
         try {
           opened = await indexServiceFor({ grant, root });
@@ -961,7 +1067,7 @@ export function installKbTools({
           const found = await opened.search({
             query,
             limit,
-            ...(requested === null ? {} : { rootIds: [...requested] }),
+            ...(effective === null ? {} : { rootIds: [...effective] }),
           });
           answered += 1;
           for (const hit of found) {
@@ -1058,7 +1164,7 @@ export function installKbTools({
    * `kb_index`, a human running `/kb index`, or an operator's own scheduled warm-up.
    * Nothing here runs at load, on a timer, or on the first miss.
    */
-  async function runIndex({ rootIds, chunk } = {}) {
+  async function runIndex({ rootIds, selection, chunk } = {}) {
     return ingestGrantedRoots({
       ctx,
       service,
@@ -1067,16 +1173,18 @@ export function installKbTools({
       dataDir,
       now,
       ...(Array.isArray(rootIds) ? { rootIds } : {}),
+      ...(Array.isArray(selection) && selection.length > 0 ? { selection } : {}),
       ...(Number.isSafeInteger(chunk) ? { chunk } : {}),
     });
   }
 
-  const indexBody = createKbIndex({ runIndex, now });
+  const indexBody = createKbIndex({ runIndex, rootsFor: selectionForContext, now });
 
   const searchBody = createKbSearch({
     searchKnowledge,
     readIndex,
     authorizedGroupIds: () => authorizedGroupIdsOf(knowledgeGrantsOf(service)),
+    rootsFor: selectionForContext,
     now,
   });
   const readBody = createKbRead({
@@ -1448,10 +1556,17 @@ async function ingestGrantedRoots({
   dataDir = null,
   now = Date.now,
   rootIds,
+  selection,
   chunk,
 } = {}) {
   const requested = Array.isArray(rootIds) && rootIds.length > 0
     ? new Set(rootIds.map((rootId) => String(rootId)))
+    : null;
+  // The crawl obeys the session scope for the same reason search does: a crawl is the
+  // expensive half of the same permission, and indexing a space the user unchecked
+  // would put its text into a local index that search must then keep filtering out.
+  const scoped = Array.isArray(selection) && selection.length > 0
+    ? new Set(selection.map((rootId) => String(rootId)))
     : null;
   const results = [];
   let attempted = 0;
@@ -1460,6 +1575,7 @@ async function ingestGrantedRoots({
     for (const root of knowledgeRootsFromGrant(grant)) {
       if (root.resource?.kind !== 'group-disk') continue;
       if (requested !== null && !requested.has(root.rootId)) continue;
+      if (scoped !== null && !scoped.has(root.rootId)) continue;
       attempted += 1;
       try {
         const result = await ingestKnowledgeRootOnce({
@@ -1808,6 +1924,10 @@ export async function ingestKnowledgeRootOnce({
  * @param {object} [options.env] environment fallback
  * @param {string|null} [options.dataDir] the plugin data directory
  * @param {() => number} [options.now] injected clock
+ * @param {(input: object) => string[]|undefined} [options.selectionFor]
+ *   resolves the Session's `/kb spaces` scope for this invocation. The crawl is an
+ *   explicit, expensive act; when the knowledge base is narrowed to a few spaces,
+ *   `/kb index` must fill *that* scope rather than every authorized root.
  * @returns {(input: {argument?: string}) => Promise<{kind: 'success'|'error', text: string}>}
  */
 export function createKbIndexCommand({
@@ -1817,16 +1937,29 @@ export function createKbIndexCommand({
   env = process.env,
   dataDir = null,
   now = Date.now,
+  selectionFor,
 } = {}) {
   if (!isObjectLike(service)) {
     throw new TypeError('createKbIndexCommand requires the cloud facade');
   }
-  return async function kbIndexCommand({ argument } = {}) {
+  return async function kbIndexCommand({ invocation, argument } = {}) {
     const text = typeof argument === 'string' ? argument.trim() : '';
     // Extra words narrow the crawl to those roots, exactly as `kb_index`'s `rootIds`
     // does; nothing narrows to "all granted roots". A root the Grants do not cover is
     // refused by `ingestGrantedRoots` rather than silently widened.
     const rootIds = text ? text.split(/\s+/u).filter(Boolean) : undefined;
+    let selection;
+    if (typeof selectionFor === 'function') {
+      try {
+        const resolved = selectionFor({ invocation, argument, rootIds });
+        if (Array.isArray(resolved) && resolved.length > 0) selection = resolved.map(String);
+      } catch {
+        // An unreadable scope is not a reason to crawl *more*: the crawl proceeds with
+        // the words the user typed and the Grant as the only bound (the behaviour
+        // before scopes existed), never with an invented one.
+        selection = undefined;
+      }
+    }
     try {
       const outcome = await ingestGrantedRoots({
         ctx,
@@ -1836,6 +1969,7 @@ export function createKbIndexCommand({
         dataDir,
         now,
         ...(rootIds === undefined ? {} : { rootIds }),
+        ...(selection === undefined ? {} : { selection }),
         chunk: KB_INDEX_COMMAND_CHUNK,
       });
       return { kind: 'success', text: formatIndexSummary(outcome.results) };
@@ -1982,6 +2116,20 @@ export async function installEcpanCloud(ctx, options = {}) {
       error?.code ?? 'kb-projection-failed');
   }
 
+  // ---------------------------------------- the picker's space names (R1, read face)
+  // `kbStatus.authorizedRoots[].title` needs the space **name**, which lives on the
+  // space-list plane, not in a Grant. Caching it here (rather than looking it up inside
+  // every status read) is what keeps the pill's read local; `./kb/space-titles.mjs`
+  // owns the bounded-refresh/never-throw rules.
+  const spaceTitles = createSpaceTitleCache({
+    listSpaces: async () => {
+      const providerId = knowledgeProviderIdOf(service);
+      if (providerId === undefined) return [];
+      const management = createEcpanCloudManagement(service);
+      return management.groupDisksList(providerId);
+    },
+  });
+
   // ------------------------------------------------ the `/kb` command (R1)
   // `installKbCommand` had **no production caller** until this line: the projection
   // was registered (so `kbStatus` and the gate read a real fold) but nothing ever
@@ -2007,10 +2155,41 @@ export async function installEcpanCloud(ctx, options = {}) {
         ...(sessionService !== null && typeof sessionService.flush === 'function'
           ? { flush: (session) => sessionService.flush(session) }
           : {}),
+        // `/kb spaces` may only narrow to roots a live Grant actually covers. The
+        // check runs *inside* the command, so a rejected selection settles as an
+        // error and the projection keeps the previous scope — never half-applied.
+        authorizeRoots: async ({ rootIds }) => {
+          const authorized = new Set();
+          for (const grant of knowledgeGrantsOf(service)) {
+            for (const root of knowledgeRootsFromGrant(grant)) authorized.add(root.rootId);
+          }
+          return { rejected: rootIds.filter((rootId) => !authorized.has(rootId)) };
+        },
         // The processor is built by its own exported factory so a test can drive the
         // human surface against a Host that really has a granted space — the shape
         // this wiring had while both defects above were invisible.
-        index: createKbIndexCommand({ ctx, service, config, env, dataDir, now }),
+        index: createKbIndexCommand({
+          ctx,
+          service,
+          config,
+          env,
+          dataDir,
+          now,
+          // The crawl follows the same `/kb spaces` scope as a search: one fold, one
+          // answer. Read through `readKbEnabled` so an unreadable Session degrades to
+          // the pre-scope behaviour instead of an invented selection.
+          selectionFor: ({ invocation }) => {
+            try {
+              const session = invocation?.agent?.session ?? invocation?.session;
+              if (!isObjectLike(session) || !isObjectLike(kbProjection)
+                || typeof kbProjection.stateOf !== 'function') return undefined;
+              const state = readKbEnabled({ session, projectionHandle: kbProjection });
+              return state.spaces.length > 0 ? state.spaces : undefined;
+            } catch {
+              return undefined;
+            }
+          },
+        }),
       });
     } catch (error) {
       logger?.warn?.('[ecpan-cloud] the /kb command could not be registered',
@@ -2024,6 +2203,9 @@ export async function installEcpanCloud(ctx, options = {}) {
       unwatch = connection.watch({
         onReconnect: ({ providerId }) => {
           logger?.info?.(`[ecpan-cloud] the shared connection for ${providerId} was replaced; cached handle dropped`);
+          // Space names are read under the account behind that connection; a replaced
+          // connection may be a different account, so the names must not outlive it.
+          spaceTitles.clear();
         },
       });
     } catch (error) {
@@ -2144,7 +2326,12 @@ export async function installEcpanCloud(ctx, options = {}) {
       // keeps its own unit.
       const kbOptions = isObjectLike(options.kb) ? options.kb : {};
       const controller = await provideEcpanCloudRemote(ctx, service, {
-        kb: { ...kbOptions, projectionHandle: kbOptions.projectionHandle ?? kbProjection ?? undefined },
+        kb: {
+          ...kbOptions,
+          projectionHandle: kbOptions.projectionHandle ?? kbProjection ?? undefined,
+          // The picker's titles: a cache, never a hard dependency (`kb/space-titles.mjs`).
+          spaceTitles: kbOptions.spaceTitles ?? spaceTitles,
+        },
       });
       if (controller) {
         publishedService = controller;

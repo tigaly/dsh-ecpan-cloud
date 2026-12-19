@@ -47,8 +47,8 @@ export const KB_PICKER_READ_BACKOFF_MS = 400;
  * answer legitimately carries `云盘群组空间 <id>`; these retries turn that into the
  * real name a moment later instead of leaving placeholders on screen.
  */
-export const KB_PICKER_NAME_RETRIES = 2;
-export const KB_PICKER_NAME_RETRY_MS = 700;
+export const KB_PICKER_NAME_RETRIES = 5;
+export const KB_PICKER_NAME_RETRY_MS = 550;
 export const KB_TOOLVIEW_SLOT = 'tool.call.toolview';
 
 /** A rendered tool result is JSON; a body is at most ~40KB, so this is generous. */

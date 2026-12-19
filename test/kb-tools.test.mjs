@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { KB_PROMPT_SECTION, createKbSectionText } from '../src/kb/prompt.mjs';
+import { KB_PROMPT_SECTION, KB_USAGE_LINES, createKbSectionText } from '../src/kb/prompt.mjs';
 import { toLosslessJson } from '../src/kb/tools-impl.mjs';
 import {
   KB_DISABLED,
@@ -295,4 +295,14 @@ test('toLosslessJson：上游畸形字段不得让整个工具结果无法 JSON 
   assert.deepEqual(out.roots, [null, "root-a"], "undefined array slots keep their index");
   assert.equal(out.neg, 0, "-0 must not survive as -0");
   assert.equal(out.big, "10");
+});
+
+test('提示词必须劝退递归扫盘，并说明 live 默认只等约 2 秒', () => {
+  // 真机实测：一轮 22.5 分钟里 pwsh 占了 282 秒，其中单次 `Get-ChildItem D:\pi -Recurse`
+  // 就 119.8 秒；kb_search 10 次共 302 秒。前者靠提示词约束，后者已由预算兜住。
+  const text = KB_USAGE_LINES.join('\n');
+  assert.match(text, /不要为了找文档去递归扫描磁盘/u, '必须明确禁止为找文档而递归扫盘');
+  assert.match(text, /Get-ChildItem -Recurse/u, '要点名那个实际踩过的命令');
+  assert.match(text, /live:true/u, '要让模型知道需要实时语料时才传 live:true');
+  assert.match(text, /coverage\.live/u, '要说明 live:false 的含义（只用了本地索引）');
 });

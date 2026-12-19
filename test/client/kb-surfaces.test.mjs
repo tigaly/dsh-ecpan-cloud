@@ -748,3 +748,27 @@ test('接线：Gateway 应答信封 { ok, value } 解包后读成“开”，按
   assert.deepEqual(ctx.warnings, []);
   await picker.unmount();
 });
+
+test('首次读数 unready（Remote 尚未挂载）之后会自动重读，控件不会永久禁用', async () => {
+  // 真实事故：registerKbSurfaces 在 ctx.remote.$mount() 之前执行，控件的读取 effect
+  // 若只依赖 sessionId，就会在 Remote 还没挂载时读到 undefined → 记成 unready →
+  // 再也不重试 → 控件永久 disabled（用户看到的就是"点了没反应"，且 Host 侧一次都没
+  // 被调用过）。这条钉住：第一次 unready，第二次真读数，控件必须变成可用。
+  const ROW = { enabled: true, durability: 'confirmed', pending: false, roots: 1, selectedRoots: [], authorizedRoots: ROOTS };
+  let call = 0;
+  const { remote } = pickerRemote({
+    kbStatus: async () => {
+      call += 1;
+      return call === 1 ? { unready: true } : ROW;
+    },
+  });
+  const ctx = clientContext(remote);
+  await apply(ctx);
+  const { tree, find } = await mountPicker(ctx);
+  const settleLater = () => new Promise((resolve) => setTimeout(resolve, 700));
+  await TestRenderer.act(async () => { await settleLater(); });
+  const triggers = walk(tree()).filter((node) => typeof node.props?.['data-kb-scope'] !== 'undefined' || node.props?.['data-kb-toggle'] !== undefined);
+  const trigger = find('data-kb-status', 'on')[0] ?? triggers[0];
+  assert.ok(call >= 2, `必须重读（实际 ${call} 次）`);
+  assert.ok(find('data-kb-status', 'on').length > 0, '重读成功后状态必须是 on');
+});

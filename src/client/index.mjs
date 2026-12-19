@@ -28,6 +28,18 @@ export const BUNDLE = '@tigaly/dsh-ecpan-cloud';
  *   generic row; a typo renders nothing at all.
  */
 export const KB_TOGGLE_SLOT = 'conversation.input.left';
+
+/**
+ * How many times one mount re-reads the switch, and the backoff between tries.
+ *
+ * The Remote namespace is created by `ctx.remote.$mount()`, which this module runs
+ * *after* registering the surfaces, so the first read can race it. Retrying a few
+ * times turns a lost race into a slightly later reading instead of a control that is
+ * disabled for the rest of the session. Bounded so a genuinely absent Remote cannot
+ * leave a timer running for ever.
+ */
+export const KB_PICKER_READ_ATTEMPTS = 6;
+export const KB_PICKER_READ_BACKOFF_MS = 400;
 export const KB_TOOLVIEW_SLOT = 'tool.call.toolview';
 
 /** A rendered tool result is JSON; a body is at most ~40KB, so this is generous. */
@@ -451,19 +463,49 @@ export function registerKbSurfaces(ctx, {
     const refresh = React.useCallback(async () => {
       if (sessionId === undefined || typeof readKbStatus !== 'function') {
         setObserved({ unready: true });
-        return;
+        return { unready: true };
       }
       const mine = ++ticket.current;
       try {
         const row = await readKbStatus(sessionId);
-        if (alive.current && mine === ticket.current) setObserved(isObjectLike(row) ? row : { unready: true });
+        const next = isObjectLike(row) ? row : { unready: true };
+        if (alive.current && mine === ticket.current) setObserved(next);
+        return next;
       } catch {
         // An unreadable switch is an unknown switch — never a fabricated "off".
         if (alive.current && mine === ticket.current) setObserved({ unready: true });
+        return { unready: true };
       }
     }, [sessionId]);
 
-    React.useEffect(() => { void refresh(); }, [refresh]);
+    // The first read can legitimately arrive **before** the Remote namespace exists:
+    // `registerKbSurfaces` runs ahead of `ctx.remote.$mount()` in this file, so a
+    // picker that mounts early reads `undefined`, records `unready`, and — because the
+    // effect only depends on `refresh` — would stay disabled for ever. That is exactly
+    // the reported "clicking the control does nothing": the control was disabled, and
+    // `kbStatus` was never even called (the Host probe file stayed empty).
+    //
+    // So an `unready` reading retries a bounded number of times with a short backoff,
+    // and stops as soon as a real reading arrives. Bounded on purpose: a Remote that
+    // never mounts must not turn into a permanent timer.
+    React.useEffect(() => {
+      let cancelled = false;
+      let attempts = 0;
+      const timers = [];
+      const attempt = async () => {
+        attempts += 1;
+        const row = await refresh().catch(() => undefined);
+        if (cancelled) return;
+        if (isObjectLike(row) && row.unready !== true) return;
+        if (attempts >= KB_PICKER_READ_ATTEMPTS) return;
+        timers.push(setTimeout(() => { void attempt(); }, KB_PICKER_READ_BACKOFF_MS * attempts));
+      };
+      void attempt();
+      return () => {
+        cancelled = true;
+        for (const timer of timers) clearTimeout(timer);
+      };
+    }, [refresh]);
 
     // A change made elsewhere (a typed `/kb on`, another window) is not pushed to
     // this Client, so the reading is refreshed whenever the window regains focus.

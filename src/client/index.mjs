@@ -329,19 +329,20 @@ function commandFailureText(code, locale) {
  * copied rather than shared, and `test/client/kb-switch-style.test.mjs` is the
  * contract that pins every one of them. Text carries no `font-weight` anywhere.
  *
- * The tokens the gate treats as newer than the declared floor are written with a
- * fallback (`var(--x, <today's value>)`): a Host that does not define them drops
- * the whole declaration otherwise — a transparent track, no focus ring. On every
- * Host this package supports the token itself is defined, so the fallback is never
- * taken and the switch computes exactly what the Host's own Switch computes.
+ * The tokens are written **bare**, exactly as the Host's own Switch writes them. The
+ * floor Host (`engines.dsh: ^0.3.0-rc.2`) defines every one of them — `border-l3`,
+ * `switch-thumb`, `label-primary-foreground`, `focus-ring-*`, `state-business-primary`
+ * — and `scripts/check.mjs` fails the build on a `var(--…)` the rc.2 theme does not
+ * define, so a `var(--x, <fallback>)` could only ever make this sheet differ from the
+ * original without ever being taken.
  */
 const PICKER_STYLES = `
 .ecpan-kb{display:inline-flex;align-items:center;min-width:0;font:inherit}
 .ecpan-kb *{box-sizing:border-box}
-.ecpan-kb__trigger{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:220px;height:28px;padding:0 4px 0 8px;border:none;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:20px;cursor:pointer}
+.ecpan-kb__trigger{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:220px;height:28px;padding:0 4px 0 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:20px;cursor:pointer}
 .ecpan-kb__trigger:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
 .ecpan-kb__trigger:disabled{cursor:default;opacity:.6}
-.ecpan-kb__trigger:focus-visible,.ecpan-kb__row:focus-visible,.ecpan-kb__action:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,var(--dsw-alias-label-primary)));outline-offset:2px}
+.ecpan-kb__trigger:focus-visible,.ecpan-kb__row:focus-visible,.ecpan-kb__action:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 .ecpan-kb__icon{display:inline-flex;flex:0 0 auto}
 .ecpan-kb__icon svg{width:16px;height:16px}
 .ecpan-kb__label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -350,10 +351,10 @@ const PICKER_STYLES = `
 .ecpan-kb__popover{position:fixed;z-index:1100;display:grid;gap:8px;min-width:260px;max-width:min(360px,calc(100vw - 16px));padding:10px;border:1px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 8px 24px color-mix(in srgb,var(--dsw-alias-label-primary) 18%,transparent);color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5}
 .ecpan-kb__head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}
 .ecpan-kb__head-label{min-width:0}
-.ecpan-kb__switch{box-sizing:border-box;position:relative;flex:0 0 auto;width:36px;height:20px;margin:0;padding:2px;border:0;border-radius:999px;corner-shape:round;background:var(--dsw-alias-border-l3, var(--dsw-alias-border-l2));color:inherit;cursor:pointer}
+.ecpan-kb__switch{box-sizing:border-box;position:relative;flex:0 0 auto;width:36px;height:20px;margin:0;padding:2px;border:0;border-radius:999px;corner-shape:round;background:var(--dsw-alias-border-l3);color:inherit;cursor:pointer}
 .ecpan-kb__switch[aria-checked=true]{background:var(--dsw-alias-brand-primary)}
 .ecpan-kb__switch:disabled{cursor:default;opacity:.5}
-.ecpan-kb__switch:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,var(--dsw-alias-label-primary)));outline-offset:2px}
+.ecpan-kb__switch:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 .ecpan-kb__thumb{display:block;width:16px;height:16px;border-radius:50%;corner-shape:round;background:var(--dsw-alias-label-primary-foreground);transition:transform .12s ease}
 .ecpan-kb__switch[aria-checked=false] .ecpan-kb__thumb,.ecpan-kb__switch[aria-checked=mixed] .ecpan-kb__thumb{background:var(--dsw-alias-switch-thumb)}
 .ecpan-kb__switch[aria-checked=true] .ecpan-kb__thumb{transform:translateX(16px)}

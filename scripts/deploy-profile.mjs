@@ -97,6 +97,31 @@ function reportDrift(drift) {
     .join('\n');
 }
 
+/** Lines added or removed between two texts, as a multiset difference (order-insensitive). */
+function changedLines(before, after) {
+  const counts = new Map();
+  for (const line of before.split(/\r?\n/u)) counts.set(line, (counts.get(line) ?? 0) + 1);
+  const added = [];
+  for (const line of after.split(/\r?\n/u)) {
+    const seen = counts.get(line) ?? 0;
+    if (seen === 0) added.push(line);
+    else counts.set(line, seen - 1);
+  }
+  const removed = [];
+  for (const [line, seen] of counts) {
+    for (let i = 0; i < seen; i += 1) removed.push(line);
+  }
+  return { added, removed };
+}
+
+/** Changed lines that do not mention `marker` — i.e. a rewrite outside the named entry. */
+function changedLinesOutside(before, after, marker) {
+  const { added, removed } = changedLines(before, after);
+  return [...added, ...removed]
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !line.includes(marker));
+}
+
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const { name, version } = manifest;
 const tarball = `${name.replace('@', '').replace('/', '-')}-${version}.tgz`;
@@ -186,12 +211,33 @@ if (!dryRun && existsSync(lockPath)) {
       );
     }
     process.stdout.write(`${lockSpecifier ?? '(absent)'} -> ${wanted} (--refresh-lock)\n`);
+    // pnpm's refresh is not surgical. A byte-faithful rehearsal of this very profile
+    // re-serialised 38 lines and moved every `file:` dependency's recorded path from
+    // `file:../../../pi/…` to `file:D:/pi/…` (versions and integrities unchanged). The
+    // manifest-level pre-flight above cannot see inside `packages:`/`snapshots:`, so the
+    // refresh is judged by its own diff: back the lockfile up, refresh, and restore the
+    // backup if anything outside this package's entry moved. Nothing has been installed
+    // yet at this point, so restoring is safe.
+    const lockBefore = readFileSync(lockPath, 'utf8');
+    const backupPath = `${lockPath}.bak-${Date.now()}-preprefresh`;
+    copyFileSync(lockPath, backupPath);
     run('pnpm', ['install', '--lockfile-only', '--reporter=append-only'], profile);
-    const refreshed = lockedSpecifiers(readFileSync(lockPath, 'utf8')).get(name);
+    const lockAfter = readFileSync(lockPath, 'utf8');
+    const foreign = changedLinesOutside(lockBefore, lockAfter, 'dsh-ecpan-cloud');
+    if (foreign.length > 0) {
+      copyFileSync(backupPath, lockPath);
+      throw new Error(
+        `refusing to install: 'pnpm install --lockfile-only' also rewrote ${foreign.length} line(s) `
+        + `outside this package's entry, so ${lockPath} was restored from ${backupPath}:\n`
+        + `${foreign.slice(0, 10).join('\n')}\n`
+        + `Refresh the lockfile by hand and diff it before deploying. Nothing was installed.`,
+      );
+    }
+    const refreshed = lockedSpecifiers(lockAfter).get(name);
     if (refreshed !== wanted) {
       throw new Error(`the lockfile still names ${refreshed ?? '(absent)'} after --lockfile-only; refusing to install`);
     }
-    process.stdout.write('lockfile now names the tarball this deploy just packed\n');
+    process.stdout.write('lockfile now names the tarball this deploy just packed, and nothing else moved\n');
   } else {
     process.stdout.write('lockfile already names this tarball\n');
   }

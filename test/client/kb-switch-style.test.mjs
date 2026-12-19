@@ -43,8 +43,14 @@ function pickerStyles(source) {
   return match[1];
 }
 
-/** 把一段 CSS 切成 { selector, body }；`@media` 这类块保留为一条，body 里含内层规则。 */
-function rulesOf(css) {
+/**
+ * 把一段 CSS 切成 `{ selector, body, scope }`。`@media` 这类块本身保留一条，并且**递归**
+ * 把内层规则也展平出来，`scope` 记下所在的 at-rule 前导。
+ *
+ * 为什么必须递归：把 `font-weight:700` 或字面色值塞进 `@media` 里，如果只解析顶层，
+ * "不得加粗 / 不得字面色值" 这两组断言就会静默漏检——这是我在 #44 里自己点出来的盲点。
+ */
+function rulesOf(css, scope = null) {
   const rules = [];
   let index = 0;
   while (index < css.length) {
@@ -59,7 +65,11 @@ function rulesOf(css) {
       else if (char === '}') depth -= 1;
       cursor += 1;
     }
-    rules.push({ selector, body: css.slice(open + 1, cursor - 1) });
+    const body = css.slice(open + 1, cursor - 1);
+    rules.push({ selector, body, scope });
+    if (selector.startsWith('@')) {
+      rules.push(...rulesOf(body, scope === null ? selector : `${scope} ${selector}`));
+    }
     index = cursor;
   }
   return rules;
@@ -82,11 +92,13 @@ const STYLES = pickerStyles(INDEX);
 const RULES = rulesOf(STYLES).filter((rule) => !rule.selector.startsWith('@'));
 
 function rule(selector) {
-  for (const candidate of RULES) {
-    const selectors = candidate.selector.split(',').map((part) => part.trim());
-    if (selectors.includes(selector)) return candidate;
-  }
-  return undefined;
+  const matches = matchingRules(selector);
+  return matches.find((candidate) => candidate.scope === null) ?? matches[0];
+}
+
+/** 所有命中该选择器的规则（含 `@media` 内层），用于检查"有没有第二条"。 */
+function matchingRules(selector) {
+  return RULES.filter((candidate) => candidate.selector.split(',').map((part) => part.trim()).includes(selector));
 }
 
 function decls(selector) {
@@ -218,12 +230,49 @@ test('开关相关规则只允许用 DSH token，不得出现字面色值', () =
     || candidate.selector.includes('ecpan-kb__thumb'));
   assert.ok(switchRules.length >= 4, '开关规则数量异常');
   for (const candidate of switchRules) {
-    assert.doesNotMatch(candidate.body, /#[0-9a-f]{3,8}\b/iu, `${candidate.selector} 出现字面色值`);
-    assert.doesNotMatch(candidate.body, /\b(?:rgba?|hsla?)\(/iu, `${candidate.selector} 出现字面色值`);
+    for (const literal of [/#[0-9a-f]{3,8}\b/iu, /\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\s*\(/iu]) {
+      assert.doesNotMatch(candidate.body, literal, `${candidate.selector} 出现字面色值`);
+    }
     for (const match of candidate.body.matchAll(/var\(\s*(--[a-z0-9-]+)/gu)) {
       assert.match(match[1], /^--dsw-/u, `${candidate.selector} 使用了非 DSH token：${match[1]}`);
     }
   }
+});
+
+test('hover：只允许一条规则、走宿主的半透明叠色、且必须包在 (hover:hover) 守卫里', () => {
+  // 原生三处 chip 的 hover 都是 `@media (hover:hover){…:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}}`。
+  // 两个真实踩过的坑：①`--dsw-alias-bg-layer-2` 在浅色主题下与底色同为白（neutral-bluish-00），
+  // hover 前后像素完全相同；②没有 media 守卫时，触摸设备点按后会留下一个"看着像被选中"的底色，
+  // 而分组规则与被它替换掉的旧规则同特异性，谁生效只能靠书写顺序——所以重复规则必须为 0。
+  for (const selector of [
+    '.ecpan-kb__trigger:hover:not(:disabled)',
+    '.ecpan-kb__row:hover:not(:disabled)',
+    '.ecpan-kb__action:hover:not(:disabled)',
+  ]) {
+    const matches = matchingRules(selector);
+    assert.equal(matches.length, 1, `${selector} 只允许有一条规则，实际 ${matches.length} 条（重复规则让谁生效取决于顺序）`);
+    const [hover] = matches;
+    assert.ok(hover.scope?.includes('hover:hover'),
+      `${selector} 必须包在 @media (hover:hover) 里，否则触摸设备点按后会残留 hover 底色；实际 ${hover.scope ?? '无守卫'}`);
+    const background = declarations(hover.body).get('background');
+    assert.ok(background, `${selector} 必须声明 hover 底色`);
+    assert.equal(primaryToken(background), '--dsw-alias-interactive-bg-hover',
+      `${selector} 的 hover 底色必须是主题的半透明叠色，实际 ${background}`);
+  }
+});
+
+test('解析器自检：@media 内层规则会被展平（否则把加粗/字面色值藏进媒体查询就能绕过断言）', () => {
+  const flat = rulesOf('@media (hover:hover){.probe{font-weight:700;background:#fff}}');
+  const inner = flat.filter((candidate) => candidate.selector === '.probe');
+  assert.equal(inner.length, 1, '@media 里的规则必须被展平出来');
+  assert.equal(inner[0].scope, '@media (hover:hover)', '展平后必须记住它所在的 at-rule');
+  assert.match(inner[0].body, /font-weight:700/u);
+  // 反过来也验一次：真正写在 @media 里的东西，字体断言能看见。
+  const bold = flat.filter((candidate) => {
+    const raw = declarations(candidate.body).get('font-weight');
+    return typeof raw === 'string' && /^\d+$/u.test(raw) && Number(raw) > 400;
+  });
+  assert.equal(bold.length, 1, '媒体查询里的 font-weight 必须能被字体断言抓到');
 });
 
 /* ---- 字体 ---------------------------------------------------------------- */

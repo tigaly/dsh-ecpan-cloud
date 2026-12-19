@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -10,7 +10,6 @@ await mkdir(dirname(outfile), { recursive: true });
 
 const result = await build({
   entryPoints: [resolve(root, 'src/client/index.mjs')],
-  outfile,
   bundle: true,
   format: 'cjs',
   platform: 'browser',
@@ -26,4 +25,10 @@ const result = await build({
 
 if (result.outputFiles?.length !== 1) throw new Error('Client build did not produce exactly one artifact.');
 const artifact = `window.__ModuleLoader__.load({id:${JSON.stringify(manifest.name)},factory:function(require){var module={exports:{}};var exports=module.exports;\n${result.outputFiles[0].text}\nreturn module.exports;}});\n`;
-await writeFile(outfile, artifact, 'utf8');
+
+// Write beside the target and rename into place: the deploy packages exactly this file and
+// `scripts/check.mjs` reads it, so a reader in this shared tree must never see it truncated.
+const temporary = `${outfile}.tmp-${process.pid}`;
+await writeFile(temporary, artifact, 'utf8');
+await rename(temporary, outfile);
+process.stdout.write(`  ${outfile}\n`);

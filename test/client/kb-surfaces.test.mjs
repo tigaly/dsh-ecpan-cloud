@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import React from 'react';
 import TestRenderer from 'react-test-renderer';
 
@@ -771,4 +772,17 @@ test('首次读数 unready（Remote 尚未挂载）之后会自动重读，控�
   const trigger = find('data-kb-status', 'on')[0] ?? triggers[0];
   assert.ok(call >= 2, `必须重读（实际 ${call} 次）`);
   assert.ok(find('data-kb-status', 'on').length > 0, '重读成功后状态必须是 on');
+});
+
+test('弹层底色必须是表面色而不是遮罩色（bg-overlay 是半透明 scrim，浅色深色都会不对）', () => {
+  // 用户实测反馈：弹层底色与 DSH 浅色/深色都不匹配。原因是面板用了 `--dsw-alias-bg-overlay`
+  // ——那是模态遮罩的半透明色，不是浮层表面色。面板必须用不透明的表面 token，行悬停才
+  // 有可见的层级差。这条钉住它，避免再次回退。
+  const styles = readFileSync(new URL('../../src/client/index.mjs', import.meta.url), 'utf8');
+  const popover = styles.match(/\.ecpan-kb__popover\{[^}]*\}/u)?.[0] ?? '';
+  assert.ok(popover !== '', 'popover rule must exist');
+  assert.ok(!/background:\s*var\(--dsw-alias-bg-overlay\)/u.test(popover),
+    `the popover must not use the scrim token as its surface: ${popover}`);
+  assert.match(popover, /background:\s*var\(--dsw-alias-bg-layer-1\)/u,
+    'the popover surface must be an opaque layer token');
 });

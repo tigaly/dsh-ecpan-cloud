@@ -8,10 +8,17 @@
  * `pnpm install` 之后 `dsh-whale-pod` 的 `zod` 仍在（历史上被 pnpm 剪过一次）。
  *
  * 用法：
- *   node scripts/deploy-profile.mjs            # 完整执行
- *   node scripts/deploy-profile.mjs --dry-run  # 只打印将要做什么
+ *   node scripts/deploy-profile.mjs                 # 完整执行（lock 过期就拒绝，不动 profile）
+ *   node scripts/deploy-profile.mjs --dry-run       # 只打印将要做什么
+ *   node scripts/deploy-profile.mjs --check-lock    # 只读：只比对 profile 声明与 pnpm-lock 是否一致
+ *   node scripts/deploy-profile.mjs --refresh-lock  # 明确授权刷新本包那一条 lock 记录后再装
  *
  * 它**不**重启 Host、**不**改 profile 的 cordis.patch.yml（那是部署配置，属于运维决定）。
+ *
+ * 关于 lockfile：`file:` 依赖的身份就是 manifest 里那条路径，lock 会逐字重复它。打包换了
+ * tarball 但 lock 还指着上一个，就会出现「装进去的是新的、lock 记的是旧的」——`--frozen-lockfile`
+ * 直接拒绝，非 frozen 的 install 顺手重写 lock。所以第 4 步只针对**本包**这一条做刷新
+ * （`pnpm install --lockfile-only`），任何其他依赖的不一致仍然拒绝安装、交给人决定。
  */
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
@@ -21,6 +28,10 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const profile = process.env.DSH_PROFILE_DIR ?? 'D:\\DSH_HOME\\profiles\\desktop';
 const dryRun = process.argv.includes('--dry-run');
+// 只读模式：不构建、不打包、不安装，只回答"profile 声明的依赖与 lock 是否一致"。
+const checkLockOnly = process.argv.includes('--check-lock');
+// 明确授权：允许用 `pnpm install --lockfile-only` 把本包这一条 lock 记录刷新到新 tarball。
+const refreshLock = process.argv.includes('--refresh-lock');
 
 function step(title, detail) {
   process.stdout.write(`\n== ${title} ==\n${detail ? `${detail}\n` : ''}`);
@@ -34,34 +45,89 @@ function run(command, args, cwd) {
   return execFileSync(command, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
 }
 
+/**
+ * The `.` importer's dependency specifiers from a pnpm lockfile, as a Map.
+ *
+ * Why read the *specifier* and not the resolution: a `file:` dependency's identity is
+ * the path in the manifest, and the lock repeats it verbatim. Comparing the two strings
+ * answers one exact question — "would a frozen install consider this tree up to date?" —
+ * without re-implementing pnpm's resolver. A resolved `version:` alone cannot answer it:
+ * on 2026-12-19 the profile pointed at `…0.7.12.tgz` while the lock still said
+ * `…0.7.8.tgz`, so `--frozen-lockfile` failed and the installed tree (0.7.12) disagreed
+ * with the lock. The old pre-flight could not see it, because it skipped `file:` specs
+ * and skipped this package by name.
+ */
+function lockedSpecifiers(lockText) {
+  const lines = lockText.split(/\r?\n/u);
+  const start = lines.findIndex((line) => /^importers:\s*$/u.test(line));
+  if (start < 0) return new Map();
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^[A-Za-z][\w-]*:/u.test(lines[i])) { end = i; break; }
+  }
+  const found = new Map();
+  let name;
+  for (let i = start + 1; i < end; i += 1) {
+    const entry = lines[i].match(/^ {6}'?([^':' ]+)'?:\s*$/u);
+    if (entry) { name = entry[1]; continue; }
+    const specifier = lines[i].match(/^\s+specifier:\s*(.+?)\s*$/u);
+    if (specifier && name !== undefined) {
+      found.set(name, specifier[1]);
+      name = undefined;
+    }
+  }
+  return found;
+}
+
+/** Every declared dependency whose lockfile specifier differs from the manifest's. */
+function specifierDrift(manifest, lockText) {
+  const locked = lockedSpecifiers(lockText);
+  const drift = [];
+  for (const [dep, spec] of Object.entries(manifest.dependencies ?? {})) {
+    if (typeof spec !== 'string') continue;
+    const actual = locked.get(dep);
+    if (actual !== spec) drift.push({ dep, declared: spec, locked: actual ?? '(absent from lock)' });
+  }
+  return drift;
+}
+
+function reportDrift(drift) {
+  return drift
+    .map((row) => `  ${row.dep}\n    manifest: ${row.declared}\n    lock    : ${row.locked}`)
+    .join('\n');
+}
+
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const { name, version } = manifest;
 const tarball = `${name.replace('@', '').replace('/', '-')}-${version}.tgz`;
-
-step('1/5 build', `${name}@${version}`);
-run('npm', ['run', 'build'], root);
-
-step('2/5 pack', tarball);
-run('npm', ['pack', '--ignore-scripts', '--pack-destination', root], root);
-if (!dryRun && !existsSync(join(root, tarball))) throw new Error(`pack produced no ${tarball}`);
-
-step('3/5 profile dependency', join(profile, 'package.json'));
+const lockPath = join(profile, 'pnpm-lock.yaml');
 const profileManifestPath = join(profile, 'package.json');
 const profileManifest = JSON.parse(readFileSync(profileManifestPath, 'utf8'));
 const wanted = `file:${join(root, tarball).replaceAll('\\', '/')}`;
-const previous = profileManifest.dependencies?.[name];
-if (previous === wanted) {
-  process.stdout.write(`already points at ${wanted}\n`);
-} else {
-  process.stdout.write(`${previous ?? '(absent)'} -> ${wanted}\n`);
-  if (!dryRun) {
-    copyFileSync(profileManifestPath, `${profileManifestPath}.bak-${Date.now()}-predeploy`);
-    profileManifest.dependencies = { ...(profileManifest.dependencies ?? {}), [name]: wanted };
-    writeFileSync(profileManifestPath, `${JSON.stringify(profileManifest, null, 2)}\n`);
+
+if (checkLockOnly) {
+  // 只读：回答"manifest 与 lock 是否一致"，不构建、不打包、不安装、不写文件。
+  step('check-lock (read only)', profile);
+  if (!existsSync(lockPath)) throw new Error(`no lockfile at ${lockPath}`);
+  const drift = specifierDrift(profileManifest, readFileSync(lockPath, 'utf8'));
+  if (drift.length === 0) {
+    process.stdout.write(`consistent: ${Object.keys(profileManifest.dependencies ?? {}).length} declared dependencies all match the lockfile\n`);
+    process.exit(0);
   }
+  process.stdout.write(`INCONSISTENT (${drift.length}):\n${reportDrift(drift)}\n\n`);
+  process.stdout.write(`remedy: ${name} alone -> this script refreshes it with 'pnpm install --lockfile-only';\n`
+    + 'anything else -> reconcile the profile on purpose, then deploy.\n');
+  process.exit(1);
 }
 
-step('4/5 pnpm install', profile);
+step('1/6 build', `${name}@${version}`);
+run('npm', ['run', 'build'], root);
+
+step('2/6 pack', tarball);
+run('npm', ['pack', '--ignore-scripts', '--pack-destination', root], root);
+if (!dryRun && !existsSync(join(root, tarball))) throw new Error(`pack produced no ${tarball}`);
+
+step('3/6 lockfile', lockPath);
 // Pre-flight: a deploy may only realise **this package's** tarball. If the profile's
 // declared dependencies are not the ones the lockfile already resolves, `pnpm install`
 // would silently re-resolve the whole tree — on 2026-12-19 that moved eleven official
@@ -69,7 +135,9 @@ step('4/5 pnpm install', profile);
 // 0.9.42, after which two official entries (`im-http`, `im-core`) failed to import and
 // the plugin row could not be reloaded at all. The drift was declared long before; the
 // install is what made it real. So: refuse, and let a human decide which side is right.
-const lockPath = join(profile, 'pnpm-lock.yaml');
+//
+// This runs **before** the profile's dependency line is rewritten, so a refusal leaves
+// the profile exactly as it was found.
 if (!dryRun && existsSync(lockPath)) {
   const lock = readFileSync(lockPath, 'utf8');
   const drift = [];
@@ -87,16 +155,80 @@ if (!dryRun && existsSync(lockPath)) {
       + `and only then deploy. Nothing was installed.`,
     );
   }
+
+  // The same question for `file:`/`link:` specs, which the check above skips by design:
+  // the lock repeats the manifest's specifier verbatim, so the strings must be equal.
+  // Any mismatch beyond this package means the tree is already inconsistent and a lock
+  // refresh would rewrite those entries too - a decision, not a consequence of packing.
+  const specDrift = specifierDrift(profileManifest, lock).filter((row) => row.dep !== name);
+  if (specDrift.length > 0) {
+    throw new Error(
+      `refusing to install: the profile manifest and lockfile already disagree for `
+      + `${specDrift.length} dependency/ies beyond this package:\n${reportDrift(specDrift)}\n`
+      + `Reconcile the profile on purpose and only then deploy. Nothing was installed.`,
+    );
+  }
+
+  // Is the lock ready for the tarball this deploy just packed? If not, the installed tree
+  // and the lock would disagree: `--frozen-lockfile` would reject the tree, and a later
+  // plain install would rewrite the entry. That refresh is deliberately opt-in, because a
+  // rehearsal on a byte-faithful copy of this profile showed `pnpm install --lockfile-only`
+  // does not touch one entry: it re-serialised 38 lines, moving every `file:` dependency's
+  // recorded path from `file:../../../pi/…` to `file:D:/pi/…` (same versions and integrities,
+  // different text). That is the operator's call, not a side effect of shipping.
+  const lockSpecifier = lockedSpecifiers(lock).get(name);
+  if (lockSpecifier !== wanted) {
+    if (!refreshLock) {
+      throw new Error(
+        `refusing to install: the lockfile still names ${lockSpecifier ?? '(absent)'} but this deploy packs ${wanted}.\n`
+        + `Re-run with --refresh-lock to let this script run 'pnpm install --lockfile-only' in ${profile} `
+        + `and verify the result, or refresh the lockfile yourself and re-run. Nothing was installed.`,
+      );
+    }
+    process.stdout.write(`${lockSpecifier ?? '(absent)'} -> ${wanted} (--refresh-lock)\n`);
+    run('pnpm', ['install', '--lockfile-only', '--reporter=append-only'], profile);
+    const refreshed = lockedSpecifiers(readFileSync(lockPath, 'utf8')).get(name);
+    if (refreshed !== wanted) {
+      throw new Error(`the lockfile still names ${refreshed ?? '(absent)'} after --lockfile-only; refusing to install`);
+    }
+    process.stdout.write('lockfile now names the tarball this deploy just packed\n');
+  } else {
+    process.stdout.write('lockfile already names this tarball\n');
+  }
 }
+
+step('4/6 profile dependency', profileManifestPath);
+const previous = profileManifest.dependencies?.[name];
+if (previous === wanted) {
+  process.stdout.write(`already points at ${wanted}\n`);
+} else {
+  process.stdout.write(`${previous ?? '(absent)'} -> ${wanted}\n`);
+  if (!dryRun) {
+    copyFileSync(profileManifestPath, `${profileManifestPath}.bak-${Date.now()}-predeploy`);
+    profileManifest.dependencies = { ...(profileManifest.dependencies ?? {}), [name]: wanted };
+    writeFileSync(profileManifestPath, `${JSON.stringify(profileManifest, null, 2)}\n`);
+  }
+}
+
+step('5/6 pnpm install', profile);
 run('pnpm', ['install', '--reporter=append-only'], profile);
 
-step('5/5 verify', '');
+step('6/6 verify', '');
 const installedPath = join(profile, 'node_modules', ...name.split('/'), 'package.json');
 if (!dryRun) {
   if (!existsSync(installedPath)) throw new Error(`not installed: ${installedPath}`);
   const installed = JSON.parse(readFileSync(installedPath, 'utf8'));
   process.stdout.write(`installed version: ${installed.version} (want ${version})\n`);
   if (installed.version !== version) throw new Error('installed version mismatch');
+
+  // A deploy that leaves the lock pointing at an older tarball would report success while
+  // the next `--frozen-lockfile` install rejects the tree (and the tree we just verified
+  // would be replaced). Check the lock, not only node_modules.
+  const lockSpecifier = lockedSpecifiers(readFileSync(lockPath, 'utf8')).get(name);
+  process.stdout.write(`lockfile specifier: ${lockSpecifier ?? '(absent)'}\n`);
+  if (lockSpecifier !== wanted) {
+    throw new Error(`the lockfile names ${lockSpecifier ?? '(absent)'} but the profile declares ${wanted}; a frozen install would reject this tree`);
+  }
 
   const hostBundle = readFileSync(join(dirname(installedPath), 'lib', 'index.js'), 'utf8');
   const clientBundle = readFileSync(join(dirname(installedPath), 'lib', 'client.js'), 'utf8');

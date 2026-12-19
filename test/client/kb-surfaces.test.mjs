@@ -10,6 +10,7 @@ import {
   KB_TOGGLE_SLOT,
   apply,
   registerKbSurfaces, classifyCommand } from '../../src/client/index.mjs';
+import { createKbCommandDispatcher } from '../../src/client/kb-toggle.mjs';
 import {
   KB_COMMAND_OFF,
   KB_COMMAND_ON,
@@ -855,4 +856,30 @@ test('失败信封没有 code 时，必须把 Host 的原话带出来（否则�
     assert.equal(classified.detail, expect, `${label}: Host 的消息不能被丢掉`);
   }
   assert.equal(classifyCommand({ ok: false, error: {} }).detail, '', '没有消息时为空串，不能编造');
+});
+
+test('派发器必须把附件数组作为第三个参数传下去（宿主 execute 第一句就读 submittedAttachments.length）', () => {
+  // 真机现象：点开关报「操作未生效（UNKNOWN）」。宿主 dsh-commands 的 execute 是
+  // `execute(agent, line, submittedAttachments, signal)`，函数体第一句就是
+  // `if (submittedAttachments.length > 0)` —— 传 undefined 会抛 TypeError，而它没有 code，
+  // 客户端只能显示 UNKNOWN。宿主自己的 UI 一律传 []。
+  const calls = [];
+  const dispatch = createKbCommandDispatcher({
+    remote: { commands: { execute: (...args) => { calls.push(args); return { ok: true, value: {} }; } } },
+    agent: 'session-1',
+  });
+  dispatch('/kb on');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'session-1', '第一个参数是会话 id');
+  assert.equal(calls[0][1], '/kb on', '第二个参数是命令行');
+  assert.ok(Array.isArray(calls[0][2]), '第三个参数必须是附件数组，不能省略');
+  assert.equal(calls[0][2].length, 0, '这条命令不带附件');
+});
+
+test('run() 必须用 finally 复位 busy：否则一次异常/挂起就把开关永久禁用', () => {
+  const SOURCE = readFileSync(new URL('../../src/client/index.mjs', import.meta.url), 'utf8');
+  assert.match(SOURCE, /finally \{\s*\r?\n\s*busyRef\.current = false;/u,
+    'busyRef 必须在 finally 里复位，任何早退或异常都不能留下 busy=true');
+  assert.doesNotMatch(SOURCE, /if \(!alive\.current\) return;\s*\r?\n\s*await refresh\(\);\s*\r?\n\s*if \(!alive\.current\) return;\s*\r?\n\s*busyRef\.current = false;/u,
+    '不能只在正常路径上复位 busy');
 });

@@ -157,7 +157,7 @@ export function createKbCommandDispatcher({ remote, agent, getAgent } = {}) {
         { code: KB_TOGGLE_UNAVAILABLE },
       );
     }
-    return execute(resolveAgent(), command);
+    return execute(resolveAgent(), command, []);
   };
 }
 

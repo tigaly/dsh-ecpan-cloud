@@ -582,24 +582,30 @@ export function registerKbSurfaces(ctx, {
       let outcome;
       try {
         outcome = classifyCommand(await send());
+        if (!alive.current) return;
+        if (outcome.kind === 'success') {
+          setFeedback({ tone: 'success', text: outcome.text });
+          applied?.();
+        } else {
+          // The code alone says nothing when the Host refused with an uncoded error, so the
+          // localized line keeps the code and the Host's own sentence follows it.
+          const base = outcome.text ? outcome.text : commandFailureText(outcome.code, locale);
+          setFeedback({ tone: 'error', text: outcome.detail ? `${base} ${outcome.detail}` : base });
+          ctx.logger?.warn?.('[ecpan-cloud] the knowledge-base command did not take effect', { code: outcome.code });
+        }
+        await refresh();
       } catch (error) {
-        outcome = { kind: 'error', code: error?.code === KB_TOGGLE_UNAVAILABLE ? KB_TOGGLE_UNAVAILABLE : String(error?.code ?? 'UNKNOWN') };
+        // A throw from `send()` or a hung `refresh()` used to leave `busy` true for ever,
+        // which renders a disabled switch: the control stopped responding with no message.
+        const code = String(error?.code ?? 'UNKNOWN');
+        if (alive.current) setFeedback({ tone: 'error', text: commandFailureText(code, locale) });
+        // A thrown command is the same refusal as an error envelope: it must be recorded,
+        // otherwise a switch that threw leaves no trace anywhere.
+        ctx.logger?.warn?.('[ecpan-cloud] the knowledge-base command did not take effect', { code });
+      } finally {
+        busyRef.current = false;
+        if (alive.current) setBusy(false);
       }
-      if (!alive.current) return;
-      if (outcome.kind === 'success') {
-        setFeedback({ tone: 'success', text: outcome.text });
-        applied?.();
-      } else {
-        // The code alone says nothing when the Host refused with an uncoded error, so the
-        // localized line keeps the code and the Host's own sentence follows it.
-        const base = outcome.text ? outcome.text : commandFailureText(outcome.code, locale);
-        setFeedback({ tone: 'error', text: outcome.detail ? `${base} ${outcome.detail}` : base });
-        ctx.logger?.warn?.('[ecpan-cloud] the knowledge-base command did not take effect', { code: outcome.code });
-      }
-      await refresh();
-      if (!alive.current) return;
-      busyRef.current = false;
-      setBusy(false);
     }, [refresh]);
 
     const openPopover = React.useCallback(() => {

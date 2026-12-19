@@ -11,6 +11,7 @@ import {
   installKbCommand,
   readKbEnabled,
 } from '../src/kb/state.mjs';
+import { createKbStatusReader } from '../src/remote.mjs';
 
 const SESSION_ID = 'session-kb-test';
 
@@ -816,4 +817,13 @@ test('升级等价性②：历史 /kb spaces 在丢弃旧行后重放成 selecte
     [SPACE_A],
     'kbStatus/工具读到的范围必须与重放结果一致',
   );
+  // And the **wire** field the picker reads, through the real status reader: proving
+  // the fold alone would leave "does the Remote name it selectedRoots?" untested.
+  const status = createKbStatusReader({
+    projectionHandle: handle,
+    grants: { list: () => [] },
+  })({ id: SESSION_ID, session: harness.session });
+  assert.deepEqual(status.selectedRoots, [SPACE_A],
+    '重放后 kbStatus.selectedRoots 必须是那次 /kb spaces 的选择');
+  assert.equal(status.enabled, true);
 });

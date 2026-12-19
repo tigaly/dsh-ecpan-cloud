@@ -121,35 +121,34 @@ for (const specifier of ['react', 'zod']) {
   assert.ok(client.includes(`require("${specifier}")`) || client.includes(`require('${specifier}')`),
     `Client must leave ${specifier} to the Web shell module table`);
 }
-// 主题 token 的两条规则。原来的门禁是「一律禁止引用」，理由写的是这些 token
-// 「absent from DSH 0.3.0-rc.2」；实测不成立：本机宿主 0.3.0-rc.4 的 `app.asar` 里
-// `--dsw-alias-border-l3` 在浅色 `body{}` 与 `body[data-ds-dark-theme]{}` 各定义一次
-// （#0000001f / #ffffff29），`--dsw-focus-ring-width` 在 `src/styles/focus.css` 里定义为
-// 2px。一律禁止的代价是 UI 永远比原版差一点（原生 `Switch.module.css` 用的正是这两个
-// token），而「拼错」和「新宿主的 token」本来是两件事，现在分开管：
+// 主题 token：按**下限宿主的真实清单**做白名单，而不是手写黑名单。
 //
-// (1) 拼错的名字永远不许出现。CSS 变量拼错不会报错，只会静默丢掉整条声明。
-// (2) 比 `engines.dsh` 下限更新的 token **可以**引用，但每次必须自带回退值：
-//     只写 `var(--x)` 在老宿主上会把整条声明丢掉（开关轨道变透明、焦点圈消失），
-//     `var(--x, <fallback>)` 才退回今天已知的观感。所以这里统计的是**没有回退的用法**，
-//     必须为 0 —— 这比「出现过就红」更严，不是更松。
-for (const misspelled of ['state-warning-primary', 'dsw-alias-focus-ring']) {
-  assert.ok(!client.includes(misspelled),
-    `Client uses a token name DSH does not define: ${misspelled}（真名是 state-warn-primary / dsw-focus-ring-*）`);
-}
-const FALLBACK_GUARDED_TOKENS = Object.freeze([
-  '--dsw-alias-label-tertiary',
-  '--dsw-alias-border-l3',
-  '--dsw-alias-state-business-primary',
-  '--dsw-alias-interactive-bg-hover',
-  '--dsw-focus-ring-width',
-  '--dsw-focus-ring-color',
-]);
-for (const token of FALLBACK_GUARDED_TOKENS) {
-  // `-` 在字符类外是字面量，`/u` 模式下反而不能写成 `\\-`（IdentityEscape 只允许语法字符）。
-  const bare = new RegExp(`var\\(\\s*${token}\\s*\\)`, 'gu');
-  assert.equal((client.match(bare) ?? []).length, 0,
-    `Client uses ${token} with no fallback; write var(${token}, <fallback>) so an older Host keeps today's rendering`);
+// 这里曾经是 6 条手写字面量（label-tertiary / border-l3 / state-business-primary /
+// state-warning-primary / interactive-bg-hover / dsw-focus-ring），断言「客户端不得出现」，
+// 理由是「absent from DSH 0.3.0-rc.2」。实测两条都不成立：`engines.dsh = ^0.3.0-rc.2`
+// 对应的 `@deepseek-ai/dsh-client-ui-theme@0.3.0-rc.2` 在 `src/styles/design-platform.css`
+// 里定义了 border-l3 / label-tertiary / state-business-primary / interactive-bg-hover /
+// switch-thumb，`src/styles/focus.css` 定义了 focus-ring-*；同版本的
+// `dsh-client-ui-primitives` 自己的 `Switch.module.css` 正用着
+// `var(--dsw-alias-border-l3)` 和 `var(--dsw-focus-ring-width)`。禁令的代价是开关轨道
+// 比原版浅一档、焦点圈与原生控件不一致——差异小到只能靠眼睛发现，所以它一直没被修。
+//
+// 白名单是从那个包直接生成的（`scripts/dsh-theme-tokens.rc2.json`，重生成方式见
+// `scripts/theme-tokens.mjs`），因此它同时挡住**真正不存在**和**拼错**的 token：
+// 真名是 `state-warn-primary`，从来就没有 `state-warning-primary`。这比罗列 6 个
+// 禁止名字更强，不是更松。
+const themeTokens = new Set(JSON.parse(
+  await readFile(resolve(root, 'scripts/dsh-theme-tokens.rc2.json'), 'utf8'),
+));
+const usedCustomProps = new Set([...client.matchAll(/var\(\s*(--[a-z0-9-]+)/gu)].map((match) => match[1]));
+for (const token of usedCustomProps) {
+  // 插件自有变量（本 bundle 自己定义）不在宿主清单里，按前缀放行。
+  if (token.startsWith('--ecpan-')) continue;
+  assert.match(token, /^--dsw-/u,
+    `Client reads ${token}, which is neither a DSH theme token nor a plugin-owned --ecpan-* property`);
+  assert.ok(themeTokens.has(token),
+    `Client reads ${token}, which DSH 0.3.0-rc.2 does not define`
+    + '（升级 engines.dsh 时用 scripts/theme-tokens.mjs 重生成 scripts/dsh-theme-tokens.rc2.json）');
 }
 assert.ok(!client.includes('@deepseek-ai/dsh-client-ui-primitives'),
   'Client must inherit Host theme and must not import Harness Client implementation packages');

@@ -150,6 +150,21 @@ for (const token of usedCustomProps) {
     `Client reads ${token}, which DSH 0.3.0-rc.2 does not define`
     + '（升级 engines.dsh 时用 scripts/theme-tokens.mjs 重生成 scripts/dsh-theme-tokens.rc2.json）');
 }
+// 颜色只能来自主题 token：任何字面色值都意味着这块 UI 在换主题时会走样。
+//
+// 这一条是对着**打包产物文本**扫的，所以它天然覆盖 `@media` 内层声明——规则级解析器
+// （测试侧按选择器拆 `{...}` 的那种）在遇到 `@media` 时容易只看到外层一条规则，
+// 里面写了什么就看漏了（这正是 @tester 指出的既有盲点）。这里的 `color-mix(` 是
+// 允许的：它唯一的用途是把一个 token 混成半透明，参数里仍然是 token。
+for (const literal of [
+  /#[0-9a-f]{3,8}\b/iu,
+  /\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\s*\(/iu,
+]) {
+  const found = client.match(literal);
+  assert.equal(found, null,
+    `Client carries a literal colour (${found?.[0]}): colour must come from a --dsw-* theme token`);
+}
+
 assert.ok(!client.includes('@deepseek-ai/dsh-client-ui-primitives'),
   'Client must inherit Host theme and must not import Harness Client implementation packages');
 

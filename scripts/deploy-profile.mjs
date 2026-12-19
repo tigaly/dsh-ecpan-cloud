@@ -123,6 +123,18 @@ function changedLinesOutside(before, after, marker) {
 }
 
 /**
+ * The first real line of a child-process failure.
+ *
+ * `execFileSync` reports only `Command failed: <argv>`, while the thing an operator needs
+ * (pnpm's `ERR_PNPM_…` line) is on stderr. Both are carried on the error; stderr wins.
+ */
+function causeOf(error) {
+  const stderr = error?.stderr === undefined ? '' : String(error.stderr);
+  const line = stderr.split(/\r?\n/u).map((entry) => entry.trim()).find((entry) => entry !== '');
+  return line ?? String(error?.message ?? error).split(/\r?\n/u)[0];
+}
+
+/**
  * Reduce every `file:`/`link:` target to its last path segment before comparing.
  *
  * pnpm spells a local dependency either relative to the profile (`file:../../../pi/…`) or
@@ -265,7 +277,19 @@ if (!dryRun && existsSync(lockPath)) {
       copyFileSync(backupPath, lockPath);
       copyFileSync(manifestBackup, profileManifestPath);
     };
-    run('pnpm', ['install', '--lockfile-only', '--reporter=append-only'], profile);
+    try {
+      run('pnpm', ['install', '--lockfile-only', '--reporter=append-only'], profile);
+    } catch (error) {
+      // pnpm itself can refuse (a supply-chain policy, a missing patch file, a sandbox).
+      // Without this, its throw would leave the manifest naming the new tarball and the
+      // lockfile still naming the old one - exactly the half-updated state this whole
+      // section exists to prevent.
+      restoreBoth();
+      throw new Error(
+        `refusing to install: 'pnpm install --lockfile-only' failed, so ${profileManifestPath} and ${lockPath} `
+        + `were restored from their pre-refresh backups. Cause: ${causeOf(error)}`,
+      );
+    }
     const lockAfter = readFileSync(lockPath, 'utf8');
     // A bare `version: X.Y.Z` line is a projection, not an identity: for a registry
     // dependency the identity lives in the `packages:`/`snapshots:` key

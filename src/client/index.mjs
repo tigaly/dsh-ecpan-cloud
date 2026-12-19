@@ -478,6 +478,10 @@ export function registerKbSurfaces(ctx, {
     const [feedback, setFeedback] = React.useState(null);
     const [position, setPosition] = React.useState(null);
     const alive = React.useRef(true);
+    /** The one pending name-retry timer, so closing the popover can end the chain. */
+    const nameRetryTimer = React.useRef(null);
+    /** `open` as the retry callback must see it: a timeout closure would read a stale value. */
+    const openNowRef = React.useRef(false);
     const ticket = React.useRef(0);
     const busyRef = React.useRef(false);
     const triggerRef = React.useRef(null);
@@ -486,7 +490,13 @@ export function registerKbSurfaces(ctx, {
 
     React.useEffect(() => {
       alive.current = true;
-      return () => { alive.current = false; };
+      return () => {
+        alive.current = false;
+        if (nameRetryTimer.current !== null) {
+          clearTimeout(nameRetryTimer.current);
+          nameRetryTimer.current = null;
+        }
+      };
     }, []);
 
     React.useEffect(() => {
@@ -580,6 +590,7 @@ export function registerKbSurfaces(ctx, {
 
     const openPopover = React.useCallback(() => {
       setOpen(true);
+      openNowRef.current = true;
       setSelection(null);
       setFeedback(null);
       setPosition(null);
@@ -596,10 +607,14 @@ export function registerKbSurfaces(ctx, {
       ));
       const retry = (attempt) => {
         if (attempt > KB_PICKER_NAME_RETRIES) return;
-        setTimeout(() => {
-          if (!alive.current) return;
+        // Tracked so closing the popover can end the chain. Its only purpose was to fill
+        // this popover; left running it kept reading after close, and reopening inside the
+        // window stacked a second chain on top of it.
+        nameRetryTimer.current = setTimeout(() => {
+          nameRetryTimer.current = null;
+          if (!alive.current || openNowRef.current !== true) return;
           void refresh().then((row) => {
-            if (alive.current && placeholdersIn(row)) retry(attempt + 1);
+            if (alive.current && openNowRef.current === true && placeholdersIn(row)) retry(attempt + 1);
           });
         }, KB_PICKER_NAME_RETRY_MS * attempt);
       };
@@ -607,6 +622,11 @@ export function registerKbSurfaces(ctx, {
     }, [refresh]);
 
     const closePopover = React.useCallback((returnFocus) => {
+      if (nameRetryTimer.current !== null) {
+        clearTimeout(nameRetryTimer.current);
+        nameRetryTimer.current = null;
+      }
+      openNowRef.current = false;
       setOpen(false);
       setSelection(null);
       setPosition(null);

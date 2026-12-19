@@ -824,3 +824,21 @@ test('冷缓存下的占位名会在弹层打开后自动补读一次（用户�
   assert.ok(showsRealName(), `冷缓存占位名必须在 ${budget}ms 的重试预算内被替换成真名（calls=${call}）`);
   assert.ok(call >= 2, `补读必须真的发生（calls=${call}）`);
 });
+
+test('关闭弹层后补读链必须停止：定时器要登记，close 与卸载都要取消（否则 8.25s 窗口内反复开关会叠链）', () => {
+  const SOURCE = readFileSync(new URL('../../src/client/index.mjs', import.meta.url), 'utf8');
+
+  // 1) 定时器必须存引用；裸 setTimeout 意味着没人能取消它。
+  assert.match(SOURCE, /nameRetryTimer\.current = setTimeout\(/u,
+    '补读链的定时器必须存进 ref，否则关掉弹层也无法取消');
+
+  // 2) close 与卸载两处都要 clearTimeout（一个管用户关掉，一个管组件被卸载）。
+  const clears = [...SOURCE.matchAll(/clearTimeout\(nameRetryTimer\.current\)/gu)].length;
+  assert.ok(clears >= 2, `closePopover 与卸载都必须取消补读定时器，实际只有 ${clears} 处`);
+
+  // 3) 回调里要用 ref 判断"还开着"：闭包读 state 会读到旧值，等于没取消。
+  assert.match(SOURCE, /openNowRef\.current !== true\) return;/u,
+    '定时器回调必须用 ref 判断弹层是否还开着');
+  assert.match(SOURCE, /setOpen\(true\);\s*\r?\n\s*openNowRef\.current = true;/u,
+    'openPopover 必须把 openNowRef 置真');
+});

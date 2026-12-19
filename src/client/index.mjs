@@ -340,7 +340,7 @@ const PICKER_STYLES = `
 .ecpan-kb{display:inline-flex;align-items:center;min-width:0;font:inherit}
 .ecpan-kb *{box-sizing:border-box}
 .ecpan-kb__trigger{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:220px;height:28px;padding:0 4px 0 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:20px;cursor:pointer}
-.ecpan-kb__trigger:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
+.ecpan-kb__trigger:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
 .ecpan-kb__trigger:disabled{cursor:default;opacity:.6}
 .ecpan-kb__trigger:focus-visible,.ecpan-kb__row:focus-visible,.ecpan-kb__action:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 .ecpan-kb__icon{display:inline-flex;flex:0 0 auto}

@@ -2129,7 +2129,7 @@ export async function installEcpanCloud(ctx, options = {}) {
       const probe = async (payload) => {
         try {
           const { writeFile } = await import('node:fs/promises');
-          await writeFile(join(directory, 'kb-space-titles-probe.json'),
+          await writeFile(join(dataDir, 'kb-space-titles-probe.json'),
             JSON.stringify({ at: new Date().toISOString(), ...payload }, null, 2), 'utf8');
         } catch { /* probe only */ }
       };

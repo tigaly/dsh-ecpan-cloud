@@ -183,6 +183,8 @@ const KB_READ_REASON = 'knowledge base read';
 const KB_READ_DEFAULT_MAX_CHARS = 40_000;
 
 /** The local index pass's default page size (`src/kb/index-store.mjs` caps at 200). */
+/** 命中随带的正文字符数：足够回答“这份文档说了什么”，又不至于把上下文塞满。 */
+const KB_SEARCH_PREVIEW_CHARS = 800;
 const KB_INDEX_DEFAULT_LIMIT = 20;
 
 /**
@@ -805,6 +807,14 @@ export function installKbTools({
    */
   async function readLatestDefault({ documentId, rootId, maxChars } = {}) {
     const id = kbIdOf(documentId);
+    // Local mirror first. A document the walk already extracted has its text on disk,
+    // and the provider read is the slow path that could also come back empty: the
+    // field case (an .xlsx with 215 indexed chunks) answered "该引用没有可返回的正文",
+    // so the model downloaded the workbook and opened it with Python instead.
+    if (id !== undefined) {
+      const local = await localBodyOf(id, maxChars);
+      if (local !== undefined) return local;
+    }
     const address = id === undefined ? undefined : addresses.get(id);
     if (address === undefined) {
       throw new KbToolImplError(KB_READ_LATEST_UNAVAILABLE, 'document-not-in-address-register');
@@ -834,6 +844,36 @@ export function installKbTools({
       download: downloadOptions(),
     });
     return bodyFromEnvelope(envelope, maxChars);
+  }
+
+  /**
+   * The stored body of `documentId` from whichever local index holds it.
+   *
+   * `undefined` means "not indexed here", which is the caller's cue to fall back to the
+   * provider. A read that throws is also absent, not fatal: the provider path still runs.
+   */
+  async function localBodyOf(documentId, maxChars) {
+    for (const grant of knowledgeGrantsOf(service)) {
+      for (const root of knowledgeRootsFromGrant(grant)) {
+        if (root.resource?.kind !== 'group-disk') continue;
+        let opened;
+        try {
+          opened = await indexServiceFor({ grant, root });
+        } catch {
+          continue;
+        }
+        if (typeof opened.bodyFor !== 'function') continue;
+        let body;
+        try {
+          body = opened.bodyFor(documentId, maxChars);
+        } catch {
+          continue;
+        }
+        if (body === undefined) continue;
+        return body;
+      }
+    }
+    return undefined;
   }
 
   const readLatest = typeof readLatestOverride === 'function' ? readLatestOverride : readLatestDefault;
@@ -1078,7 +1118,17 @@ export function installKbTools({
             // unaddressable metadata hit is.
             const address = addressOfHit(hit, grant);
             if (address !== null) remember(address);
-            hits.push(hit);
+            // A short body preview rides along with the hit: most questions are answered
+            // from a few hundred characters, and every omitted `kb_read` is a whole model
+            // step (~20 s each in the field) that no longer has to happen.
+            const preview = typeof opened.bodyFor === 'function'
+              ? (() => { try { return opened.bodyFor(hit.documentId, KB_SEARCH_PREVIEW_CHARS); } catch { return undefined; } })()
+              : undefined;
+            if (preview !== undefined && typeof preview.text === 'string' && preview.text !== '') {
+              hits.push({ ...hit, snippet: preview.text, snippetTruncated: preview.truncated === true });
+            } else {
+              hits.push(hit);
+            }
           }
         } catch (error) {
           firstError ??= error;

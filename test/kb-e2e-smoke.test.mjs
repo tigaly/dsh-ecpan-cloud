@@ -253,9 +253,13 @@ test('冒烟一：正文命中经工具层（kb_search → kb_read），文件�
   assert.equal(read.documentId, APP_FILE_ID);
   assert.ok(read.text.includes(BODY_WORD), 'kb_read must return the indexed body text');
   assert.equal(read.citationId, undefined, 'a documentId read carries no citation handle');
-  assert.equal(service.calls.read.length, 1, 'exactly one provider read for one document');
-  assert.equal(service.calls.read[0].input.resource.kind, 'group-disk-file');
-  assert.equal(String(service.calls.read[0].input.resource.groupId), GROUP_ID);
+  // Local-first: a document the walk already extracted is served from the index, so the
+  // provider is not asked at all. That is the fix for the field case where an indexed
+  // .xlsx answered "该引用没有可返回的正文" and the model downloaded it instead.
+  assert.equal(service.calls.read.length, 0, 'an indexed document must not cost a provider read');
+  // And the text must be readable prose, not the CJK token soup stored for FTS.
+  assert.ok(!/\S \S \S \S/u.test(read.text.slice(0, 80)),
+    'the body must be the document text, not space-separated search tokens');
 });
 
 test('冒烟一（续）：同名元数据命中与正文命中合并后，模型文本不含 citationId', async (t) => {

@@ -620,6 +620,15 @@ CREATE TABLE IF NOT EXISTS documents (
   parserVersion INTEGER NOT NULL,
   updatedAt INTEGER NOT NULL
 );
+-- The readable text of one document, kept apart from 'chunks': a chunk body is
+-- space-separated search tokens (CJK bigrams), which is what FTS5 matches but not
+-- what a reader can read. Serving the token soup as the document body is why
+-- kb_read on an indexed .xlsx came back as "数智 智化 化能 能力".
+CREATE TABLE IF NOT EXISTS bodies (
+  documentId TEXT PRIMARY KEY NOT NULL,
+  text TEXT NOT NULL,
+  updatedAt INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS chunks (
   documentId TEXT NOT NULL,
   seq INTEGER NOT NULL,
@@ -768,6 +777,15 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
         updatedAt = excluded.updatedAt
     `),
     countChunks: db.prepare('SELECT COUNT(*) AS n FROM chunks WHERE documentId = ?'),
+    // The body of one document, in the order the parser emitted it. `seq` is the
+    // ordering the ingest assigned, so a join here reproduces the extracted text.
+    chunksOf: db.prepare('SELECT body FROM chunks WHERE documentId = ? ORDER BY seq ASC'),
+    getBody: db.prepare('SELECT text, updatedAt FROM bodies WHERE documentId = ?'),
+    deleteBody: db.prepare('DELETE FROM bodies WHERE documentId = ?'),
+    upsertBody: db.prepare(`
+      INSERT INTO bodies (documentId, text, updatedAt) VALUES (?, ?, ?)
+      ON CONFLICT(documentId) DO UPDATE SET text = excluded.text, updatedAt = excluded.updatedAt
+    `),
     deleteChunks: db.prepare('DELETE FROM chunks WHERE documentId = ?'),
     insertChunk: db.prepare('INSERT INTO chunks (documentId, seq, body) VALUES (?, ?, ?)'),
     search: db.prepare(SEARCH_SQL),
@@ -868,6 +886,9 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
       // Unconditional: a document row that vanished while its chunks survived
       // would otherwise keep answering searches with text no one can cite.
       statements.deleteChunks.run(id);
+      // Replaced with the chunk rows: a body that outlived its text would answer a
+      // read with content the search no longer reflects.
+      statements.deleteBody.run(id);
       // An omitted label keeps the previous one, on this path exactly as on the
       // no-op path: a re-index that forgets the title must not blank the display
       // name of a document the panel is still listing.
@@ -883,6 +904,7 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
         version,
         stamp,
       );
+      statements.upsertBody.run(id, chunkDocumentText(flattenDocumentText(textValue)).join('\n\n'), stamp);
       for (let seq = 0; seq < bodies.length; seq += 1) {
         statements.insertChunk.run(id, seq, bodies[seq]);
       }
@@ -1011,12 +1033,58 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
     });
   }
 
+  /**
+   * One indexed document's metadata, or `undefined` when the id is not in this index.
+   *
+   * Paired with {@link chunksOf} so `kb_read` can serve a document the provider read
+   * cannot hand back (the field case: an .xlsx indexed with 215 chunks whose
+   * `kb_read` answered "该引用没有可返回的正文").
+   */
+  function documentFor(documentId) {
+    assertOpen();
+    const id = documentIdOf(documentId);
+    const row = statements.getDocument.get(id);
+    return row ? Object.freeze({ ...row }) : undefined;
+  }
+
+  /**
+   * The readable body of one document, or `undefined` when it is not in this index.
+   *
+   * `degraded: true` means the row predates the `bodies` table, so the only text on
+   * disk is the search-token soup; callers should say so rather than presenting
+   * "数智 智化 化能 能力" as the document.
+   */
+  function bodyFor(documentId, maxChars = 20_000) {
+    assertOpen();
+    const id = documentIdOf(documentId);
+    const limit = Number.isSafeInteger(maxChars) && maxChars > 0 ? maxChars : 20_000;
+    const row = statements.getBody.get(id);
+    if (row && typeof row.text === 'string' && row.text !== '') {
+      const truncated = row.text.length > limit;
+      return Object.freeze({ text: truncated ? row.text.slice(0, limit) : row.text, truncated, degraded: false });
+    }
+    const tokens = statements.chunksOf.all(id).map((entry) => entry.body).join('\n\n');
+    if (tokens === '') return undefined;
+    const truncated = tokens.length > limit;
+    return Object.freeze({ text: truncated ? tokens.slice(0, limit) : tokens, truncated, degraded: true });
+  }
+
+  /** The stored chunk bodies of one document, in parser order. */
+  function chunksOf(documentId) {
+    assertOpen();
+    const id = documentIdOf(documentId);
+    return statements.chunksOf.all(id).map((row) => row.body);
+  }
+
   return Object.freeze({
     filePath,
     spaceKey: key,
     upsertDocument,
     search,
     hasDocument,
+    documentFor,
+    bodyFor,
+    chunksOf,
     progress,
     close: closeHandle,
   });

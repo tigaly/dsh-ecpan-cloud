@@ -668,3 +668,27 @@ test('a version 1 index file is refused by KB_INDEX_SCHEMA_VERSION and left unto
     0,
   );
 });
+
+test('索引把「可读正文」和「检索词」分开存：chunk 里是 bigram，bodies 里是原文', async (t) => {
+  // 现场证据：kb_read 对一份已索引的 .xlsx 返回「数智 智化 化能 能力 力平 平台」——
+  // 因为 upsertDocument 把 toSearchTokens() 的结果当成了 chunk 正文存进库。
+  const { open } = await fixture(t, 'body-split-');
+  const index = open({ spaceKey: spaceKey() });
+  const readable = '数智化能力平台 磐基 2.0 运行面 10.153.244.141';
+  index.upsertDocument({
+    documentId: 'doc-1',
+    revision: { md5: 'a'.repeat(32), version: 1, parserVersion: 1 },
+    title: '资产盘点-现网.xlsx',
+    path: 'a/b.xlsx',
+    dirId: 'dir-1',
+    text: readable,
+    parserVersion: 1,
+  });
+
+  const body = index.bodyFor('doc-1');
+  assert.ok(body, 'a freshly indexed document must have a body');
+  assert.equal(body.degraded, false, 'new rows carry readable text');
+  assert.match(body.text, /数智化能力平台/u, '可读正文必须保留原样');
+  assert.ok(!/\S \S \S \S/u.test(body.text.slice(0, 40)), '不能是两字窗拼起来的词汤');
+  assert.ok(index.search({ query: '能力平台' }).length > 0, '检索仍然命中');
+});

@@ -115,6 +115,9 @@ export const KB_INDEX_SERVICE_LIMITS = Object.freeze({
  */
 const INGEST_CHUNK_MAX = 500;
 
+/** How much stored body one `kb_read` gets when the caller names no `maxChars`. */
+const KB_BODY_FOR_DEFAULT_MAX_CHARS = 20_000;
+
 const MAX_REASON_LENGTH = 64;
 
 /** A failure with a stable, non-secret code; messages never carry corpus text. */
@@ -748,6 +751,38 @@ export async function openKnowledgeIndexForRoot({
     return indexHandle === null ? null : indexHandle.progress();
   }
 
+  /**
+   * The stored body of one indexed document, up to `maxChars`.
+   *
+   * This is what makes `kb_read` work on a file the cloud read cannot hand back: the
+   * field case was `资产盘点-现网.xlsx`, indexed with 215 chunks, whose `kb_read` answered
+   * "该引用没有可返回的正文" because the read path only ever asked the provider — so the
+   * model downloaded the workbook and opened it with Python instead.
+   *
+   * Returns `undefined` when the document is not in this index (a metadata-only hit), so
+   * the caller can fall back to the provider rather than reporting an empty document.
+   *
+   * @param {string} documentId
+   * @param {number} [maxChars]
+   * @returns {{text: string, revision?: any, title?: string, path?: string, truncated: boolean}|undefined}
+   */
+  function bodyFor(documentId, maxChars = KB_BODY_FOR_DEFAULT_MAX_CHARS) {
+    const id = typeof documentId === 'string' ? documentId.trim() : '';
+    if (id === '') return undefined;
+    // `undefined` rather than an empty string: "not in this index" is the caller's
+    // cue to fall back to the provider, while an empty document is a different answer.
+    const active = openIndex({ create: false });
+    const doc = active.documentFor(id);
+    if (doc === undefined || doc === null) return undefined;
+    const body = active.bodyFor(id, maxChars);
+    if (body === undefined) return undefined;
+    return {
+      ...body,
+      ...(doc.revision === undefined ? {} : { revision: doc.revision }),
+      ...(typeof doc.title === 'string' ? { title: doc.title } : {}),
+      ...(typeof doc.path === 'string' ? { path: doc.path } : {}),
+    };
+  }
   /** Really close both handles: a caller that is done must release the file locks. */
   function close() {
     closed = true;
@@ -777,6 +812,7 @@ export async function openKnowledgeIndexForRoot({
     get index() { return indexHandle; },
     ingest,
     search,
+    bodyFor,
     progress,
     close,
   });

@@ -345,7 +345,22 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
      * before the call arrives. `roots` is the best-effort Grant count, and an
      * unreadable switch is `unready` rather than a thrown error.
      */
-    kbStatus(agent) { return this.invoke(() => readKbStatus(agent)); }
+    kbStatus(agent) {
+      return this.invoke(() => {
+        const row = readKbStatus(agent);
+        // TEMPORARY probe: the picker disables itself when this row is `unready`, and a
+        // disabled control is indistinguishable from a broken click in the GUI. Persist
+        // what the Host actually answered so the live reading can be inspected from disk.
+        try {
+          const fs = require('node:fs');
+          fs.writeFileSync(
+            'D:\\DSH_HOME\\integrations\\dsh-ecpan\\cloud-next\\kb-status-probe.json',
+            JSON.stringify({ at: new Date().toISOString(), row }, null, 2),
+          );
+        } catch { /* probe only */ }
+        return row;
+      });
+    }
 
     account(providerId) {
       // Preserve the original Host call `account({})` for a single connected

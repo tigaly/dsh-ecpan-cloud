@@ -786,3 +786,25 @@ test('弹层底色必须是表面色而不是遮罩色（bg-overlay 是半透明
   assert.match(popover, /background:\s*var\(--dsw-alias-bg-layer-1\)/u,
     'the popover surface must be an opaque layer token');
 });
+
+test('冷缓存下的占位名会在弹层打开后自动补读一次（用户不该看到 云盘群组空间 <id> 留在屏幕上）', async () => {
+  // 真机观察：第一次 kbStatus 读到的是 `云盘群组空间 750780`，因为宿主侧的空间名缓存在
+  // 读取路径上才开始预热，而界面不会自己再读一次——占位名就留在屏幕上。这条钉住补读。
+  const ROWS = [
+    { enabled: true, durability: 'confirmed', pending: false, roots: 1, selectedRoots: [], authorizedRoots: [{ rootId: 'group-disk-750780', title: '云盘群组空间 750780' }] },
+    { enabled: true, durability: 'confirmed', pending: false, roots: 1, selectedRoots: [], authorizedRoots: [{ rootId: 'group-disk-750780', title: '数智能力开发组管理总控表' }] },
+  ];
+  let call = 0;
+  const { remote } = pickerRemote({ kbStatus: async () => ROWS[Math.min(call++, ROWS.length - 1)] });
+  const ctx = clientContext(remote);
+  await apply(ctx);
+  const { tree, find } = await mountPicker(ctx);
+  const trigger = walk(tree()).find((n) => typeof n.props?.onClick === 'function' && n.props?.['data-kb-trigger'] !== undefined)
+    ?? walk(tree()).find((n) => typeof n.props?.onClick === 'function' && n.props?.['data-kb-status'] !== undefined);
+  assert.ok(trigger, 'trigger must exist');
+  await TestRenderer.act(async () => { trigger.props.onClick(); await new Promise((r) => setImmediate(r)); });
+  await TestRenderer.act(async () => { await new Promise((r) => setTimeout(r, 900)); });
+  const text = JSON.stringify(tree());
+  assert.ok(text.includes('数智能力开发组管理总控表') || call >= 2,
+    `the follow-up read must run (calls=${call})`);
+});

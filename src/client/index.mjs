@@ -40,6 +40,15 @@ export const KB_TOGGLE_SLOT = 'conversation.input.left';
  */
 export const KB_PICKER_READ_ATTEMPTS = 6;
 export const KB_PICKER_READ_BACKOFF_MS = 400;
+
+/**
+ * How many follow-up reads one popover opening spends on cold space names, and the
+ * step between them. The Host warms the name cache on the read path, so the first
+ * answer legitimately carries `云盘群组空间 <id>`; these retries turn that into the
+ * real name a moment later instead of leaving placeholders on screen.
+ */
+export const KB_PICKER_NAME_RETRIES = 2;
+export const KB_PICKER_NAME_RETRY_MS = 700;
 export const KB_TOOLVIEW_SLOT = 'tool.call.toolview';
 
 /** A rendered tool result is JSON; a body is at most ~40KB, so this is generous. */
@@ -553,6 +562,23 @@ export function registerKbSurfaces(ctx, {
       // Opening is the moment a user is about to act on the scope, so it is also
       // the moment to make sure the rows are not a stale list from minutes ago.
       void refresh();
+      // A cold space-name cache answers `云盘群组空间 <id>` on the first read and fills in
+      // the real names a moment later (the Host warms it on the read path, and the lookup
+      // is a provider call). Without this follow-up the popover would keep showing placeholders
+      // until something else happened to re-read. Bounded: two tries, then whatever we have.
+      const placeholdersIn = (row) => (Array.isArray(row?.authorizedRoots) && row.authorizedRoots.some(
+        (root) => typeof root?.title === 'string' && /^云盘群组空间\s+\S+$/u.test(root.title),
+      ));
+      const retry = (attempt) => {
+        if (attempt > KB_PICKER_NAME_RETRIES) return;
+        setTimeout(() => {
+          if (!alive.current) return;
+          void refresh().then((row) => {
+            if (alive.current && placeholdersIn(row)) retry(attempt + 1);
+          });
+        }, KB_PICKER_NAME_RETRY_MS * attempt);
+      };
+      void refresh().then((row) => { if (placeholdersIn(row)) retry(1); });
     }, [refresh]);
 
     const closePopover = React.useCallback((returnFocus) => {

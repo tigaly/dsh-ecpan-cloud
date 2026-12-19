@@ -63,7 +63,11 @@ const CARD_STYLE = Object.freeze({
   fontSize: '13px',
   lineHeight: '1.5',
 });
-const CARD_TITLE_STYLE = Object.freeze({ fontWeight: 650 });
+// The gate caps this Client at 500 (`scripts/check.mjs`), but its regex reads CSS
+// declarations — an inline style is invisible to it, so this constant is the one
+// weight that has to be right by hand. The Host's own result cards never go above
+// a medium title, and "字体不用加粗" is the reason the cap exists.
+const CARD_TITLE_STYLE = Object.freeze({ fontWeight: 500 });
 const CARD_SUBTITLE_STYLE = Object.freeze({ opacity: 0.75, fontSize: '12px' });
 const CARD_ROW_STYLE = Object.freeze({ fontSize: '12px' });
 const CARD_MUTED_STYLE = Object.freeze({ opacity: 0.75 });
@@ -585,7 +589,8 @@ export function registerKbSurfaces(ctx, {
       // A cold space-name cache answers `云盘群组空间 <id>` on the first read and fills in
       // the real names a moment later (the Host warms it on the read path, and the lookup
       // is a provider call). Without this follow-up the popover would keep showing placeholders
-      // until something else happened to re-read. Bounded: two tries, then whatever we have.
+      // until something else happened to re-read. Bounded: `KB_PICKER_NAME_RETRIES`
+      // tries, then whatever we have.
       const placeholdersIn = (row) => (Array.isArray(row?.authorizedRoots) && row.authorizedRoots.some(
         (root) => typeof root?.title === 'string' && /^云盘群组空间\s+\S+$/u.test(root.title),
       ));

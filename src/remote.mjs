@@ -128,7 +128,15 @@ function sessionOf(agent, agentResolver) {
 function rootTitleOf(root, spaceTitles) {
   const resource = root?.resource ?? {};
   if (resource.kind === 'group-disk') {
-    const name = typeof spaceTitles?.titleOf === 'function' ? spaceTitles.titleOf(resource.groupId) : undefined;
+    // A cache that throws must cost a **name**, never the whole reading: the picker can
+    // render `云盘群组空间 <id>` and still be correct, while a thrown title would blank
+    // `kbStatus` and take the switch's own state down with it.
+    let name;
+    try {
+      name = typeof spaceTitles?.titleOf === 'function' ? spaceTitles.titleOf(resource.groupId) : undefined;
+    } catch {
+      name = undefined;
+    }
     return typeof name === 'string' && name !== '' ? name : `云盘群组空间 ${resource.groupId}`;
   }
   if (resource.kind === 'drive-root') {

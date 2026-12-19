@@ -5,6 +5,7 @@ import { Context } from '@deepseek-ai/cordis';
 import { installEcpanCloud } from '../src/index.mjs';
 import { ECPAN_CLOUD_REMOTE_METHODS, createKbStatusReader } from '../src/remote.mjs';
 import { createKbProjection, installKbCommand } from '../src/kb/state.mjs';
+import { createSpaceTitleCache } from '../src/kb/space-titles.mjs';
 import { TYPERT_REMOTE } from '../src/client/remote-contribution.mjs';
 import { createFakeClient, removeDir, tempDir } from './helpers.mjs';
 
@@ -300,19 +301,47 @@ test('selectedRoots 来自同一条日志折叠：/kb spaces 后可见，/kb spa
 });
 
 test('选中但已撤销的根如实出现在 unavailableRoots，而不是被悄悄丢掉', async () => {
+  // "Selected, then revoked": the Grant list is mutable so the same Session is read on
+  // both sides of the revocation. A snapshot of "selected but never granted" would
+  // test the arithmetic and miss the lifecycle this field exists for.
+  let listed = [
+    {
+      enabled: true,
+      scopes: ['knowledge.read'],
+      resources: [{ kind: 'group-space', groupId: '101', dirId: '202' }],
+    },
+    {
+      enabled: true,
+      scopes: ['knowledge.read'],
+      resources: [{ kind: 'group-disk', groupId: '404404', diskType: 2 }],
+    },
+  ];
+  const grants = { list: () => listed };
   const toggled = createSwitch();
   await toggled.durability();
   toggled.toggle(' on');
   toggled.toggle(' spaces group-101-202,group-disk-404404');
   await settle();
 
-  const status = readerFor(toggled.projectionHandle)(toggled.agent);
+  const before = createKbStatusReader({ projectionHandle: toggled.projectionHandle, grants })(toggled.agent);
+  assert.deepEqual(before.unavailableRoots, [], 'both selected roots are still granted');
+
+  // The user revokes the cloud-disk source only: its own Grant is disabled, the
+  // unrelated group-space Grant stays live.
+  listed = [listed[0], { ...listed[1], enabled: false }];
+  const status = createKbStatusReader({ projectionHandle: toggled.projectionHandle, grants })(toggled.agent);
   assert.deepEqual(status.selectedRoots, ['group-101-202', 'group-disk-404404'],
     'the user\'s choice is reported verbatim');
   assert.deepEqual(status.unavailableRoots, ['group-disk-404404'],
     'a revoked space is named as unavailable, never silently dropped');
-  assert.deepEqual(status.authorizedRoots.map((root) => root.rootId).sort(),
-    ['drive--2-recursive', 'group-101-202'].sort());
+  assert.deepEqual(status.authorizedRoots.map((root) => root.rootId), ['group-101-202']);
+  // The set is the user's selection MINUS the live Grants. An id that is neither
+  // selected nor authorized must never appear here — this field explains "why no
+  // results", it is not a second way to enumerate spaces the caller cannot see.
+  assert.equal(status.unavailableRoots.includes('group-101-202'), false, '授权中的根不进 unavailableRoots');
+  assert.equal(status.unavailableRoots.includes('group-disk-999999'), false, '未授权且未选过的 id 绝不出现');
+  assert.equal(status.unavailableRoots.every((rootId) => status.selectedRoots.includes(rootId)), true,
+    'unavailableRoots 只能来自 selectedRoots，不得泄漏任何未授权空间 id');
 });
 
 test('authorizedRoots 的 title 使用空间名缓存，缺名时回退为可读标签', async () => {
@@ -346,4 +375,60 @@ test('authorizedRoots 的 title 使用空间名缓存，缺名时回退为可读
   ].sort((left, right) => left.title.localeCompare(right.title, 'zh-Hans-CN')));
   assert.equal(status.authorizedRoots.every((root) => typeof root.title === 'string' && root.title !== ''), true,
     'every root must carry a non-empty title: a blank label reads as a broken picker');
+});
+
+test('取名缓存抛错时 kbStatus 仍然成功，title 退化成 <id> 标签', async () => {
+  const grants = {
+    list: () => [
+      { enabled: true, scopes: ['knowledge.read'], resources: [{ kind: 'group-disk', groupId: '750780', diskType: 2 }] },
+    ],
+  };
+  const toggled = createSwitch();
+  await toggled.durability();
+  toggled.toggle(' on');
+  await settle();
+
+  // A cache whose read throws is the worst case the picker can meet: the provider is
+  // broken *and* the caller asks for a name. The status read must survive it.
+  const broken = { titleOf() { throw new Error('space list unavailable'); } };
+  let status;
+  assert.doesNotThrow(() => {
+    status = createKbStatusReader({
+      projectionHandle: toggled.projectionHandle,
+      grants,
+      spaceTitles: broken,
+    })(toggled.agent);
+  });
+  assert.equal(status.enabled, true, '取名失败不得让 kbStatus 失败，更不得把开关读成关闭');
+  assert.deepEqual(status.authorizedRoots, [{ rootId: 'group-disk-750780', title: '云盘群组空间 750780' }]);
+});
+
+test('provider 取名失败：kbStatus 经 Remote 仍成功返回，只是 title 退化', async (t) => {
+  const toggled = createSwitch();
+  await toggled.durability();
+  toggled.toggle(' on');
+  await settle();
+
+  // A real cache whose provider call fails: `ensure()` must swallow it, and the read
+  // that follows must still be a successful status with a fallback title.
+  const failingTitles = createSpaceTitleCache({
+    listSpaces: async () => {
+      throw Object.assign(new Error('space list is offline'), { code: 'ecpan-cloud-unavailable' });
+    },
+  });
+
+  const dir = await tempDir('kb-status-titles-fail-');
+  const ctx = new Context();
+  t.after(async () => { await ctx.fiber.dispose(); await removeDir(dir); });
+  ctx.provide('ecpanClient', createFakeClient({ bots: [] }));
+  const installed = await installEcpanCloud(ctx, {
+    config: { dataDir: dir, watchConnection: false },
+    kb: { projectionHandle: toggled.projectionHandle, spaceTitles: failingTitles },
+  });
+  assert.equal(installed.remoteMounted, true);
+
+  const status = await ctx.ecpanCloud.kbStatus(toggled.agent);
+  assert.equal(status.enabled, true, 'provider 取名失败不得让 kbStatus 抛错或读成关闭');
+  assert.deepEqual(status.authorizedRoots, [], 'this Host has no Grant, so no root to title');
+  assert.equal(failingTitles.snapshot().lastError, 'ecpan-cloud-unavailable');
 });

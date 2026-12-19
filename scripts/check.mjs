@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -168,4 +169,15 @@ for (const literal of [
 assert.ok(!client.includes('@deepseek-ai/dsh-client-ui-primitives'),
   'Client must inherit Host theme and must not import Harness Client implementation packages');
 
+// 部署脚本的决定规则（lock 比对：路径折叠 + 投影行豁免）是纯函数，`--self-test` 只跑
+// 这些规则：不读 profile、不构建、不碰 pnpm。第一次写这两条规则时各自错过一次（一次把
+// peer 后缀当路径吞掉、一次没有豁免裸版本行导致合法 bump 永远被拒），所以让每次 `npm run
+// check` 都跑一遍，而不是只靠当班人的一次性副本实验。
+const selfTest = execFileSync(process.execPath, [resolve(root, 'scripts/deploy-profile.mjs'), '--self-test'], {
+  encoding: 'utf8',
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+assert.match(selfTest, /self-test: \d+ lockfile cases pass/u, 'the deploy script self-test must pass');
+
 process.stdout.write('manifest, patch, Host/Client artifacts and exports are valid\n');
+process.stdout.write(selfTest);

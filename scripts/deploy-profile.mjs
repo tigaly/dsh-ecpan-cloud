@@ -164,6 +164,60 @@ function isProjectionLine(line) {
   return /^version:\s*\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/u.test(line);
 }
 
+// Self-test for the rules that decide whether a deploy may proceed.
+//
+//   node scripts/deploy-profile.mjs --self-test
+//
+// Both rules below were wrong when first written: the path folding once swallowed the
+// peer suffix (`@scope/name`) instead of keeping the tarball name, and the projection
+// exemption did not exist at all, so a legitimate version bump was always refused. Pure
+// functions, no profile read, no build, no pnpm - so `npm run check` can run this on
+// every build without touching anything.
+if (process.argv.includes('--self-test')) {
+  const judge = (before, after) => changedLinesOutside(
+    collapseLockPaths(before),
+    collapseLockPaths(after),
+    'dsh-ecpan-cloud',
+  ).filter((line) => !isProjectionLine(line));
+
+  const cases = [
+    ['same tarball: relative vs absolute spelling',
+      '  version: file:../../../pi/a/tigaly-x-0.1.2.tgz(@deepseek-ai/cordis@4.2.1)\n',
+      '  version: file:D:/pi/a/tigaly-x-0.1.2.tgz(@deepseek-ai/cordis@4.2.1)\n', 0],
+    ['same basename under a different mount directory',
+      '  version: file:../publish-0.7.5/dsh-workbench-0.7.5.tgz\n',
+      '  version: file:N:/pi-tmp/publish-0.7.5/dsh-workbench-0.7.5.tgz\n', 0],
+    ['link target respelled',
+      '  version: link:../../../pi/bundle\n',
+      '  version: link:D:/pi/bundle\n', 0],
+    ['this package\'s own bare version line (a projection)',
+      '        version: 0.7.8\n',
+      '        version: 0.7.14\n', 0],
+    ['another package\'s tarball version move must be caught',
+      '  version: file:../../../pi/x/y-0.1.2.tgz(@deepseek-ai/cordis@4.2.1)\n',
+      '  version: file:D:/pi/x/y-0.1.3.tgz(@deepseek-ai/cordis@4.2.1)\n', 2],
+    ['a registry dependency move must be caught by its key',
+      "  '@deepseek-ai/cordis@4.2.1':\n    resolution: {integrity: sha512-AAA}\n",
+      "  '@deepseek-ai/cordis@4.2.0':\n    resolution: {integrity: sha512-BBB}\n", 4],
+    ['an integrity change must be caught',
+      '  resolution: {integrity: sha512-AAA, tarball: file:../../../pi/x/y-0.1.2.tgz}\n',
+      '  resolution: {integrity: sha512-BBB, tarball: file:D:/pi/x/y-0.1.2.tgz}\n', 2],
+  ];
+
+  let failed = 0;
+  for (const [label, before, after, expected] of cases) {
+    const foreign = judge(before, after);
+    const ok = foreign.length === expected;
+    if (!ok) failed += 1;
+    process.stdout.write(`${ok ? 'ok  ' : 'FAIL'} ${label} -> ${foreign.length} foreign line(s)`
+      + `${ok ? '' : `, wanted ${expected}:\n${foreign.map((line) => `       ${line}`).join('\n')}`}\n`);
+  }
+  process.stdout.write(failed === 0
+    ? `self-test: ${cases.length} lockfile cases pass\n`
+    : `self-test: ${failed} case(s) failed\n`);
+  process.exit(failed === 0 ? 0 : 1);
+}
+
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const { name, version } = manifest;
 const tarball = `${name.replace('@', '').replace('/', '-')}-${version}.tgz`;

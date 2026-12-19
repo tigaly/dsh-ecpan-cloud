@@ -258,24 +258,36 @@ test('prefers-reduced-motion 必须同时关掉滑块位移（不能只关箭头
 const MANIFEST = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
 const CHECK_SOURCE = readFileSync(new URL('../../scripts/check.mjs', import.meta.url), 'utf8');
 
+/** `engines.dsh` 下限里的 rc 号；清单文件名用它拼，而不是各处硬编码。 */
+function floorRelease() {
+  const floor = String(MANIFEST.engines?.dsh ?? '');
+  const release = floor.match(/rc\.(\d+)/u)?.[1];
+  assert.ok(release, `engines.dsh 必须写清 rc 版本，实际 ${floor}`);
+  return release;
+}
+
 /**
- * 门禁**真正读**的那一份清单。
+ * 门禁**真正读**的那些清单。
  *
  * 从 `check.mjs` 的读取语句里取，而不是在这里写死文件名：写死的话，升级宿主后测试还在读
- * 旧清单，会一边绿一边验着过期的东西。顺带也让"目录里多出一份没人读的 rc4 清单"这种事
- * 在下面那条测试里被点名（历史残留：未跟踪的 `scripts/dsh-theme-tokens.rc4.json`，
- * 454 项，两个主题包的 `src/styles` 都不声明 `--dsw-desktop-window-tint`）。
+ * 旧清单，会一边绿一边验着过期的东西。取全部而不是第一处，是为了给"显式支持多版本"
+ * 留出空间——只要那份清单真的被门禁读，它就合法；没被读的才是残留（历史案例：未跟踪的
+ * `scripts/dsh-theme-tokens.rc4.json`，454 项，两个主题包的 `src/styles` 都不声明
+ * `--dsw-desktop-window-tint`，而 `check.mjs` 只读 rc2，于是全量测试唯一红就是下面那条）。
  */
-function gateInventoryName() {
-  const match = CHECK_SOURCE.match(/readFile\(resolve\(root,\s*'scripts\/([^']+\.json)'\)/u);
-  assert.ok(match, "check.mjs 必须用 readFile(resolve(root, 'scripts/…json')) 读 token 清单");
-  return match[1];
+function gateInventoryNames() {
+  const matches = [...CHECK_SOURCE.matchAll(/readFile\(resolve\(root,\s*'scripts\/(dsh-theme-tokens\.rc\d+\.json)'\)/gu)]
+    .map((match) => match[1]);
+  assert.ok(matches.length > 0, "check.mjs 必须用 readFile(resolve(root, 'scripts/dsh-theme-tokens.rcN.json')) 读清单");
+  return [...new Set(matches)];
 }
 
 test('样式读到的每个自定义属性都必须在下限宿主的真实清单里（拼错的名字在这里就红，不必等到打包）', () => {
   // 清单与门禁同源：scripts/check.mjs 读的是同一个 JSON。这里只是提前到源码层，
   // 并且把「不是 --dsw-* 也不是插件自有的 --ecpan-*」也一并挡掉。
-  const inventoryUrl = new URL(`../../scripts/${gateInventoryName()}`, import.meta.url);
+  // 白名单永远按**下限**那一版验：高版本的清单更全，拿它验会让"下限宿主上缺 token"漏过去。
+  const floorInventory = `dsh-theme-tokens.rc${floorRelease()}.json`;
+  const inventoryUrl = new URL(`../../scripts/${floorInventory}`, import.meta.url);
   const inventory = new Set(JSON.parse(readFileSync(inventoryUrl, 'utf8')));
   assert.ok(inventory.size > 100, `token 清单太小（${inventory.size}），生成脚本可能跑错了目录`);
   assert.ok(inventory.has('--dsw-alias-border-l3') && inventory.has('--dsw-focus-ring-width'),
@@ -294,17 +306,17 @@ test('样式读到的每个自定义属性都必须在下限宿主的真实清�
 
 test('token 清单必须与 engines.dsh 的下限同版本，且 scripts/ 里不得留下门禁不读的清单', () => {
   const floor = String(MANIFEST.engines?.dsh ?? '');
-  const release = floor.match(/rc\.(\d+)/u)?.[1];
-  assert.ok(release, `engines.dsh 必须写清 rc 版本，实际 ${floor}`);
-  const gateInventory = gateInventoryName();
-  assert.equal(gateInventory, `dsh-theme-tokens.rc${release}.json`,
-    `engines.dsh=${floor}，门禁却读 ${gateInventory}：升级宿主后必须重生成清单，不能让门禁假装还新鲜`);
+  const floorInventory = `dsh-theme-tokens.rc${floorRelease()}.json`;
+  const gateInventories = gateInventoryNames();
+  assert.ok(gateInventories.includes(floorInventory),
+    `engines.dsh=${floor}，门禁却只读 ${gateInventories.join('、')}：升级宿主后必须重生成清单，`
+    + '不能让门禁拿着高版本的清单假装下限也支持');
 
   // 多版本本身没问题，问题是"多出来的那份没人读"：它会让"用的是哪版清单"取决于文件名
   // 排序或某次手滑，而不是取决于 engines.dsh。要么删掉，要么让 check.mjs 显式支持多版本。
   const orphans = readdirSync(new URL('../../scripts/', import.meta.url))
     .filter((name) => /^dsh-theme-tokens\.rc\d+\.json$/u.test(name))
-    .filter((name) => name !== gateInventory);
+    .filter((name) => !gateInventories.includes(name));
   assert.deepEqual(orphans, [],
     `scripts/ 里有门禁不读的清单：${orphans.join('、') || '（无）'}。`
     + '这类残留（例如未跟踪的 rc4 清单）会让合并后的 `npm test` 红：删掉它，'

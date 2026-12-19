@@ -96,6 +96,22 @@ export const KB_COVERAGE_VALUES = Object.freeze([true, false, 'unknown']);
 
 /** `limit` follows the tool schema: default 6 (DESIGN §7.3). */
 export const KB_SEARCH_LIMIT_DEFAULT = 6;
+
+/**
+ * How long a `kb_search` waits for the **cloud** metadata pass by default.
+ *
+ * The local FTS mirror answers in milliseconds (measured 1–13 ms over the 137k-chunk
+ * index), while the provider walk behind the metadata pass is an HTTP round trip that
+ * took ~30 s per call in the field. Waiting for it on every search turned a single
+ * question into a 22-minute turn, so the default is a bounded wait: past the budget the
+ * local hits are returned and `coverage.complete` stays `'unknown'` — never `true` —
+ * which is the honest reading of "the corpus was not re-consulted". A caller that needs
+ * the live pass asks for it explicitly with `live: true`.
+ */
+export const KB_SEARCH_LIVE_BUDGET_MS = 2_000;
+
+/** Unique sentinel: `undefined` is a legal envelope value, so the race needs its own. */
+const KB_SEARCH_BUDGET_EXPIRED = Symbol('kb-search-budget-expired');
 export const KB_SEARCH_LIMIT_MAX = 50;
 
 /** DESIGN §8: 摘录 ≤ 4KB, `kb_read` ≤ `maxChars` (default 40KB, hard top 120KB). */
@@ -466,6 +482,21 @@ function strictFreshnessOf(value) {
 }
 
 /**
+ * `live` asks the search to wait for the cloud metadata pass instead of bounding it.
+ *
+ * Default `false`: bounded wait (KB_SEARCH_LIVE_BUDGET_MS). A search that answered from
+ * the local mirror in milliseconds must not spend half a minute on an HTTP walk nobody
+ * asked for; a caller that wants the live corpus says so.
+ */
+function liveOf(value) {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== 'boolean') {
+    throw new KbToolImplError(KB_INVALID_ARGUMENT, 'live-not-a-boolean');
+  }
+  return value;
+}
+
+/**
  * Build the model-visible hit from an untrusted one.
  *
  * Deliberately an **allowlist**: `{ documentId, citationId, rootId, kind, groupId,
@@ -586,7 +617,7 @@ function rootsOf(raw, scope) {
  *    complete while a corpus was never consulted would be the same lie in the
  *    other direction.
  */
-function coverageOf(rawCoverage, roots, bodyIndex) {
+function coverageOf(rawCoverage, roots, bodyIndex, liveState) {
   const source = isObjectLike(rawCoverage) ? rawCoverage : {};
   let complete = source.complete;
   if (!KB_COVERAGE_VALUES.includes(complete)) complete = 'unknown';
@@ -595,7 +626,12 @@ function coverageOf(rawCoverage, roots, bodyIndex) {
       && roots.some((rootId) => typeof rootId === 'string' && rootId.startsWith('group-'));
     if (coveredGroupRoot || bodyIndex?.ok !== true) complete = 'unknown';
   }
+  // A bounded wait that expired means the corpus was NOT re-consulted: `complete`
+  // may not stay `true` (that would claim a live scan that never finished), and the
+  // caller must be able to see why the answer came back fast.
+  if (liveState === 'timed-out') complete = 'unknown';
   const coverage = { complete };
+  if (liveState !== undefined) coverage.live = liveState === 'waited';
   if (Number.isSafeInteger(source.scannedCount) && source.scannedCount >= 0) {
     coverage.scannedCount = source.scannedCount;
   }
@@ -928,6 +964,7 @@ export function createKbSearch({
     const limit = limitOf(args.limit);
     const scanControls = scanControlsOf(args);
     const strictFreshness = strictFreshnessOf(args.strictFreshness);
+    const live = liveOf(args.live);
     // Read before the first request: a search that cannot judge its own results
     // must not make them in the first place.
     const scope = readScope(authorizedGroupIds);
@@ -966,7 +1003,32 @@ export function createKbSearch({
       // the caller used to get.
       .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
 
-    const metadata = await metadataPass;
+    // The cloud pass is bounded by default (see KB_SEARCH_LIVE_BUDGET_MS): a local
+    // search must not block on an HTTP walk that measured ~30 s. `live: true` keeps the
+    // old unbounded behaviour for callers that genuinely need the live corpus.
+    let liveState = 'waited';
+    let metadata;
+    if (live === true) {
+      metadata = await metadataPass;
+    } else {
+      let timer;
+      const budget = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(KB_SEARCH_BUDGET_EXPIRED), KB_SEARCH_LIVE_BUDGET_MS);
+        if (typeof timer?.unref === 'function') timer.unref();
+      });
+      try {
+        metadata = await Promise.race([metadataPass, budget]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      if (metadata === KB_SEARCH_BUDGET_EXPIRED) {
+        // The walk keeps running; its result is not needed and must not surface as an
+        // unhandled rejection later.
+        Promise.resolve(metadataPass).catch(() => {});
+        metadata = { hits: [] };
+        liveState = 'timed-out';
+      }
+    }
     if (!isObjectLike(metadata) || !Array.isArray(metadata.hits)) {
       throw new KbToolImplError(KB_UPSTREAM_INVALID, 'search-knowledge-envelope');
     }
@@ -1011,7 +1073,7 @@ export function createKbSearch({
     }
 
     const roots = rootsOf(metadata.roots, scope);
-    const coverage = coverageOf(metadata.coverage, roots, bodyIndex);
+    const coverage = coverageOf(metadata.coverage, roots, bodyIndex, liveState);
     const matched = [...byDocumentId.values()];
     // Cut *after* filtering: an unauthorized or duplicated hit must not consume one
     // of the slots the caller asked for.

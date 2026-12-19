@@ -154,6 +154,11 @@ const KB_SEARCH_PARAMETERS = deepFreeze({
       type: 'boolean',
       description: '为 true 时直接剔除 evidenceState 为 stale 的命中；默认保留并标注。',
     },
+    live: {
+      type: 'boolean',
+      description: '为 true 时等到云端元数据检索跑完（云端走一次 HTTP，实测可达数十秒）；'
+        + '默认只等一个很短的预算（约 2 秒），超时就用本地索引的结果并标注 complete: "unknown"。',
+    },
   },
   required: ['query'],
 });

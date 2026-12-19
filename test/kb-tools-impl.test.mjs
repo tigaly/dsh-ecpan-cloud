@@ -1136,3 +1136,46 @@ test('kb_index 同样按会话范围收窄，且越权 rootIds 被拒绝', async
   );
   assert.equal(runCalls.length, 1, '被拒的调用不得触发一次爬取');
 });
+
+test('云端元数据检索默认有预算：超过预算就用本地结果，并如实标注 live:false / complete:"unknown"', async () => {
+  // 真机证据：一次提问里 kb_search 10 次共 302 秒（平均 30.2 秒），而本地 FTS 实测 1~13 ms。
+  // 22 分钟的一轮里 45% 是工具时间，主要就是这 10 次各自等了一遍云端 HTTP 走查。
+  const { kbSearch, calls } = createSearch({
+    // 云端永不返回：模拟慢走查
+    metadataHits: [],
+    indexHits: [bodyHit({ documentId: 'doc-local' })],
+  });
+  const searchKnowledge = () => new Promise(() => {});
+  const slow = createKbSearch({
+    searchKnowledge,
+    readIndex: async () => [bodyHit({ documentId: 'doc-local' })],
+    authorizedGroupIds: () => [AUTHORIZED],
+    now: () => CLOCK,
+  });
+
+  const started = Date.now();
+  const result = await slow({ query: '风险防控' }, {});
+  const elapsed = Date.now() - started;
+
+  assert.ok(elapsed < 4_000, `默认必须在预算内返回，实际 ${elapsed}ms`);
+  assert.equal(result.hits.length, 1, '超时不是空结果：本地命中照常返回');
+  assert.equal(result.coverage.live, false, '超时必须如实标注 live:false');
+  assert.equal(result.coverage.complete, 'unknown', '没有重新走过语料时 complete 不能是 true');
+  assert.ok(kbSearch && calls, 'fixture sanity');
+});
+
+test('live:true 时仍然等云端跑完（需要实时语料时不受预算限制）', async () => {
+  const search = createKbSearch({
+    searchKnowledge: async () => ({
+      hits: [metadataHit({ documentId: 'doc-cloud' })],
+      roots: [`group-disk-${AUTHORIZED}`],
+      coverage: { complete: false },
+    }),
+    readIndex: async () => [],
+    authorizedGroupIds: () => [AUTHORIZED],
+    now: () => CLOCK,
+  });
+  const result = await search({ query: 'x', live: true }, {});
+  assert.deepEqual(result.hits.map((h) => h.documentId), ['doc-cloud']);
+  assert.equal(result.coverage.live, true);
+});

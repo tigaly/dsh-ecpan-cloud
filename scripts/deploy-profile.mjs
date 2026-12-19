@@ -62,6 +62,32 @@ if (previous === wanted) {
 }
 
 step('4/5 pnpm install', profile);
+// Pre-flight: a deploy may only realise **this package's** tarball. If the profile's
+// declared dependencies are not the ones the lockfile already resolves, `pnpm install`
+// would silently re-resolve the whole tree — on 2026-12-19 that moved eleven official
+// `@deepseek-ai/dsh-*` packages from 0.3.0-rc.3 to rc.4 and `dsh-whale-pod` 0.9.38 →
+// 0.9.42, after which two official entries (`im-http`, `im-core`) failed to import and
+// the plugin row could not be reloaded at all. The drift was declared long before; the
+// install is what made it real. So: refuse, and let a human decide which side is right.
+const lockPath = join(profile, 'pnpm-lock.yaml');
+if (!dryRun && existsSync(lockPath)) {
+  const lock = readFileSync(lockPath, 'utf8');
+  const drift = [];
+  for (const [dep, spec] of Object.entries(profileManifest.dependencies ?? {})) {
+    if (typeof spec !== 'string' || spec.startsWith('file:') || spec.startsWith('link:')) continue;
+    if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/u.test(spec)) continue; // a range: not judgeable here
+    if (dep === name) continue; // our own entry is expected to move
+    if (!lock.includes(`${dep}@${spec}`)) drift.push(`${dep}@${spec}`);
+  }
+  if (drift.length > 0) {
+    throw new Error(
+      `refusing to install: the profile declares dependencies the lockfile does not resolve, `
+      + `so pnpm would re-resolve the whole tree (${drift.join(', ')}). `
+      + `Reconcile the profile on purpose (upgrade the lockfile, or pin the declared versions back) `
+      + `and only then deploy. Nothing was installed.`,
+    );
+  }
+}
 run('pnpm', ['install', '--reporter=append-only'], profile);
 
 step('5/5 verify', '');

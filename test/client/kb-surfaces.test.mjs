@@ -4,7 +4,13 @@ import { readFileSync } from 'node:fs';
 import React from 'react';
 import TestRenderer from 'react-test-renderer';
 
-import { KB_TOGGLE_SLOT, apply, registerKbSurfaces } from '../../src/client/index.mjs';
+import {
+  KB_PICKER_NAME_RETRIES,
+  KB_PICKER_NAME_RETRY_MS,
+  KB_TOGGLE_SLOT,
+  apply,
+  registerKbSurfaces,
+} from '../../src/client/index.mjs';
 import {
   KB_COMMAND_OFF,
   KB_COMMAND_ON,
@@ -803,8 +809,18 @@ test('冷缓存下的占位名会在弹层打开后自动补读一次（用户�
     ?? walk(tree()).find((n) => typeof n.props?.onClick === 'function' && n.props?.['data-kb-status'] !== undefined);
   assert.ok(trigger, 'trigger must exist');
   await TestRenderer.act(async () => { trigger.props.onClick(); await new Promise((r) => setImmediate(r)); });
-  await TestRenderer.act(async () => { await new Promise((r) => setTimeout(r, 900)); });
-  const text = JSON.stringify(tree());
-  assert.ok(text.includes('数智能力开发组管理总控表') || call >= 2,
-    `the follow-up read must run (calls=${call})`);
+  // 这里原来是固定等 900ms，而补读的退避是 `KB_PICKER_NAME_RETRY_MS × attempt`
+  // （2026-12-19 从 700 改成 900、次数 2 改成 5）：固定等待在新常量下**余量为 0**，
+  // 只能靠 `|| call >= 2` 兜底通过，而那条兜底测的是"有没有再读一次"，不是"占位名真的被替换"。
+  // 现在改成按生产常量推出的预算轮询，并**要求真名出现**：既不会因为常量调整而假绿，
+  // 也不会为了等一个早就到了的结果白等 900ms。
+  const REAL_NAME = '数智能力开发组管理总控表';
+  const budget = (KB_PICKER_NAME_RETRIES + 1) * KB_PICKER_NAME_RETRY_MS + 300;
+  const deadline = Date.now() + budget;
+  const showsRealName = () => JSON.stringify(tree()).includes(REAL_NAME);
+  while (Date.now() < deadline && !showsRealName()) {
+    await TestRenderer.act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+  }
+  assert.ok(showsRealName(), `冷缓存占位名必须在 ${budget}ms 的重试预算内被替换成真名（calls=${call}）`);
+  assert.ok(call >= 2, `补读必须真的发生（calls=${call}）`);
 });

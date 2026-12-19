@@ -122,6 +122,36 @@ function changedLinesOutside(before, after, marker) {
     .filter((line) => line !== '' && !line.includes(marker));
 }
 
+/**
+ * Reduce every `file:`/`link:` target to its last path segment before comparing.
+ *
+ * pnpm spells a local dependency either relative to the profile (`file:../../../pi/…`) or
+ * absolute (`file:D:/pi/…`), and a refresh may switch between the two; that is
+ * representation, not identity. The last segment keeps everything that identifies the
+ * package — the tarball filename carries its version (`…-0.1.2.tgz`), and a registry
+ * dependency's identity lives in its `packages:`/`snapshots:` key, which has no path at
+ * all. The target stops at the first `(` so the peer suffix (`(@deepseek-ai/cordis@4.2.1)`)
+ * is never mistaken for a path.
+ */
+function collapseLockPaths(text) {
+  return text.replace(/\b(file|link):([^\s'",)\]\(]*)/gu, (_match, kind, target) => {
+    const tail = target.slice(target.lastIndexOf('/') + 1);
+    return `${kind}:${tail}`;
+  });
+}
+
+/**
+ * Is this line only a resolved-version projection?
+ *
+ * `version: 4.2.1` names no package: a registry dependency's identity is its
+ * `packages:`/`snapshots:` key (`@scope/name@4.2.1`), which is compared separately and
+ * does carry the name. This package's own snapshot contains such a line with no name on
+ * it, so without this exemption a legitimate version bump would always be refused.
+ */
+function isProjectionLine(line) {
+  return /^version:\s*\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/u.test(line);
+}
+
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const { name, version } = manifest;
 const tarball = `${name.replace('@', '').replace('/', '-')}-${version}.tgz`;
@@ -211,6 +241,16 @@ if (!dryRun && existsSync(lockPath)) {
       );
     }
     process.stdout.write(`${lockSpecifier ?? '(absent)'} -> ${wanted} (--refresh-lock)\n`);
+    // The refresh has to run *after* the profile names the new tarball: `pnpm install
+    // --lockfile-only` resolves the specs it finds in the profile's package.json, so with
+    // the old spec still in place it would refresh the lock back to the old tarball and
+    // then fail the check below ("still names … after --lockfile-only"). Both files are
+    // backed up first, and a refused refresh puts both back, so a refusal still leaves the
+    // profile exactly as it was found.
+    const manifestBackup = `${profileManifestPath}.bak-${Date.now()}-prerefresh`;
+    copyFileSync(profileManifestPath, manifestBackup);
+    profileManifest.dependencies = { ...(profileManifest.dependencies ?? {}), [name]: wanted };
+    writeFileSync(profileManifestPath, `${JSON.stringify(profileManifest, null, 2)}\n`);
     // pnpm's refresh is not surgical. A byte-faithful rehearsal of this very profile
     // re-serialised 38 lines and moved every `file:` dependency's recorded path from
     // `file:../../../pi/…` to `file:D:/pi/…` (versions and integrities unchanged). The
@@ -221,11 +261,25 @@ if (!dryRun && existsSync(lockPath)) {
     const lockBefore = readFileSync(lockPath, 'utf8');
     const backupPath = `${lockPath}.bak-${Date.now()}-preprefresh`;
     copyFileSync(lockPath, backupPath);
+    const restoreBoth = () => {
+      copyFileSync(backupPath, lockPath);
+      copyFileSync(manifestBackup, profileManifestPath);
+    };
     run('pnpm', ['install', '--lockfile-only', '--reporter=append-only'], profile);
     const lockAfter = readFileSync(lockPath, 'utf8');
-    const foreign = changedLinesOutside(lockBefore, lockAfter, 'dsh-ecpan-cloud');
+    // A bare `version: X.Y.Z` line is a projection, not an identity: for a registry
+    // dependency the identity lives in the `packages:`/`snapshots:` key
+    // (`@scope/name@X.Y.Z`), which carries the name and is still compared. This package's
+    // own snapshot has such a line inside it, and it has no name on it to recognise - so
+    // without this exemption a legitimate bump would always be refused.
+    const foreign = changedLinesOutside(
+      collapseLockPaths(lockBefore),
+      collapseLockPaths(lockAfter),
+      'dsh-ecpan-cloud',
+    )
+      .filter((line) => !isProjectionLine(line));
     if (foreign.length > 0) {
-      copyFileSync(backupPath, lockPath);
+      restoreBoth();
       throw new Error(
         `refusing to install: 'pnpm install --lockfile-only' also rewrote ${foreign.length} line(s) `
         + `outside this package's entry, so ${lockPath} was restored from ${backupPath}:\n`
@@ -235,6 +289,7 @@ if (!dryRun && existsSync(lockPath)) {
     }
     const refreshed = lockedSpecifiers(lockAfter).get(name);
     if (refreshed !== wanted) {
+      restoreBoth();
       throw new Error(`the lockfile still names ${refreshed ?? '(absent)'} after --lockfile-only; refusing to install`);
     }
     process.stdout.write('lockfile now names the tarball this deploy just packed, and nothing else moved\n');

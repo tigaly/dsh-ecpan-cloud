@@ -125,6 +125,15 @@ export const KB_SEARCH_LIMIT_DEFAULT = 6;
  */
 export const KB_SEARCH_LIVE_BUDGET_MS = 2_000;
 
+/**
+ * How long a search the local mirror already answered still waits for the cloud pass.
+ * The walk is a bonus there (newer, not-yet-indexed documents), so it must not cost
+ * the full budget: 300 ms catches a warm response and keeps 18 searches at ~5 s
+ * instead of 36 s. Past it the walk is abandoned and coverage.live reads false -
+ * never a claim that it finished.
+ */
+export const KB_SEARCH_LIVE_GRACE_MS = 300;
+
 /** Unique sentinel: `undefined` is a legal envelope value, so the race needs its own. */
 const KB_SEARCH_BUDGET_EXPIRED = Symbol('kb-search-budget-expired');
 export const KB_SEARCH_LIMIT_MAX = 50;
@@ -1037,9 +1046,19 @@ export function createKbSearch({
     if (live === true) {
       metadata = await metadataPass;
     } else {
+      // How long the cloud pass may hold the answer. When the local mirror already
+      // answered, the walk is a *bonus* (its hits still merge in), so it gets a short
+      // grace window instead of the full budget: 18 searches at 2 s each were 36 s of
+      // a 2.9-minute turn for a corpus the mirror already covered 1799/1799. A search
+      // the mirror cannot answer keeps the full budget, because then the walk is the
+      // only source there is.
+      const localOnly = await bodySettled;
+      const localAnswered = localOnly.ok === true
+        && Array.isArray(localOnly.value) && localOnly.value.length > 0;
+      const budgetMs = localAnswered ? KB_SEARCH_LIVE_GRACE_MS : KB_SEARCH_LIVE_BUDGET_MS;
       let timer;
       const budget = new Promise((resolve) => {
-        timer = setTimeout(() => resolve(KB_SEARCH_BUDGET_EXPIRED), KB_SEARCH_LIVE_BUDGET_MS);
+        timer = setTimeout(() => resolve(KB_SEARCH_BUDGET_EXPIRED), budgetMs);
         if (typeof timer?.unref === 'function') timer.unref();
       });
       try {

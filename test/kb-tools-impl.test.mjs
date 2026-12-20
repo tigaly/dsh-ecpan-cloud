@@ -1351,3 +1351,26 @@ test('live:true 时仍然等云端跑完（需要实时语料时不受预算限�
   assert.deepEqual(result.hits.map((h) => h.documentId), ['doc-cloud']);
   assert.equal(result.coverage.live, true);
 });
+
+test('本地已命中时，云端那一路只给很短宽限：慢云端不能把答案拖到秒级', async () => {
+  // 真机证据：一轮 2.9 分钟的会话里 18 次 kb_search 各花 2 秒 = 36 秒（工具的 95%），
+  // 而本地索引当时已覆盖 1799/1799。云端命中仍然合并，但不该独占预算。
+  let localCalled = 0;
+  const search = createKbSearch({
+    // 云端永不返回（模拟慢走查）
+    searchKnowledge: () => new Promise(() => {}),
+    readIndex: async () => {
+      localCalled += 1;
+      return [bodyHit({ documentId: 'doc-local' })];
+    },
+    authorizedGroupIds: () => [AUTHORIZED],
+    now: () => CLOCK,
+  });
+  const started = Date.now();
+  const result = await search({ query: '风险防控' }, {});
+  const elapsed = Date.now() - started;
+  assert.equal(localCalled, 1);
+  assert.ok(elapsed < 1_200, `本地已命中时必须在宽限内返回，实际 ${elapsed}ms`);
+  assert.equal(result.hits.length, 1, '本地命中照常返回');
+  assert.equal(result.coverage.live, false, '宽限内没等到云端时必须如实标注 live:false');
+});

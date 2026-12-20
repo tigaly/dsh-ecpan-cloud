@@ -5,3 +5,4 @@ lib/
 # Python 桥自动生成的字节码目录（提取模块被 import 时产生）
 __pycache__/
 *.pyc
+compare/

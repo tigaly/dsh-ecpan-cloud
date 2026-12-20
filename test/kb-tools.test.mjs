@@ -325,3 +325,12 @@ test('注册失败不能让插件装不上：systemPrompt 缺失时静默降级'
   assert.match(source, /const systemPrompt = serviceOf\(ctx, 'systemPrompt'\);/u, '用服务查找而不是硬依赖注入');
   assert.match(source, /A Host without a system-prompt service still loads/u, '注释要写明降级意图');
 });
+
+test('提示词必须约束检索次数，并禁止用终端核对内部资料', () => {
+  // 真机：同一问题三轮 35/16/26 步，工具只占 16%，多出来的步数是 23 次检索 + 10 个终端步。
+  const text = KB_USAGE_LINES.join('\n');
+  assert.match(text, /检索要收敛/u);
+  assert.match(text, /1~3 次检索/u, '要给出次数上限，而不是“少检索”这种空话');
+  assert.match(text, /snippet 足以回答就直接答/u, '要说明 snippet 已是正文');
+  assert.match(text, /内部资料问题不要开终端/u, '要明确禁止用终端核对索引');
+});

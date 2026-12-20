@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { translator } from './locales.mjs';
 import { SourcesPanel } from './sources-panel.mjs';
+import { KbFullSyncCard } from './kb-full-sync.mjs';
 import { baseStyles } from './theme.mjs';
 import {
   CLOUD_DOMAIN_OPTIONS,
@@ -680,6 +681,11 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
       onTurnOnKnowledge: turnOnKnowledge,
       onSourcesChanged: syncAfterSourcesChange,
     }) : null,
+    // 「索引维护」跟着「知识库来源」：两者说的是同一件事的两半——来源决定读哪里，
+    // 这一张决定什么时候把已授权文档整份重读一遍。它**不**受 providerId / phase 门控：
+    // 卡片只问"这个 Host 有没有 kbIndexFull"，所以旧 Host 上它必须照常出现并禁用，
+    // 而不是跟着上面的条件一起消失（一个凭空不见的按钮等于没人告诉你它不存在）。
+    h(KbFullSyncCard, { cloud, t }),
     // 「云内容开关」是这一页**唯一**的全局开关，也是用户唯一能"关掉云访问"的路径，
     // 所以它必须留在正常视野里，不能像授权记录那样收进折叠。授权群与云盘群组空间
     // 两个分区已从这里拿掉：前者只在策略面板里授权，后者就是上面的「知识库来源」。

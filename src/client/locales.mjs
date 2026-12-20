@@ -75,6 +75,18 @@ export const en = Object.freeze({
   confirmConfigBody: 'Once saved, this plugin can read cloud content in the newly enabled area. Confirm this is the access boundary you want.',
   backEdit: 'Back to edit',
   confirmEnableSave: 'Confirm and save',
+  // 「索引维护」：手工全量重建的按钮与它的三句说明。说明里那句周期是**有条件**的
+  // （Host 侧真的注册了每周任务才成立），所以文案与实现必须成对核对，见
+  // `kb-full-sync.mjs`。
+  kbFullSyncTitle: 'Index maintenance',
+  kbFullSyncButton: 'Full sync now',
+  kbFullSyncBusy: 'Syncing…',
+  kbFullSyncDescription: 'A full sync runs automatically once a week; to rebuild right now, use the button above.',
+  kbFullSyncUnsupported: 'This Host does not support a manual full sync.',
+  kbFullSyncDone: 'Full sync finished: {documents} document(s), {failures} failure(s).',
+  kbFullSyncFailed: 'Full sync failed ({code}).',
+  kbFullSyncRunning: 'A full sync is already running; try again later.',
+  kbFullSyncContinues: 'This run reached its per-run limit, so some documents are still pending; run it again to continue.',
   // 「知识库来源」——用户面只出现空间名字、目录和是否生效；Grant/scope/callerId 这些
   // 后台概念不进入任何一条文案（旧编辑器仍留在页面下方，但不需要用户理解它）。
   sourcesTitle: 'Knowledge sources',
@@ -350,6 +362,18 @@ export const zh = Object.freeze({
   confirmConfigBody: '保存后本插件可以读取新开启范围内的云内容。请确认这是你要的访问边界。',
   backEdit: '返回修改',
   confirmEnableSave: '确认开启并保存',
+  // 「索引维护」：手工全量重建的按钮与它的三句说明。说明里那句周期是**有条件**的
+  // （Host 侧真的注册了每周任务才成立），所以文案与实现必须成对核对，见
+  // `kb-full-sync.mjs`。
+  kbFullSyncTitle: '索引维护',
+  kbFullSyncButton: '立即全量同步',
+  kbFullSyncBusy: '同步中…',
+  kbFullSyncDescription: '每周自动同步一次全量；如需立即重建，可点上面的按钮。',
+  kbFullSyncUnsupported: '当前 Host 不支持手工全量同步',
+  kbFullSyncDone: '全量同步完成：文档 {documents} 份，失败 {failures} 份。',
+  kbFullSyncFailed: '全量同步失败（{code}）。',
+  kbFullSyncRunning: '已有一次全量同步在进行中，请稍后再试。',
+  kbFullSyncContinues: '本次运行已到单次上限，仍有文档未处理；再次点击可继续。',
   // 「知识库来源」——用户面只出现空间名字、目录和是否生效；Grant/scope/callerId 这些
   // 后台概念不进入任何一条文案（旧编辑器仍留在页面下方，但不需要用户理解它）。
   sourcesTitle: '知识库来源',

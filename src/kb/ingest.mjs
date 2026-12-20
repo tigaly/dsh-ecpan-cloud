@@ -53,14 +53,23 @@ import { KB_PARSER_VERSION } from './index-store.mjs';
  * direction. A stale hit is a citation to text that no longer exists; a redundant
  * read is only a read.
  *
- * **Known limit of this probe, caused by a read-only dependency.** An
- * `index-store` revision is canonicalized from `md5`/`version` only, while the
- * stored `parserVersion` lives in its own column and is compared on upsert, not
- * by `hasDocument` (which takes no parser argument and exposes no getter for it).
- * A bump of `KB_PARSER_VERSION` is therefore *invisible* to this probe: unchanged
- * documents keep their old cut until the index is rebuilt. Rebuilding means
- * starting from a fresh `<dataDir>/kb-index/<hash>.sqlite`; the wiring owner does
- * that, and this module does not delete anything.
+ * **Known limit of this probe, and the two ways out.** An `index-store` revision is
+ * canonicalized from `md5`/`version` only, while the stored `parserVersion` lives in
+ * its own column and is compared on upsert, not by `hasDocument` (which takes no
+ * parser argument and exposes no getter for it). A bump of `KB_PARSER_VERSION` is
+ * therefore *invisible* to this probe: unchanged documents keep their old cut until
+ * the index is rebuilt. `force: true` is the per-run escape hatch — it skips the
+ * probe, re-reads the bytes and marks the write `rewrite` so the store cannot take
+ * its own no-op path either (see `index-store.mjs` `upsertDocument`); that is how an
+ * old index gets its `bodies` rows back instead of staying token soup.
+ *
+ * ## Narrowing a run to a few files
+ * `onlyFileNames` is a `Set` of file **display names**: when it is given, every other
+ * file the walk meets is not even considered (it is never downloaded, extracted or
+ * counted). It exists for `kb_index({ paths })`, where the caller named a handful of
+ * documents out of a space and the crawl still has to start from a *directory* —
+ * `(startParentId, onlyFileNames)` together are "only these files in that folder".
+ * Both it and `force` default to "off", so an existing caller's run is unchanged.
  *
  * ## Two water levels, one meaning
  * `maxFiles` and `maxBytes` bound a run so an ingest can never be unbounded work
@@ -420,6 +429,10 @@ function directoryIdOf(context) {
  * @param {(item: object) => number} [options.readLimitOf] how many bytes to read for one
  *   file; defaults to the 2 MiB text ceiling, which is wrong for a zip container
  * @param {{maxFiles?: number, maxBytes?: number, maxDepth?: number}} [options.limits]
+ * @param {Set<string>} [options.onlyFileNames] read only these file display names;
+ *   omitted means every file the walk meets
+ * @param {boolean} [options.force] skip the `hasDocument` probe and push the write
+ *   through the store's no-op fast path (a genuine re-read; defaults to `false`)
  * @param {AbortSignal} [options.signal]
  * @param {() => number} [options.now] injected clock (epoch ms)
  * @returns {Promise<{documents: number, filesSeen: number, bytesRead: number,
@@ -436,6 +449,8 @@ export async function ingestKnowledgeRoot({
   admit = null,
   readLimitOf = null,
   limits = KB_INGEST_LIMITS,
+  onlyFileNames,
+  force,
   signal,
   now = Date.now,
 } = {}) {
@@ -447,6 +462,16 @@ export async function ingestKnowledgeRoot({
   if (readLimitOf !== null && typeof readLimitOf !== 'function') {
     throw invalidArgument('invalid-read-limit', 'readLimitOf must be a function.');
   }
+  if (onlyFileNames !== undefined && onlyFileNames !== null && !(onlyFileNames instanceof Set)) {
+    throw invalidArgument('invalid-only-file-names', 'onlyFileNames must be a Set of file names.');
+  }
+  if (force !== undefined && force !== null && typeof force !== 'boolean') {
+    throw invalidArgument('invalid-force', 'force must be a boolean.');
+  }
+  // `null` and `undefined` both mean "no name filter". An empty Set is *not* the same
+  // thing: it means "no file matches", which is a legitimate and cheap answer.
+  const wantedNames = onlyFileNames instanceof Set ? onlyFileNames : null;
+  const forced = force === true;
   const readLimitFor = typeof readLimitOf === 'function'
     ? (item) => readLimitOf(item)
     : () => KB_EXTRACT_LIMITS.maxTextBytes;
@@ -480,6 +505,11 @@ export async function ingestKnowledgeRoot({
       // `unsupported` during phase 2, where the caller can see it.
       if (!item || item.isDirectory === true) return;
       filesSeen += 1;
+      // A name filter is applied here, before the candidate is even kept: a run
+      // narrowed to three files must not pay a page of memory (or a `maxFiles` slot)
+      // for the other five hundred. `filesSeen` still counts them because that number
+      // describes what the walk met, not what this run chose to read.
+      if (wantedNames !== null && !wantedNames.has(item.name)) return;
       // The directory is kept *beside* the entry (see the module note) and is the
       // only place it can be learned without a second walk: the listing that
       // produced this entry named its `parentId` in the request that fetched it.
@@ -531,7 +561,10 @@ export async function ingestKnowledgeRoot({
     }
 
     const revision = revisionOf(item, runStamp);
-    if (index.hasDocument({ documentId: item.id, revision }) === true) {
+    // `force` is the caller's answer to "the stored copy is what is wrong": the probe
+    // can only compare the provider's revision, which is unchanged by a parser or a
+    // schema repair, so a forced run must not consult it at all.
+    if (!forced && index.hasDocument({ documentId: item.id, revision }) === true) {
       skipped.unchanged += 1;
       documents += 1;
       continue;
@@ -599,6 +632,10 @@ export async function ingestKnowledgeRoot({
         dirId: candidate.dirId,
         text: extracted.text,
         parserVersion: KB_PARSER_VERSION,
+        // The store's second guard: its `(revision, parserVersion)` no-op path would
+        // otherwise throw this fresh text away, which is exactly the repair `force`
+        // was asked to perform.
+        ...(forced ? { rewrite: true } : {}),
       });
     } catch (error) {
       throwIfAborted(signal);

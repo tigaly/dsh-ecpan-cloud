@@ -7,6 +7,9 @@ import {
   KB_COVERAGE_VALUES,
   KB_INDEX_CHUNK_DEFAULT,
   KB_INDEX_CHUNK_MAX,
+  KB_INDEX_MODES,
+  KB_INDEX_PATH_UNKNOWN,
+  KB_INDEX_PATHS_MAX,
   KB_NO_EVIDENCE,
   KB_READ_MAX_CHARS,
   KB_SEARCH_LIMIT_DEFAULT,
@@ -14,6 +17,7 @@ import {
   createKbIndex,
   createKbRead,
   createKbSearch,
+  kbIndexPathsUnknown,
   kbModelView,
 } from '../src/kb/tools-impl.mjs';
 
@@ -1002,6 +1006,169 @@ test('failures 只留 code：id/name/stage 一律不进结果，数量仍与 tot
   assert.deepEqual([...replaced.roots[0].failures],
     ['KB_UPSTREAM_INVALID', 'KB_UPSTREAM_INVALID', 'KB_UPSTREAM_INVALID', 'KB_UPSTREAM_INVALID']);
   assert.equal(replaced.totals.failures, 4, '被替换的条目仍计入总数，不能悄悄少报');
+});
+
+/* -------------------------------------------------------------------------- */
+/* 7b. kb_index's two new arguments: `mode:'full'` and `paths`                */
+/* -------------------------------------------------------------------------- */
+
+test('kb_index mode:"full" 以 {mode, force:true} 传给 runIndex；缺省 incremental 不写这两个字段', async () => {
+  const { kbIndex, calls } = createIndex({ results: [{ rootId: 'group-disk-750780', result: crawlResult() }] });
+
+  await kbIndex({ rootIds: ['group-disk-750780'], chunk: 10, mode: 'full' });
+  assert.equal(calls[0].mode, 'full', 'mode 必须原样到达 runIndex');
+  assert.equal(calls[0].force, true, 'full 必须翻译成 force:true —— 下游真正分支的是这个布尔值');
+  assert.equal(calls[0].chunk, 10);
+  assert.deepEqual([...KB_INDEX_MODES], ['incremental', 'full']);
+
+  // The default mode writes *neither* field: forwarding `mode:'incremental'` on every
+  // call would make a default look like a caller's decision (and would change the
+  // documented `{rootIds, chunk}` contract for every existing caller).
+  await kbIndex({ chunk: 10 });
+  assert.equal(Object.hasOwn(calls[1], 'mode'), false);
+  assert.equal(Object.hasOwn(calls[1], 'force'), false);
+
+  // An explicit `incremental` behaves exactly like the default.
+  await kbIndex({ chunk: 10, mode: 'incremental' });
+  assert.equal(Object.hasOwn(calls[2], 'mode'), false);
+  assert.equal(Object.hasOwn(calls[2], 'force'), false);
+
+  // Anything else is refused *before* the crawl: reading an unknown mode as
+  // "incremental" would silently not force the re-read the caller asked for.
+  for (const mode of ['FULL', 'full ', 'all', 1, false, {}, ['full']]) {
+    const refused = createIndex({ results: [{ rootId: 'r', result: crawlResult() }] });
+    await assert.rejects(
+      () => refused.kbIndex({ mode }),
+      indexRejection('KB_INVALID_ARGUMENT', 'mode-not-incremental-or-full'),
+      `mode=${JSON.stringify(mode)} 必须是 KB_INVALID_ARGUMENT`,
+    );
+    assert.equal(refused.calls.length, 0, `mode=${JSON.stringify(mode)} 必须在 runIndex 之前被拒`);
+  }
+});
+
+test('kb_index paths 原样透传给 runIndex（含与 rootIds 同时给出）', async () => {
+  const { kbIndex, calls } = createIndex({ results: [{ rootId: 'group-disk-750780', result: crawlResult() }] });
+  const paths = [
+    '群组空间\\数智能力开发组管理总控表\\05 运维管理 -- 孙莹\\06 资源管理\\CMDB拓扑调整',
+    '群组空间\\数智能力开发组管理总控表\\02 项目管理\\年度计划',
+  ];
+
+  await kbIndex({ paths, rootIds: ['group-disk-750780'], chunk: 1 });
+  assert.deepEqual([...calls[0].paths], paths, 'path 必须逐字到达 Host —— 它是索引里的查询键');
+  assert.deepEqual(calls[0].rootIds, ['group-disk-750780'],
+    'paths 与 rootIds 同时给出时两者都要到：paths 决定文件，rootIds 仍限定空间，不能静默丢掉一个');
+  assert.equal(Object.hasOwn(calls[0], 'force'), false, 'incremental + paths 不带 force');
+
+  // Duplicates collapse and surrounding whitespace goes: a path is a lookup key, and
+  // the same key twice would just crawl the same directory twice.
+  await kbIndex({ paths: [`  ${paths[0]}  `, paths[0], paths[1]] });
+  assert.deepEqual([...calls[1].paths], paths);
+
+  // An empty list is "no narrowing", exactly as an empty `rootIds` is.
+  await kbIndex({ paths: [] });
+  assert.equal(Object.hasOwn(calls[2], 'paths'), false);
+
+  // An unbounded list would be an unbounded number of provider walks behind one call,
+  // so the ceiling is refused (never truncated to a prefix).
+  const tooMany = Array.from({ length: KB_INDEX_PATHS_MAX + 1 }, (_, index) => `p${index}`);
+  for (const value of ['a/b', [1], [''], ['   '], [null], tooMany]) {
+    const refused = createIndex({ results: [{ rootId: 'r', result: crawlResult() }] });
+    await assert.rejects(
+      () => refused.kbIndex({ paths: value }),
+      (error) => error.code === 'KB_INVALID_ARGUMENT',
+      `paths=${JSON.stringify(value)} 必须是 KB_INVALID_ARGUMENT`,
+    );
+    assert.equal(refused.calls.length, 0, `paths=${JSON.stringify(value)} 必须在 runIndex 之前被拒`);
+  }
+});
+
+test('paths 无法解析：KB_INDEX_PATH_UNKNOWN 具名拒绝，消息只带数量与前 3 个 path，不含云端 id', async () => {
+  const unknown = [
+    '群组空间\\研发\\a.txt',
+    '群组空间\\研发\\b.txt',
+    '群组空间\\研发\\c.txt',
+    '群组空间\\研发\\d.txt',
+  ];
+
+  // The Host raises this refusal (only it holds the index), and the constructor lives
+  // here so the code, the count and the sample rule stay in one vocabulary.
+  const raised = kbIndexPathsUnknown(unknown);
+  assert.ok(raised instanceof KbToolImplError);
+  assert.equal(raised.code, KB_INDEX_PATH_UNKNOWN);
+  assert.equal(KB_INDEX_PATH_UNKNOWN, 'KB_INDEX_PATH_UNKNOWN');
+  assert.equal(raised.reason, 'paths-unknown-to-local-index');
+  assert.equal(raised.details.count, 4, '数量是全部无法解析的 path 数');
+  assert.deepEqual([...raised.details.samples], unknown.slice(0, 3), '样本最多 3 个');
+  assert.match(raised.message, /4/u, '消息必须带数量');
+  assert.match(raised.message, /a\.txt/u);
+  assert.match(raised.message, /c\.txt/u);
+  assert.equal(raised.message.includes('d.txt'), false, '第 4 个不能被塞进消息');
+  // Not one cloud id: the resolution that failed is exactly the step that would have
+  // produced an `appFileId`/`dirId`, so inventing or leaking one is the whole risk.
+  for (const leak of ['group-disk-', '750780', 'appFileId', 'dirId']) {
+    assert.equal(raised.message.includes(leak), false, `消息不得携带 ${leak}`);
+  }
+
+  // Through the tool: the code survives and the message is the Host's diagnostic —
+  // raised by this module, so it is re-thrown as-is rather than re-wrapped (a re-wrap
+  // would degrade "4 paths are unknown" into "the crawl failed").
+  const runCalls = [];
+  const kbIndex = createKbIndex({
+    runIndex: async (input) => {
+      runCalls.push(input);
+      throw kbIndexPathsUnknown(unknown);
+    },
+  });
+  await assert.rejects(
+    () => kbIndex({ paths: unknown }),
+    (error) => {
+      assert.ok(error instanceof KbToolImplError, `expected KbToolImplError, got ${String(error)}`);
+      assert.equal(error.code, KB_INDEX_PATH_UNKNOWN);
+      assert.equal(error.details.count, 4);
+      assert.match(error.message, /4/u);
+      assert.equal(JSON.stringify(error).includes('750780'), false, '序列化后同样不得出现云端 id');
+      return true;
+    },
+  );
+  assert.equal(runCalls.length, 1, '解析失败发生在 Host 内部，runIndex 只被调用一次');
+  assert.deepEqual([...runCalls[0].paths], unknown);
+});
+
+test('paths 与 selection 冲突时按 selection 拒绝，且一次抓取都不发起', async () => {
+  const runCalls = [];
+  const kbIndex = createKbIndex({
+    runIndex: async (input) => {
+      runCalls.push(input);
+      return {
+        results: [{
+          rootId: SCOPE_B,
+          result: {
+            documents: 1, filesSeen: 1, bytesRead: 10,
+            skipped: { unsupported: 0, tooLarge: 0, unchanged: 0 },
+            truncated: false, stopReason: null, failures: [],
+          },
+        }],
+      };
+    },
+    rootsFor: () => [SCOPE_B],
+    now: () => CLOCK,
+  });
+  const paths = ['群组空间\\运维\\a.txt'];
+
+  // The model named a root the session scope excludes. `paths` cannot widen that: a
+  // path is only resolvable inside a space the session may search at all.
+  await assert.rejects(
+    () => kbIndex({ paths, rootIds: [SCOPE_A] }, { session: { id: 's-1' } }),
+    indexRejection('KB_SELECTION_UNAVAILABLE', 'requested-roots-outside-selection'),
+  );
+  assert.equal(runCalls.length, 0, '越权的调用不得触发一次爬取');
+
+  // Inside the selection both arguments reach the Host: `paths` decides the files,
+  // the narrowed selection still decides the spaces.
+  await kbIndex({ paths, rootIds: [SCOPE_B] }, { session: { id: 's-1' } });
+  assert.deepEqual(runCalls[0].paths, paths);
+  assert.deepEqual(runCalls[0].rootIds, [SCOPE_B]);
+  assert.deepEqual(runCalls[0].selection, [SCOPE_B]);
 });
 
 /* -------------------------------------------------------------------------- */

@@ -207,6 +207,22 @@ const KB_INDEX_PARAMETERS = deepFreeze({
       type: 'integer',
       description: '本次最多新增多少个文档；已入库的不重复下载，省略默认 120（上限 500）。',
     },
+    paths: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '只重建这些文件：元素必须是 kb_search 命中里出现过的 path（原样照抄，不要自己拼）。'
+        + '给了 paths 就只重新索引这些文件（按 (空间, 目录) 分组，每组只走那一个目录），'
+        + '而不是整棵树；解析不到的 path 会以 KB_INDEX_PATH_UNKNOWN 具名拒绝。'
+        + '与 rootIds 同时给出时 paths 决定"哪些文件"，rootIds 仍限定"哪些空间"，两者都不会被忽略；'
+        + '本会话用 /kb spaces 限定的范围同样生效。',
+    },
+    mode: {
+      type: 'string',
+      enum: ['incremental', 'full'],
+      description: 'incremental（默认）：已入库且 revision 未变的文档不再下载。'
+        + 'full：跳过"未变就跳过"的检查，强制重新下载并重新写库，用于回填旧的正文'
+        + '（老索引只有检索词、没有可读原文）或修复正文质量；与 paths 一起用时只强制重读指定的那几个文件。',
+    },
   },
   required: [],
 });
@@ -422,6 +438,8 @@ export function createKbToolDefinitions({
         + '当 kb_search 返回的 bodyIndex.ok 为 false（本地索引还没建）或结果被 truncated 时，调用它把正文索引建起来；'
         + '单次最多新增 chunk 个文档（默认 120，上限 500），未跑完时结果里的 continues 为 true，'
         + '按 chunk 再调用几次即可继续推进同一批资料。'
+        + '只更新命中里的某几个文件时传 paths（照抄命中的 path），不必整棵树重走；'
+        + '需要强制重读已入库的文档（例如老索引没有可读正文、只能用检索词拼出来）时传 mode:"full"。'
         + '它会真实下载并解析文件，比检索昂贵得多，索引已建好且结果未被截断时不要反复调用。'
         + `${hint}`,
       parameters: KB_INDEX_PARAMETERS,

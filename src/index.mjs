@@ -68,6 +68,7 @@ import {
   createKbIndex,
   createKbRead,
   createKbSearch,
+  kbIndexPathsUnknown,
 } from './kb/tools-impl.mjs';
 import { createKbToolDefinitions, createKbToolGate, syncExistingAgents } from './kb/tools.mjs';
 import {
@@ -1215,7 +1216,7 @@ export function installKbTools({
    * `kb_index`, a human running `/kb index`, or an operator's own scheduled warm-up.
    * Nothing here runs at load, on a timer, or on the first miss.
    */
-  async function runIndex({ rootIds, selection, chunk } = {}) {
+  async function runIndex({ rootIds, selection, chunk, paths, mode, force } = {}) {
     return ingestGrantedRoots({
       ctx,
       service,
@@ -1226,6 +1227,12 @@ export function installKbTools({
       ...(Array.isArray(rootIds) ? { rootIds } : {}),
       ...(Array.isArray(selection) && selection.length > 0 ? { selection } : {}),
       ...(Number.isSafeInteger(chunk) ? { chunk } : {}),
+      // `paths` is the file-level narrowing and `rootIds` the space-level one: both are
+      // forwarded, because `kb_index` may legitimately send both and the crawl resolves
+      // the paths *inside* the union rather than dropping one of the two.
+      ...(Array.isArray(paths) && paths.length > 0 ? { paths } : {}),
+      ...(mode === 'full' ? { mode: 'full' } : {}),
+      ...(force === true ? { force: true } : {}),
     });
   }
 
@@ -1404,6 +1411,24 @@ export function installKbTools({
  * enabled Grant covers is `KB_INGEST_ROOT_NOT_GRANTED`; nothing is guessed from the
  * signed-in account.
  *
+ * ## One stated `dirId` is honoured, and only one
+ * A root may also name a `resource.dirId`: that is how `kb_index({ paths })` starts a
+ * crawl *at the folder a document lives in* instead of re-walking the space. It is
+ * not a widening of the Grant and not a caller-controlled address:
+ *
+ * - the id is never a tool argument — it is the `dirId` the local index stored for a
+ *   document **this same root** already indexed, so the walker's own listing produced
+ *   it inside this Grant's subtree;
+ * - `rootId` is not derived from it (`rootId` stays the Grant root, which is what the
+ *   space key, the read and the write are all keyed on), so the same index file is
+ *   read and written either way;
+ * - every file the narrowed walk then tries to read still goes through
+ *   `knowledge.read` under the Grant, which re-verifies the ancestry on the provider
+ *   side.
+ *
+ * A stated `dirId` on a *no-root-match* path is ignored (it can only narrow a root
+ * that was found), and an absent one leaves the Grant root exactly as it was.
+ *
  * @returns {{grant: object, root: {rootId: string, resource: object}, groupId: string|undefined}}
  */
 function grantedRootFor(service, root, module) {
@@ -1435,7 +1460,20 @@ function grantedRootFor(service, root, module) {
       const matchesRoot = typeof statedRootId === 'string' && entry.rootId === statedRootId;
       const matchesGroup = wantedGroup !== undefined && groupId === wantedGroup;
       if (matchesRoot || (statedRootId === undefined && matchesGroup)) {
-        return { grant, root: entry, groupId };
+        const statedDirId = isObjectLike(root) ? kbIdOf(root.resource?.dirId ?? root.dirId) : undefined;
+        return {
+          grant,
+          root: statedDirId === undefined
+            ? entry
+            : Object.freeze({
+              ...entry,
+              resource: Object.freeze({
+                ...(isObjectLike(entry.resource) ? entry.resource : {}),
+                dirId: statedDirId,
+              }),
+            }),
+          groupId,
+        };
       }
     }
   }
@@ -1510,35 +1548,6 @@ function hasIndexableRoot(service) {
 }
 
 /**
- * Run one bounded crawl over the granted cloud-disk roots the caller named.
- *
- * This is the single producer both trigger surfaces share (`kb_index` and
- * `/kb index`), so a model and a human act on exactly the same authorization rules:
- *
- * - only roots a Grant already covers are crawled, and a requested `rootIds` may
- *   **narrow** that set but never widen it; a request that matches nothing is a
- *   refusal, never a silent fallback to "crawl everything";
- * - an IM `group-space` root is skipped by design — the crawler and the extractor
- *   are the cloud-disk plane's, and pretending otherwise would index nothing while
- *   reporting success;
- * - one failing root does not cancel the others (the same rule
- *   `searchKnowledge` follows), but every root failing **does** throw, so a caller
- *   cannot mistake "the provider is down" for "nothing new to index".
- *
- * A root that fails while another succeeds is reported **as a crawl result that
- * crawled nothing and says why** (`documents: 0`, one `failures[]` entry carrying the
- * stable code), because that is the shape every consumer of this function reads:
- * `createKbIndex` reduces `failures` to codes and sums the counts, and the `/kb index`
- * text prints them. A second `{ error }` shape would have meant two readers agreeing
- * about one result, which is how a silent zero gets in.
- *
- * @param {object} options
- * @param {object} options.service the cloud facade
- * @param {string[]} [options.rootIds] roots to crawl; omitted means every granted one
- * @param {number} [options.chunk] documents this run may add (`kb_index`'s bound)
- * @returns {Promise<{results: readonly {rootId: string, result: object}[]}>}
- */
-/**
  * 本 Host 能不能把二进制附件变成正文；能就给出三条挂钩，不能就返回 `null`。
  *
  * 三条挂钩是 `ingestKnowledgeRoot` 的三个注入点，缺一不可：
@@ -1599,7 +1608,171 @@ async function buildExtractionPlan({ env = process.env, dataDir = null } = {}) {
   });
 }
 
-async function ingestGrantedRoots({
+/**
+ * The result shape of a root that was never crawled: all zeros and one stable code.
+ *
+ * `truncated: false` is true — the run did not stop early, it never started — so
+ * `continues` stays false and the failure is visible in `failures` rather than as a
+ * promise of more work.
+ */
+function uncrawledRootResult(code) {
+  return Object.freeze({
+    documents: 0,
+    filesSeen: 0,
+    bytesRead: 0,
+    skipped: Object.freeze({ unsupported: 0, tooLarge: 0, unchanged: 0 }),
+    truncated: false,
+    stopReason: null,
+    failures: Object.freeze([Object.freeze({ code })]),
+  });
+}
+
+/**
+ * Resolve `kb_index({ paths })` paths against the local index of each granted root.
+ *
+ * Returns one crawl per `(rootId, dirId)` group ({@link planPathIngest}'s output),
+ * each carrying the file names to re-read and a root whose `resource.dirId` is the
+ * directory to start from. The paths are looked up with the index that already
+ * exists — this never creates one, because a path the index does not know is a
+ * refusal (`KB_INDEX_PATH_UNKNOWN`), not a reason to build a corpus.
+ */
+async function planRequestedPathCrawls({
+  service,
+  config = null,
+  dataDir = null,
+  now = Date.now,
+  targets,
+  paths,
+}) {
+  const module = await import('./kb/index-service.mjs');
+  const settings = readConfig(config);
+  const directory = typeof dataDir === 'string' && dataDir.trim() ? dataDir.trim() : settings.dataDir;
+  if (typeof directory !== 'string' || directory === '') {
+    throw new module.KbIndexServiceError('KB_INDEX_SERVICE_INVALID_ARGUMENT', 'invalid-data-dir');
+  }
+
+  const resolved = [];
+  let firstError = null;
+  for (const { grant, root } of targets) {
+    try {
+      const account = typeof service?.account === 'function'
+        ? await service.account({ providerId: grant.providerId })
+        : null;
+      const cloudSubject = typeof account?.cloudSubject === 'string' && account.cloudSubject !== ''
+        ? account.cloudSubject
+        : undefined;
+      // Construction only: `documentsAtPaths` refuses (`KB_INDEX_UNAVAILABLE`) rather
+      // than creating the file, so nothing is born here that a search could mistake
+      // for "built but empty".
+      const opened = await module.openKnowledgeIndexForRoot({
+        root,
+        dataDir: directory,
+        space: {
+          providerId: grant.providerId,
+          cloudSubject,
+          accountEpoch: grant.accountEpoch,
+        },
+        now,
+      });
+      let documents;
+      try {
+        documents = opened.documentsAtPaths(paths);
+      } finally {
+        opened.close();
+      }
+      for (const document of documents) resolved.push({ rootId: root.rootId, ...document });
+    } catch (error) {
+      // One root's index being unavailable must not hide another root's answer: the
+      // aggregation below decides whether "nothing resolved" is a bad path or a bad
+      // space.
+      firstError ??= error;
+    }
+  }
+
+  const plan = module.planPathIngest({ paths, resolved });
+  if (plan.unknown.length > 0) {
+    // A root that never opened is not "your paths are wrong": when nothing could be
+    // looked up at all and a root failed, that failure is the fact worth reporting.
+    if (resolved.length === 0 && firstError !== null) throw firstError;
+    throw kbIndexPathsUnknown(plan.unknown);
+  }
+
+  const crawls = [];
+  for (const entry of plan.plans) {
+    const target = entry.rootId === undefined
+      ? targets[0]
+      : targets.find((candidate) => candidate.root.rootId === entry.rootId);
+    if (target === undefined) continue;
+    const base = target.root;
+    crawls.push({
+      // `rootId` stays the Grant root — that is what the space key, the read and the
+      // write are keyed on — while `dirId` only aims the walk at one folder.
+      root: entry.dirId === undefined
+        ? base
+        : Object.freeze({
+          ...base,
+          resource: Object.freeze({
+            ...(isObjectLike(base.resource) ? base.resource : {}),
+            dirId: entry.dirId,
+          }),
+        }),
+      onlyFileNames: new Set(entry.onlyFileNames),
+    });
+  }
+  return crawls;
+}
+
+/**
+ * Run one bounded crawl over the granted cloud-disk roots the caller named.
+ *
+ * This is the single producer both trigger surfaces share (`kb_index` and
+ * `/kb index`), so a model and a human act on exactly the same authorization rules:
+ *
+ * - only roots a Grant already covers are crawled, and a requested `rootIds` may
+ *   **narrow** that set but never widen it; a request that matches nothing is a
+ *   refusal, never a silent fallback to "crawl everything";
+ * - an IM `group-space` root is skipped by design — the crawler and the extractor
+ *   are the cloud-disk plane's, and pretending otherwise would index nothing while
+ *   reporting success;
+ * - one failing root does not cancel the others (the same rule
+ *   `searchKnowledge` follows), but every root failing **does** throw, so a caller
+ *   cannot mistake "the provider is down" for "nothing new to index".
+ *
+ * A root that fails while another succeeds is reported **as a crawl result that
+ * crawled nothing and says why** (`documents: 0`, one `failures[]` entry carrying the
+ * stable code), because that is the shape every consumer of this function reads:
+ * `createKbIndex` reduces `failures` to codes and sums the counts, and the `/kb index`
+ * text prints them. A second `{ error }` shape would have meant two readers agreeing
+ * about one result, which is how a silent zero gets in.
+ *
+ * ## Two narrowings that are not the same knob
+ * `rootIds` narrows *which spaces* may be walked. `paths` narrows *which files*:
+ * each path resolves to `(rootId, dirId, title)` through the index that already
+ * exists, and the crawl then runs once per directory with `onlyFileNames` set — one
+ * page request per folder instead of a full walk. Both may be given, and neither is
+ * silently dropped: `paths` decides the documents, `rootIds` still decides the spaces
+ * the resolution may look in. `force` re-reads a document the resume probe would call
+ * unchanged, which is the only repair path for an index whose stored copy (not its
+ * provider revision) is wrong.
+ *
+ * Exported so a real host, `/kb index` and a test double all share exactly one
+ * wiring path: the path-resolution branch below is the only place a `paths`
+ * argument can become provider requests, and a second implementation of it in a
+ * test would prove nothing about the one that ships.
+ *
+ * @param {object} options
+ * @param {object} options.service the cloud facade
+ * @param {string[]} [options.rootIds] roots to crawl; omitted means every granted one
+ * @param {number} [options.chunk] documents this run may add (`kb_index`'s bound)
+ * @param {string[]} [options.paths] stored display paths to re-index; when given, only
+ *   those documents are re-read (grouped by directory) and unresolvable ones are the
+ *   named refusal `KB_INDEX_PATH_UNKNOWN`
+ * @param {'incremental'|'full'} [options.mode] the run's mode; `'full'` means the same
+ *   thing as `force: true` (both are accepted because both travel from `kb_index`)
+ * @param {boolean} [options.force] re-read documents the resume probe calls unchanged
+ * @returns {Promise<{results: readonly {rootId: string, result: object}[]}>}
+ */
+export async function ingestGrantedRoots({
   ctx = null,
   service,
   config = null,
@@ -1609,6 +1782,9 @@ async function ingestGrantedRoots({
   rootIds,
   selection,
   chunk,
+  paths,
+  mode,
+  force,
 } = {}) {
   const requested = Array.isArray(rootIds) && rootIds.length > 0
     ? new Set(rootIds.map((rootId) => String(rootId)))
@@ -1619,56 +1795,82 @@ async function ingestGrantedRoots({
   const scoped = Array.isArray(selection) && selection.length > 0
     ? new Set(selection.map((rootId) => String(rootId)))
     : null;
-  const results = [];
-  let attempted = 0;
-  let firstError = null;
+  const targets = [];
   for (const grant of knowledgeGrantsOf(service)) {
     for (const root of knowledgeRootsFromGrant(grant)) {
       if (root.resource?.kind !== 'group-disk') continue;
       if (requested !== null && !requested.has(root.rootId)) continue;
       if (scoped !== null && !scoped.has(root.rootId)) continue;
-      attempted += 1;
-      try {
-        const result = await ingestKnowledgeRootOnce({
-          ctx,
-          service,
-          root,
-          ...(typeof dataDir === 'string' && dataDir.trim() ? { dataDir } : {}),
-          config,
-          env,
-          now,
-          ...(Number.isSafeInteger(chunk) ? { chunk } : {}),
-        });
-        results.push(Object.freeze({ rootId: root.rootId, result }));
-      } catch (error) {
-        firstError ??= error;
-        const code = errorCodeOf(error);
-        results.push(Object.freeze({
-          rootId: root.rootId,
-          // The pipeline's own result shape, with nothing crawled: `truncated: false`
-          // is true (this run did not stop early, it never started) and `continues`
-          // therefore stays false — the failure is visible in `failures`, not as a
-          // promise of more work.
-          result: Object.freeze({
-            documents: 0,
-            filesSeen: 0,
-            bytesRead: 0,
-            skipped: Object.freeze({ unsupported: 0, tooLarge: 0, unchanged: 0 }),
-            truncated: false,
-            stopReason: null,
-            failures: Object.freeze([Object.freeze({ code })]),
-          }),
-        }));
-      }
+      targets.push({ grant, root });
     }
   }
-  if (attempted === 0) {
+  if (targets.length === 0) {
     // Two different facts, two different answers: "there is no cloud-disk root here"
     // is a deployment shape, "you named a root you are not granted" is a refusal.
     throw new KbToolImplError(
       hasIndexableRoot(service) ? 'SCOPE_NOT_GRANTED' : 'KB_INDEX_ROOT_UNAVAILABLE',
       hasIndexableRoot(service) ? 'requested-roots-not-granted' : 'no-group-disk-root-granted',
     );
+  }
+
+  const requestedPaths = [];
+  for (const entry of Array.isArray(paths) ? paths : []) {
+    const path = typeof entry === 'string' ? entry.trim() : '';
+    if (path !== '' && !requestedPaths.includes(path)) requestedPaths.push(path);
+  }
+
+  const results = [];
+  let firstError = null;
+  // `mode:'full'` and `force:true` are the same instruction spelled by two layers;
+  // accepting both here is what keeps "the caller asked to force" from depending on
+  // which one a particular caller happened to send.
+  const forced = force === true || mode === 'full';
+  const crawl = async (root, onlyFileNames) => {
+    try {
+      const result = await ingestKnowledgeRootOnce({
+        ctx,
+        service,
+        root,
+        ...(typeof dataDir === 'string' && dataDir.trim() ? { dataDir } : {}),
+        config,
+        env,
+        now,
+        ...(Number.isSafeInteger(chunk) ? { chunk } : {}),
+        ...(onlyFileNames === undefined ? {} : { onlyFileNames }),
+        ...(forced ? { force: true } : {}),
+      });
+      results.push(Object.freeze({ rootId: root.rootId, result }));
+    } catch (error) {
+      firstError ??= error;
+      results.push(Object.freeze({ rootId: root.rootId, result: uncrawledRootResult(errorCodeOf(error)) }));
+    }
+  };
+
+  if (requestedPaths.length > 0) {
+    // Resolved *before* any crawl: an unknown path is a refusal, and a refusal that
+    // has already downloaded half a space is not a refusal.
+    const crawls = await planRequestedPathCrawls({
+      service,
+      config,
+      dataDir,
+      now,
+      targets,
+      paths: requestedPaths,
+    });
+    for (const entry of crawls) {
+      await crawl(entry.root, entry.onlyFileNames);
+    }
+  } else {
+    for (const { root } of targets) {
+      await crawl(root, undefined);
+    }
+  }
+
+  if (results.length === 0) {
+    // Unreachable by construction (every target either crawls or records its failure),
+    // and refused rather than returned anyway: `{ results: [] }` reads downstream as
+    // "checked, nothing to index", which is the silent zero this file exists to avoid.
+    throw new KbToolImplError('KB_INDEX_ROOT_UNAVAILABLE', 'nothing-crawled');
   }
   if (results.every((entry) => entry.result.documents === 0
     && entry.result.filesSeen === 0
@@ -1751,6 +1953,11 @@ async function ingestGrantedRoots({
  *   group id, `{ groupId, startParentId }`, or a Grant root `{ rootId, resource }`
  * @param {string} [options.dataDir] defaults to the configured data directory
  * @param {{maxFiles?: number, maxBytes?: number, maxDepth?: number}} [options.limits]
+ * @param {Set<string>} [options.onlyFileNames] read only these file display names
+ *   inside the crawled root; omitted means every file (`kb_index({ paths })` narrows
+ *   through this after resolving each path to a directory)
+ * @param {boolean} [options.force] skip the resume probe and force the write through
+ *   the store's no-op path (`kb_index` `mode:"full"`)
  * @param {number} [options.chunk] documents this run may add **beyond what the index
  *   already holds** (`src/kb/index-service.mjs` derives the budget's baseline from
  *   `progress().documents`). This is what makes repeated calls walk forward instead
@@ -1771,6 +1978,8 @@ export async function ingestKnowledgeRootOnce({
   dataDir,
   limits,
   chunk,
+  onlyFileNames,
+  force,
   config = null,
   env = process.env,
   now = Date.now,
@@ -1945,7 +2154,13 @@ export async function ingestKnowledgeRootOnce({
     // `chunk` is handed to `ingest()` (not to the constructor) because that is where
     // the index handle already exists and its `progress()` can be read: the budget's
     // baseline is "what is already in this index", and the service owns that fact.
-    return await opened.ingest(Number.isSafeInteger(chunk) ? { chunk } : {});
+    // `onlyFileNames` / `force` travel on the same call, for the same reason: they
+    // are options of one *run*, not of the space.
+    return await opened.ingest({
+      ...(Number.isSafeInteger(chunk) ? { chunk } : {}),
+      ...(onlyFileNames === undefined ? {} : { onlyFileNames }),
+      ...(force === true ? { force: true } : {}),
+    });
   } finally {
     opened.close();
   }

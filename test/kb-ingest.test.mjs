@@ -156,7 +156,9 @@ function readerFor(files) {
   return { readFile, calls };
 }
 
-function ingest(index, { layout, files, root = GROUP, limits, signal, extract }) {
+function ingest(index, {
+  layout, files, root = GROUP, limits, signal, extract, onlyFileNames, force,
+}) {
   const disk = fakeDisk(layout);
   const reader = readerFor(files);
   const run = () => ingestKnowledgeRoot({
@@ -168,6 +170,8 @@ function ingest(index, { layout, files, root = GROUP, limits, signal, extract })
     ...(limits === undefined ? {} : { limits }),
     ...(signal === undefined ? {} : { signal }),
     ...(extract === undefined ? {} : { extract }),
+    ...(onlyFileNames === undefined ? {} : { onlyFileNames }),
+    ...(force === undefined ? {} : { force }),
   });
   return { run, disk, reader };
 }
@@ -330,6 +334,126 @@ test('续跑不重复下载：第二次 ingest 的 readFile 调用次数为 0，
   assert.equal(counted.counts.upsert, 3, '续跑不得重复入库（upsertDocument 未被调用）');
   assert.equal(index.progress().documents, 3, '索引里仍只有三个文档，没有第二次写入');
   assert.equal(second.truncated, false);
+});
+
+// ---------------------------------------------------------------------------
+// Case 3b: `onlyFileNames` — a run narrowed to the files a caller named.
+// ---------------------------------------------------------------------------
+
+test('onlyFileNames 只读指定文件：其余文件的 reader 不被调用、不入库', async (t) => {
+  const { index } = await tempIndex(t);
+  const layout = {
+    [GROUP]: [
+      diskItem({ id: 'f-1', name: '甲.txt' }),
+      diskItem({ id: 'f-2', name: '乙.md' }),
+      diskItem({ id: 'f-3', name: '丙.csv' }),
+      diskDirectory({ id: 'dir-a', name: '研发' }),
+    ],
+    'dir-a': [diskItem({ id: 'f-4', name: '丁.txt' })],
+  };
+  const files = {
+    'f-1': { text: '甲正文：行政审批流程。' },
+    'f-2': { text: '乙正文：预算科目调整。' },
+    'f-3': { text: '丙正文：值班排班表。' },
+    'f-4': { text: '丁正文：设备台账。' },
+  };
+
+  const { run, reader } = ingest(index, { layout, files, onlyFileNames: new Set(['乙.md']) });
+  const result = await run();
+
+  // The filter is a *read* filter, not a walk filter: the run still reports what the
+  // walk met (4 files, the directory is not one), and it adds exactly the named file.
+  assert.equal(result.filesSeen, 4, 'filesSeen 仍描述遍历看到的文件数');
+  assert.equal(result.documents, 1);
+  assert.deepEqual(result.skipped, { unsupported: 0, tooLarge: 0, unchanged: 0 });
+  assert.deepEqual(result.failures, []);
+  assert.deepEqual(reader.calls, ['f-2'], '其余三个文件的 reader 一次都不能被调用');
+  assert.equal(result.bytesRead > 0, true, '被选中的文件是真的读了');
+
+  assert.equal(index.progress().documents, 1);
+  assert.equal(index.search({ query: '预算科目' }).length, 1);
+  assert.deepEqual(index.search({ query: '行政审批' }), [], '没被选中的文件不得入库');
+  assert.deepEqual(index.search({ query: '设备台账' }), []);
+
+  // An empty Set means "no file matches", which is *not* the same as "no filter": the
+  // one reading a caller cannot have meant is a full crawl behind an empty list.
+  const empty = ingest(index, { layout, files, onlyFileNames: new Set() });
+  const nothing = await empty.run();
+  assert.equal(nothing.documents, 0);
+  assert.equal(nothing.filesSeen, 4);
+  assert.deepEqual(empty.reader.calls, []);
+  assert.equal(index.progress().documents, 1, '空集合不得新建任何文档');
+
+  // A non-Set is refused before anything is read: an array would silently match
+  // nothing (Set.has vs Array.includes), i.e. a clean run that reads nothing.
+  const refused = ingest(index, { layout, files, onlyFileNames: ['乙.md'] });
+  await assert.rejects(refused.run, (error) => {
+    assert.equal(error.code, 'KB_INGEST_INVALID_ARGUMENT');
+    assert.equal(error.reason, 'invalid-only-file-names');
+    return true;
+  });
+  assert.deepEqual(refused.reader.calls, [], '被拒的参数不得开始下载');
+  assert.equal(refused.disk.requests.length, 0, '被拒的参数不得发起列表请求');
+});
+
+// ---------------------------------------------------------------------------
+// Case 3c: `force` — a re-read the resume probe would have skipped.
+// ---------------------------------------------------------------------------
+
+test('force 跳过续跑探针：unchanged 文档被重读并真正重写（bodies 回填的关键）', async (t) => {
+  const { index } = await tempIndex(t);
+  // The provider revision is the fixture's md5, which is derived from the file *id*
+  // only — so the second version of this document has the same revision while its
+  // bytes differ. That is exactly the state a forced re-read exists for.
+  const layout = { [GROUP]: [diskItem({ id: 'f-1', name: '热处理规程.txt' })] };
+  const first = ingest(index, { layout, files: { 'f-1': { text: '第一版正文：退火温度 420 摄氏度，保温 30 分钟。' } } });
+  assert.equal((await first.run()).documents, 1);
+  assert.equal(index.search({ query: '退火温度' }).length, 1);
+
+  const files = { 'f-1': { text: '第二版正文：淬火介质改为液氮，冷速提高。' } };
+
+  // Without `force` the probe answers "unchanged" — the stored text stays the old one
+  // and nothing is downloaded. This half proves the probe still works as before.
+  const incremental = ingest(index, { layout, files });
+  const skipped = await incremental.run();
+  assert.equal(skipped.skipped.unchanged, 1);
+  assert.equal(skipped.documents, 1, 'unchanged 计入覆盖数，与既有语义一致');
+  assert.deepEqual(incremental.reader.calls, [], '未 force 时 unchanged 文档不下载');
+  assert.deepEqual(index.search({ query: '液氮' }), [], '旧正文仍在库里');
+
+  // With `force` the bytes are read and the row is rewritten — including `bodies`,
+  // which the store's own no-op fast path would have skipped.
+  const forced = ingest(index, { layout, files, force: true });
+  const reread = await forced.run();
+  assert.deepEqual(forced.reader.calls, ['f-1'], 'force 必须真的重读这一份');
+  assert.equal(reread.skipped.unchanged, 0, 'force 不得把任何文档算成 unchanged');
+  assert.equal(reread.documents, 1);
+  assert.equal(reread.bytesRead > 0, true);
+  assert.deepEqual(reread.failures, []);
+
+  assert.equal(index.search({ query: '液氮' }).length, 1, '新正文必须可搜');
+  assert.deepEqual(index.search({ query: '退火温度' }), [],
+    'force 必须重写 chunks，而不是被 store 的 no-op 快路径吞掉');
+  assert.match(index.bodyFor('f-1').text, /液氮/u, '可读正文（bodies）也必须换成新的');
+  assert.equal(index.bodyFor('f-1').degraded, false, '重写后不再是检索词汤');
+  assert.equal(index.progress().documents, 1, '重写不新增文档');
+
+  // A force run over an unchanged corpus still rewrites and still reports one document:
+  // "forced" is a statement about the read, not about the bytes having moved.
+  const again = ingest(index, { layout, files, force: true });
+  const third = await again.run();
+  assert.equal(third.skipped.unchanged, 0);
+  assert.deepEqual(again.reader.calls, ['f-1']);
+  assert.equal(index.search({ query: '液氮' }).length, 1);
+
+  // A non-boolean `force` is a named refusal, not a truthy read.
+  const refused = ingest(index, { layout, files, force: 'yes' });
+  await assert.rejects(refused.run, (error) => {
+    assert.equal(error.code, 'KB_INGEST_INVALID_ARGUMENT');
+    assert.equal(error.reason, 'invalid-force');
+    return true;
+  });
+  assert.deepEqual(refused.reader.calls, []);
 });
 
 // ---------------------------------------------------------------------------

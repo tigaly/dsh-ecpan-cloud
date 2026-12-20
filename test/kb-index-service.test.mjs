@@ -4,9 +4,9 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { openKnowledgeIndexForRoot } from '../src/kb/index-service.mjs';
+import { openKnowledgeIndexForRoot, planPathIngest } from '../src/kb/index-service.mjs';
 import { createKbSearch } from '../src/kb/tools-impl.mjs';
-import { ingestKnowledgeRootOnce, installKbTools } from '../src/index.mjs';
+import { ingestGrantedRoots, ingestKnowledgeRootOnce, installKbTools } from '../src/index.mjs';
 
 /**
  * The index *service*: the link between "a group space exists" and "a body word
@@ -618,6 +618,252 @@ test('显式爬取入口 ingestKnowledgeRootOnce：走 Grant 的 groupDisk.list 
     () => ingestKnowledgeRootOnce({ service, root: 'group-disk-999999', dataDir, now: () => CLOCK }),
     (error) => {
       assert.equal(error.code, 'KB_INGEST_ROOT_NOT_GRANTED');
+      return true;
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Case 8b: the path plan — a path is display text until it becomes an address.
+// ---------------------------------------------------------------------------
+
+test('planPathIngest：按 (rootId, dirId) 分组、同名去重、空 dirId 退回根、认不出的进 unknown', () => {
+  const plan = planPathIngest({
+    paths: ['A/x.txt', 'A/y.txt', 'B/x.txt', 'missing.txt', 'C/z.txt', 'A/x.txt'],
+    resolved: [
+      { rootId: 'group-disk-1', path: 'A/x.txt', dirId: 'dir-a', title: 'x.txt' },
+      { rootId: 'group-disk-1', path: 'A/y.txt', dirId: 'dir-a', title: 'y.txt' },
+      // An index row written before the address was stored: the only safe fallback is
+      // a name-filtered walk from the root, never a guessed directory.
+      { rootId: 'group-disk-1', path: 'B/x.txt', dirId: '', title: 'x.txt' },
+      // A row without a title cannot be selected by name, so it is not a usable target.
+      { rootId: 'group-disk-2', path: 'C/z.txt', dirId: 'dir-c', title: '' },
+      // Same path, another space: it must be a *second* plan, not a merge.
+      { rootId: 'group-disk-2', path: 'A/x.txt', dirId: 'dir-a', title: 'x.txt' },
+    ],
+  });
+
+  assert.deepEqual(plan.plans, [
+    { rootId: 'group-disk-1', dirId: 'dir-a', onlyFileNames: ['x.txt', 'y.txt'] },
+    { rootId: 'group-disk-2', dirId: 'dir-a', onlyFileNames: ['x.txt'] },
+    { rootId: 'group-disk-1', onlyFileNames: ['x.txt'] },
+  ], '每个 (rootId, dirId) 一个 plan，顺序按首次出现；重复的 path 只算一次');
+  assert.deepEqual(plan.unknown, ['missing.txt', 'C/z.txt']);
+  assert.equal(plan.matched, 3);
+
+  // Nothing to do is a well-formed answer, not a crash.
+  assert.deepEqual(planPathIngest({}), { plans: [], unknown: [], matched: 0 });
+  assert.deepEqual(planPathIngest({ paths: ['x'], resolved: 'not-an-array' }).unknown, ['x']);
+});
+
+test('documentsAtPaths：按 path 反查 (documentId, dirId, title)；没建索引时具名拒绝且不建库', async (t) => {
+  const dataDir = await tempDataDir('paths-lookup-');
+  const { service } = await openService(t, {
+    dataDir,
+    layout: {
+      [GROUP]: [
+        diskItem({ id: '8501', name: '甲.txt', path: '群组空间\\研发\\甲.txt' }),
+        diskDirectory({ id: '8500', name: '研发' }),
+      ],
+      '8500': [diskItem({ id: '8502', name: '乙.md', path: '群组空间\\研发\\乙.md' })],
+    },
+    files: {
+      '8501': { text: '甲正文：台风路径复盘。' },
+      '8502': { text: '乙正文：雨季施工安排。' },
+    },
+  });
+
+  // "Nothing is built here" is a fact a caller must be able to see: a created-but-empty
+  // file would erase it, and every path would then look unknown for the wrong reason.
+  assert.throws(
+    () => service.documentsAtPaths(['群组空间\\研发\\甲.txt']),
+    (error) => {
+      assert.equal(error.code, 'KB_INDEX_UNAVAILABLE');
+      return true;
+    },
+  );
+  assert.equal(existsSync(join(dataDir, 'kb-index')), false, '反查不得创建索引');
+
+  assert.equal((await service.ingest()).documents, 2);
+
+  const rows = service.documentsAtPaths(['群组空间\\研发\\乙.md', '群组空间\\研发\\不存在.txt']);
+  assert.equal(rows.length, 1, '只返回真正存在的 path');
+  assert.equal(rows[0].documentId, '8502');
+  assert.equal(rows[0].dirId, '8500', 'dirId 是重走时要用的起点');
+  assert.equal(rows[0].title, '乙.md');
+  assert.equal(rows[0].path, '群组空间\\研发\\乙.md');
+
+  // A path is not a key: two rows can share it, and both are returned so the caller
+  // re-reads each instead of silently picking one.
+  const rootLevel = service.documentsAtPaths(['群组空间\\研发\\甲.txt']);
+  assert.equal(rootLevel[0].dirId, GROUP, '根目录文件的地址是空间 id 本身，不是空串');
+  assert.throws(() => service.documentsAtPaths('not-an-array'), (error) => {
+    assert.equal(error.code, 'KB_INDEX_SERVICE_INVALID_ARGUMENT');
+    assert.equal(error.reason, 'invalid-paths');
+    return true;
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Case 8c: `ingestGrantedRoots({ paths })` — the Host seam, end to end.
+// ---------------------------------------------------------------------------
+
+/** The cloud facade a real Host hands `ingestGrantedRoots`, over a fake disk. */
+function pathHostService({ disk, grant, names, artifacts, calls }) {
+  return {
+    grants: { list: () => [grant], get: (grantId) => (grantId === grant.grantId ? grant : null) },
+    async account({ providerId } = {}) {
+      calls.account += 1;
+      return { providerId, cloudSubject: SPACE.cloudSubject };
+    },
+    transport: {
+      fn(operation) {
+        if (operation !== 'groupDisk.list') {
+          throw Object.assign(new Error('transport method missing'), { code: 'TRANSPORT_METHOD_MISSING' });
+        }
+        return async ({ providerId, body }) => {
+          calls.list.push({ providerId, parentId: body.parentId });
+          return disk.fetchGroupList(body);
+        };
+      },
+    },
+    knowledge: {
+      async read(call, input) {
+        const id = String(input.resource.id);
+        calls.read.push({ call, input, id });
+        return {
+          data: {
+            // The revision is the id's md5 and never moves, so a second read of the same
+            // document is exactly the "unchanged" state a forced re-read has to override.
+            metadata: { fileName: names[id], version: 1, fileMd5: `${id}`.padStart(32, '0').slice(0, 32) },
+            parentPath: '群组空间/',
+            artifact: { path: artifacts[id], bytes: 64 },
+          },
+        };
+      },
+    },
+  };
+}
+
+test('Host paths 端到端：只重走那个目录、只读那个文件；force 才重写；认不出的 path 具名拒绝', async (t) => {
+  const dataDir = await tempDataDir('paths-e2e-');
+  const artifacts = {
+    8101: join(dataDir, '甲.txt'),
+    8102: join(dataDir, '乙.md'),
+    8103: join(dataDir, '丙.txt'),
+  };
+  await writeFile(artifacts[8101], '甲第一版：台风路径复盘。\n', 'utf8');
+  await writeFile(artifacts[8102], '乙第一版：雨季施工安排。\n', 'utf8');
+  await writeFile(artifacts[8103], '丙第一版：值班排班表。\n', 'utf8');
+
+  const pathA = '群组空间\\研发\\甲.txt';
+  const pathB = '群组空间\\左移\\乙.md';
+  const pathC = '群组空间\\左移\\丙.txt';
+  const disk = fakeDisk({
+    '': [{ groupId: GROUP, groupName: '研发空间', createdByUsn: CREATOR_USN }],
+    [GROUP]: [
+      diskItem({ id: '8101', name: '甲.txt', path: pathA }),
+      diskDirectory({ id: '8100', name: '左移' }),
+    ],
+    '8100': [
+      diskItem({ id: '8102', name: '乙.md', path: pathB }),
+      diskItem({ id: '8103', name: '丙.txt', path: pathC }),
+    ],
+  });
+  const names = { 8101: '甲.txt', 8102: '乙.md', 8103: '丙.txt' };
+  const calls = { read: [], list: [], account: 0 };
+  const grant = {
+    grantId: 'grant-disk',
+    callerId: 'iface:test',
+    providerId: SPACE.providerId,
+    accountEpoch: SPACE.accountEpoch,
+    enabled: true,
+    scopes: ['knowledge.read'],
+    resources: [{ kind: 'group-disk', groupId: GROUP }],
+  };
+  const service = pathHostService({ disk, grant, names, artifacts, calls });
+  const config = { citationDownloadHosts: ['example.invalid'] };
+
+  // Build the index the ordinary way: three documents, three reads.
+  const built = await ingestGrantedRoots({ service, dataDir, config, now: () => CLOCK });
+  assert.equal(built.results.length, 1);
+  assert.equal(built.results[0].rootId, ROOT_ID);
+  assert.equal(built.results[0].result.documents, 3);
+  assert.deepEqual(calls.read.map((entry) => entry.id), ['8101', '8102', '8103']);
+
+  const reader = await openKnowledgeIndexForRoot({ root: ROOT_ID, dataDir, space: SPACE, now: () => CLOCK });
+  t.after(() => reader.close());
+  assert.equal((await reader.search({ query: '雨季施工' })).length, 1);
+
+  // The document changed while the provider revision did not: only a forced read can
+  // notice, and that is what `mode:'full'` exists for.
+  await writeFile(artifacts[8102], '乙第二版：液氮冷速标定完成。\n', 'utf8');
+
+  // --- an incremental path run: the named file only, and it is unchanged -----------
+  const listBefore = calls.list.length;
+  const readBefore = calls.read.length;
+  const partial = await ingestGrantedRoots({ service, dataDir, config, now: () => CLOCK, paths: [pathB] });
+  assert.equal(partial.results.length, 1, '一个目录一个抓取回执');
+  assert.equal(partial.results[0].result.documents, 1, '只处理被点名的那个文件，而不是整棵树');
+  assert.equal(partial.results[0].result.skipped.unchanged, 1, '未变就跳过仍是默认行为');
+  assert.equal(calls.read.length, readBefore, '未 force 时不得重新下载');
+  // The walk started at the directory the index resolved, so the space root was never
+  // listed: that is the whole point of resolving a path before crawling.
+  const listed = calls.list.slice(listBefore).map((entry) => entry.parentId);
+  assert.equal(listed.includes(GROUP), false, `走查必须从目录开始，实际列出了：${JSON.stringify(listed)}`);
+  assert.ok(listed.includes('8100'));
+
+  // --- the forced path run: the same file, re-read and rewritten -------------------
+  const forced = await ingestGrantedRoots({ service, dataDir, config, now: () => CLOCK, paths: [pathB], force: true });
+  assert.equal(forced.results[0].result.documents, 1);
+  assert.equal(forced.results[0].result.skipped.unchanged, 0, 'force 不得把目标文件算成 unchanged');
+  assert.deepEqual(calls.read.slice(readBefore).map((entry) => entry.id), ['8102'],
+    'force 只重读点名的那一份，丙.txt 一次都不碰');
+  assert.equal((await reader.search({ query: '液氮冷速' })).length, 1, '新正文必须可搜');
+  assert.deepEqual(await reader.search({ query: '雨季施工' }), [], '旧正文必须被重写掉');
+
+  // --- a path the index does not know is the named refusal ------------------------
+  await assert.rejects(
+    () => ingestGrantedRoots({
+      service,
+      dataDir,
+      config,
+      now: () => CLOCK,
+      paths: ['群组空间\\研发\\不存在.txt', '群组空间\\研发\\也不存在.txt'],
+    }),
+    (error) => {
+      assert.equal(error.code, 'KB_INDEX_PATH_UNKNOWN');
+      assert.equal(error.reason, 'paths-unknown-to-local-index');
+      assert.equal(error.details.count, 2);
+      assert.equal(error.message.includes('不存在.txt'), true, '消息必须能让调用方认出自己的输入');
+      for (const leak of [ROOT_ID, 'group-disk-', '8102', 'appFileId']) {
+        assert.equal(error.message.includes(leak), false, `消息不得携带 ${leak}`);
+      }
+      return true;
+    },
+  );
+  // A refused run crawled nothing: the refusal is decided before the first request.
+  assert.equal(calls.read.length, readBefore + 1);
+
+  // --- paths + rootIds: the paths decide the files, rootIds still decides the space
+  const narrowed = await ingestGrantedRoots({
+    service,
+    dataDir,
+    config,
+    now: () => CLOCK,
+    paths: [pathC],
+    rootIds: [ROOT_ID],
+    force: true,
+  });
+  assert.equal(narrowed.results[0].result.documents, 1);
+  assert.equal(narrowed.results[0].rootId, ROOT_ID);
+
+  // A rootIds list that excludes the granted root is a refusal, not a silent path run
+  // against a space the caller did not name.
+  await assert.rejects(
+    () => ingestGrantedRoots({ service, dataDir, config, now: () => CLOCK, paths: [pathC], rootIds: ['group-disk-999999'] }),
+    (error) => {
+      assert.equal(error.code, 'SCOPE_NOT_GRANTED');
       return true;
     },
   );

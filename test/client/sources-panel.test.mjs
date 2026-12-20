@@ -446,3 +446,118 @@ test('Host 返回的空间列表形状通过声明的 Client codec，非法形�
   assert.throws(() => result.parse([{ spaceId: 'g750780', name: '研发空间' }]));
   assert.throws(() => result.parse([{ spaceId: '750780', name: '' }]));
 });
+
+/**
+ * 解析能力必须真的到达浏览器。
+ *
+ * Host 在安装时探测外部 Python 与 openpyxl / python-docx / python-pptx / pypdf / Pillow
+ * 在不在，把读数放在 `kbStatus.extractDeps` 与 `status().extractDeps` 上。但 Client 侧的
+ * 结果 codec 会**剥掉**未声明的键——"Host 说了、用户看不到"正是这一轮要修的病。所以这里
+ * 直接对着**声明的** codec 解一遍，而不是相信 Host 会自己过桥。
+ */
+test('extractDeps 经 codec 不被剥掉：kbStatus 与 status 两个读面都保留该字段（旧 Host 缺字段也能解）', () => {
+  const reading = {
+    ok: false,
+    missing: ['openpyxl', 'docx'],
+    installHint: 'python -m pip install openpyxl python-docx',
+  };
+  const descriptorOf = (method) => [...TYPERT_REMOTE.descriptors]
+    .find((entry) => entry.namespace === 'ecpanCloud' && entry.method === method);
+
+  const kb = descriptorOf('kbStatus').result.create();
+  const kbRow = {
+    enabled: true,
+    durability: 'confirmed',
+    pending: false,
+    roots: 0,
+    selectedRoots: [],
+    authorizedRoots: [],
+    extractDeps: reading,
+  };
+  assert.deepEqual(kb.parse(kbRow).extractDeps, reading, 'kbStatus.extractDeps 被 codec 剥掉了');
+  // `ok` 是**三值**：`null`（还没测完）必须能过——否则"刚装好、探测还没落地"那一瞬间会
+  // 被读成"依赖齐全"，或者让整次读取失败；自由文本必须被拒。
+  assert.equal(kb.parse({ ...kbRow, extractDeps: { ...reading, ok: null } }).extractDeps.ok, null);
+  assert.throws(() => kb.parse({ ...kbRow, extractDeps: { ...reading, ok: 'unknown' } }));
+  // 旧 Host（不带这个字段）不能因为缺字段而解挂整次读取。
+  const legacyKbRow = { ...kbRow };
+  delete legacyKbRow.extractDeps;
+  assert.equal('extractDeps' in kb.parse(legacyKbRow), false, '缺字段是旧 Host，不是错误');
+
+  // 云空间页读的是 `status()`（root-scope 面板没有 Session，喂不了 kbStatus(agent)）。
+  const status = descriptorOf('status').result.create();
+  const statusRow = {
+    contractVersion: 1,
+    available: true,
+    connection: { count: 1, ready: 1, bots: [] },
+    transport: { available: true },
+    providers: [],
+    extractDeps: reading,
+  };
+  assert.deepEqual(status.parse(statusRow).extractDeps, reading, 'status().extractDeps 被 codec 剥掉了');
+  const legacyStatusRow = { ...statusRow };
+  delete legacyStatusRow.extractDeps;
+  assert.equal('extractDeps' in status.parse(legacyStatusRow), false);
+});
+
+/** `status()` 的真实形状（`cloud/management.mjs` + `remote.mjs` 的合并结果）。 */
+function statusRow(extractDeps) {
+  return {
+    contractVersion: 1,
+    available: true,
+    connection: {
+      count: 1, ready: 1,
+      bots: [{ providerId: PROVIDER, ready: true, connectionState: 'connected' }],
+    },
+    transport: { available: true },
+    providers: [{ providerId: PROVIDER, connected: true, ready: true }],
+    ...(extractDeps === undefined ? {} : { extractDeps }),
+  };
+}
+
+/**
+ * 「解析能力缺失」是这条链路上唯一能告诉用户的信号，所以它必须出现在页面上；反过来，
+ * `ok: null`（还没测完）/`ok: true`/没有字段（旧 Host）时一个字都不能出现——不能把
+ * "没测"当"缺失"吓人，也不能给一个健康的机器发安装命令。
+ */
+test('面板显示缺失依赖：ok:false 时给出模块名与可粘贴的安装命令，ok:null/true/缺失时都不显示', async (t) => {
+  const failing = {
+    ok: false,
+    missing: ['openpyxl', 'docx'],
+    installHint: 'C:\\Python\\python.exe -m pip install openpyxl python-docx',
+  };
+  const rendered = async (extractDeps) => {
+    const { remote } = fakeRemote({ methods: { status: async () => statusRow(extractDeps) } });
+    const tree = await render(t, panel(remote));
+    return tree;
+  };
+
+  // 1) 缺依赖：模块名 + 可粘贴命令都要在页面上，且只出现一次。
+  const broken = await rendered(failing);
+  assert.equal(byTestId(broken, 'extract-deps-hint').length, 1, '缺依赖时必须在知识库卡片上方给出提示');
+  const hintText = textOf(one(broken, 'extract-deps-hint'));
+  assert.match(hintText, /openpyxl/u, '必须点名缺的是哪个模块');
+  assert.match(hintText, /docx/u);
+  assert.match(hintText, /文档解析能力缺失/u, '文案走字典（zh）');
+  assert.equal(textOf(one(broken, 'extract-deps-command')), failing.installHint,
+    '安装命令必须是 Host 给的那一串，前端不得自己拼');
+  // 提示不影响这一页的其它功能：账号卡与开关照常。
+  assert.equal(byTestId(broken, 'account-card').length, 1);
+  assert.equal(byTestId(broken, 'config-form').length, 1);
+
+  // 2) 依赖齐全：不显示。
+  assert.equal(byTestId(await rendered({ ok: true, missing: [], installHint: '' }), 'extract-deps-hint').length, 0,
+    'ok:true 时不得出现任何提示');
+  // 3) 还没测完：不显示（`null` 不是"缺失"）。
+  assert.equal(byTestId(await rendered({ ok: null, missing: [], installHint: '' }), 'extract-deps-hint').length, 0,
+    'ok:null 是"还没测完"，不能拿来吓用户');
+  // 4) 旧 Host：整条字段缺失，页面照常。
+  const legacy = await rendered(undefined);
+  assert.equal(byTestId(legacy, 'extract-deps-hint').length, 0);
+  assert.equal(byTestId(legacy, 'account-card').length, 1, '旧 Host 的页面照常渲染');
+
+  // 5) 缺解释器（Host 给不出模块清单）时同样要把话说出来，只是没有名单。
+  const noList = await rendered({ ok: false, missing: [], installHint: 'DSH_PYTHON' });
+  assert.equal(byTestId(noList, 'extract-deps-hint').length, 1);
+  assert.doesNotMatch(textOf(one(noList, 'extract-deps-hint')), /\{modules\}/u, '占位符必须有值，不能漏在页面上');
+});

@@ -70,6 +70,43 @@ function Feedback({ feedback, testId }) {
   }, feedback.message);
 }
 
+/**
+ * 「文档解析能力缺失」提示。
+ *
+ * docx / pptx / xlsx / pdf / 图片的正文由外部 Python + openpyxl / python-docx /
+ * python-pptx / pypdf / Pillow 解析；缺包时这些文件**永远不会**进索引，而用户能观察到的
+ * 只有"有些文件搜不到内容"——这条提示把那个沉默的降级说出来，并给出可以直接粘贴的安装
+ * 命令（Host 探测后写在 `status().extractDeps` 上；云空间页是 root-scope 面板，没有
+ * Session，喂不了 `kbStatus(agent)`）。
+ *
+ * **只有 `ok === false` 才渲染**：`ok === null` 是"还没测完"、`ok === true` 是"齐全"、
+ * 字段缺失是旧 Host——三种都不该让用户以为自己的环境坏了。文案与命令都来自 Host/字典，
+ * 组件里不写死一句话。
+ *
+ * @param {object} props
+ * @param {{ok: boolean|null, missing: string[], installHint: string}|undefined} props.extractDeps
+ * @param {(key: string, variables?: object) => string} props.t
+ * @returns {object|null} the hint, or `null` when there is nothing to say
+ */
+export function ExtractDepsHint({ extractDeps, t }) {
+  const reading = extractDeps !== null && typeof extractDeps === 'object' ? extractDeps : null;
+  if (reading === null || reading.ok !== false) return null;
+  const missing = Array.isArray(reading.missing)
+    ? reading.missing.filter((name) => typeof name === 'string' && name !== '')
+    : [];
+  const installHint = typeof reading.installHint === 'string' ? reading.installHint.trim() : '';
+  return h('section', {
+    className: 'ecpan-cloud__section', 'data-testid': 'extract-deps-hint', 'aria-live': 'polite',
+  },
+  h('div', { className: 'ecpan-cloud__heading' }, h('div', null,
+    h('h3', { className: 'ecpan-cloud__title' }, t('extractDepsTitle')),
+    h('p', { className: 'ecpan-cloud__help' },
+      t(missing.length > 0 ? 'extractDepsBody' : 'extractDepsBodyNoList', { modules: missing.join(', ') })))),
+  installHint === '' ? null : h('div', { className: 'ecpan-cloud__message', 'data-tone': 'warning', role: 'note' },
+    h('p', null, t('extractDepsInstall')),
+    h('pre', { 'data-testid': 'extract-deps-command' }, h('code', null, installHint))));
+}
+
 function SwitchRow({ label, description, checked, disabled, onChange, testId }) {
   return h('label', { className: 'ecpan-cloud__switch' },
     h('span', { className: 'ecpan-cloud__switch-copy' }, h('strong', null, label), h('small', null, description)),
@@ -672,6 +709,9 @@ export function EcpanCloudPanel({ t: suppliedT, locale = 'zh', remote, mounted: 
     // 刷新期间（phase 不是 ready、但快照已经到手过）不卸载这三块：卸载再挂载会让用户
     // 正开着的添加表单和排障折叠在一次"刷新状态"里凭空消失。来源面板按 providerId 做
     // key，切换账号时仍会整体换掉；授权行的动作在非 ready 时本来就全部禁用。
+    // 「解析能力缺失」贴在知识库卡片之上：它解释的正是"为什么这份索引里搜不到那些文档"，
+    // 而且不受 providerId/phase 门控——依赖是**这台机器**的事实，不是某个账号的。
+    h(ExtractDepsHint, { extractDeps: status?.extractDeps, t }),
     providerId && (phase === 'ready' || loaded) ? h(SourcesPanel, {
       key: providerId,
       remote: cloud,

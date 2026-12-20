@@ -361,6 +361,16 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
     extractDeps: extractDepsStatusProvider(kb.extractDeps) ?? undefined,
   });
   /**
+   * 解析能力读数，两处读面共用**同一个**来源。
+   *
+   * `kbStatus.extractDeps` 需要一个 Session（它的 `agent` 是 Typert lookup 参数），而
+   * 云空间页是 `main` 的 root-scope 面板，**没有** Session 可喂进去；它能读的只有
+   * `status()`。所以同一个读数同时挂在两个地方，字段名与形状完全一致（
+   * `{ ok, missing, installHint }`，`ok: null` = 还没测完）。未接线时两处都不出现该字段。
+   */
+  const extractDepsProvider = extractDepsStatusProvider(kb.extractDeps);
+  const readExtractDeps = () => (extractDepsProvider === null ? null : extractDepsReadingOf(extractDepsProvider));
+  /**
    * The published read, warmed by the name cache.
    *
    * `kbStatus` must not fail because a space name could not be fetched, so `ensure()`
@@ -452,7 +462,20 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
       }
     }
 
-    status() { return this.invoke(() => this.management.status()); }
+    /**
+     * 连接/传输/账号状态，外加**解析能力**读数。
+     *
+     * 云空间页（`main`，root scope，无 Session）读的就是这个方法，所以 `extractDeps`
+     * 必须挂在这里才到得了用户眼前——`kbStatus(agent)` 在这个页面上根本调不到。
+     * 没有接线时返回的仍是管理面原来那份对象（旧形状不变）。
+     */
+    status() {
+      return this.invoke(() => {
+        const base = this.management.status();
+        const deps = readExtractDeps();
+        return deps === null ? base : Object.freeze({ ...base, extractDeps: deps });
+      });
+    }
 
     /**
      * The `/kb` switch of one Session, as the pill renders it.

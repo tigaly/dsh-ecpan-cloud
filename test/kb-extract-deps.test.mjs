@@ -19,7 +19,9 @@ import {
   probeExtractDeps,
 } from '../src/kb/extract-deps.mjs';
 import { createKbStatusReader } from '../src/remote.mjs';
-import { removeDir, tempDir } from './helpers.mjs';
+import { installEcpanCloud } from '../src/index.mjs';
+import { Context } from '@deepseek-ai/cordis';
+import { createFakeClient, removeDir, tempDir } from './helpers.mjs';
 
 /**
  * 文档解析依赖：清单从代码里来、安装时探测、缺依赖不静默降级。
@@ -422,4 +424,30 @@ test('kbStatus.extractDeps：缺依赖时读取面如实报 ok:false 并带上�
   assert.equal(throwing.enabled, true);
   // 未接线（第三方 Host / 旧组合）时字段整体不出现：不伪造一个"没问题"。
   assert.equal('extractDeps' in statusReader(), false);
+});
+
+test('status() 也带 extractDeps：云空间页是 root-scope 面板，没有 Session 可以喂给 kbStatus(agent)', async (t) => {
+  // 这是"提示到用户眼前"的唯一回路：云空间页（`main`，root scope）读的是 `status()`，
+  // `kbStatus(agent)` 在那个页面上根本调不到。所以 Host 把同一个读数同时挂在两处。
+  const dir = await tempDir('extract-deps-status-');
+  const ctx = new Context();
+  t.after(async () => { await ctx.fiber.dispose(); await removeDir(dir); });
+  ctx.provide('ecpanClient', createFakeClient({ bots: [] }));
+  const fakeProbe = {
+    ensure: async () => undefined,
+    status: () => ({ ok: false, missing: ['openpyxl'], installHint: 'python -m pip install openpyxl' }),
+  };
+  const installed = await installEcpanCloud(ctx, {
+    config: { dataDir: dir, watchConnection: false },
+    kb: { extractDeps: fakeProbe },
+  });
+  t.after(() => installed.close());
+  const status = await ctx.ecpanCloud.status();
+  assert.deepEqual(status.extractDeps, {
+    ok: false,
+    missing: ['openpyxl'],
+    installHint: 'python -m pip install openpyxl',
+  }, 'status() 必须带上同一个解析能力读数，否则面板拿不到它');
+  assert.equal(typeof status.contractVersion, 'number', '原有字段不动');
+  assert.equal(installed.extractDeps, fakeProbe, '注入的探测单元必须就是被使用的那个');
 });

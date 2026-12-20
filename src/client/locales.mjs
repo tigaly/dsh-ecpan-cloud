@@ -89,6 +89,12 @@ export const en = Object.freeze({
   kbFullSyncFailed: 'Full sync failed ({code}).',
   kbFullSyncRunning: 'A full sync is already running; try again later.',
   kbFullSyncContinues: 'This run reached its per-run limit, so some documents are still pending; the next run continues from the unprocessed part.',
+  // 「解析能力缺失」：文档正文要外部 Python + 几个库。缺的时候那些文件**永远**搜不到，
+  // 所以这句话必须同时回答"为什么搜不到"和"装什么"（命令由 Host 给出，前端不自己拼）。
+  extractDepsTitle: 'Document parsing is unavailable',
+  extractDepsBody: 'These Python modules are missing: {modules}. The text of docx / xlsx / pptx / pdf / image files is never extracted, so nothing inside them can be found by search.',
+  extractDepsBodyNoList: 'The external Python parsing environment is unavailable, so the text of docx / xlsx / pptx / pdf / image files is never extracted and nothing inside them can be found by search.',
+  extractDepsInstall: 'Run this on the machine that runs DSH (it installs packages; review it first):',
   // 「知识库来源」——用户面只出现空间名字、目录和是否生效；Grant/scope/callerId 这些
   // 后台概念不进入任何一条文案（旧编辑器仍留在页面下方，但不需要用户理解它）。
   sourcesTitle: 'Knowledge sources',
@@ -381,6 +387,12 @@ export const zh = Object.freeze({
   kbFullSyncFailed: '全量同步失败（{code}）。',
   kbFullSyncRunning: '已有一次全量同步在进行中，请稍后再试。',
   kbFullSyncContinues: '本次运行已到单次上限，仍有文档未处理；下一次运行会从未处理的部分继续。',
+  // 「解析能力缺失」：文档正文要外部 Python + 几个库。缺的时候那些文件**永远**搜不到，
+  // 所以这句话必须同时回答"为什么搜不到"和"装什么"（命令由 Host 给出，前端不自己拼）。
+  extractDepsTitle: '文档解析能力缺失',
+  extractDepsBody: '缺少 Python 模块 {modules}。docx / xlsx / pptx / pdf / 图片的正文不会被提取，这些文件里的内容将永远搜不到。',
+  extractDepsBodyNoList: '外部 Python 解析环境不可用。docx / xlsx / pptx / pdf / 图片的正文不会被提取，这些文件里的内容将永远搜不到。',
+  extractDepsInstall: '在运行 DSH 的机器上执行下面这条命令（会安装软件包，请先确认）：',
   // 「知识库来源」——用户面只出现空间名字、目录和是否生效；Grant/scope/callerId 这些
   // 后台概念不进入任何一条文案（旧编辑器仍留在页面下方，但不需要用户理解它）。
   sourcesTitle: '知识库来源',

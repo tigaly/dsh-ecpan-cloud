@@ -74,6 +74,9 @@ const STATUS = () => z.object({
   }),
   transport: z.object({ available: z.boolean() }),
   providers: z.array(z.object({ providerId: z.string(), connected: z.boolean(), ready: z.boolean() })),
+  // 解析能力（同 `kbStatus.extractDeps`）。`status()` 是云空间页唯一能读的 Host 级读数：
+  // 那个页面是 `main` 的 root-scope 面板，没有 Session 可以喂给 `kbStatus(agent)`。
+  extractDeps: EXTRACT_DEPS().optional(),
 }).passthrough();
 const GRANT_DRAFT = () => z.object({
   callerId: z.string(), scopes: z.array(z.string()), resources: z.array(RESOURCE()),
@@ -160,6 +163,21 @@ const KB_ROOT = () => z.object({
   rootId: z.string().min(1).max(512),
   title: z.string().min(1).max(512),
 });
+// 「解析能力」读数：Host 在安装时探测外部 Python 与 openpyxl / python-docx /
+// python-pptx / pypdf / Pillow 在不在。
+//
+// - `ok` 是**三值**：`true` 齐全、`false` 缺依赖、`null` 还没测完。`null` 必须能在线上
+//   通过，否则"刚装好、探测还没落地"的那一瞬间要么被读成"依赖齐全"，要么让整次读取失败；
+// - `missing` 是 **import 名**（`docx`、`PIL`），`installHint` 是可直接粘贴的 `pip`
+//   命令（发行名）——两个不同的事实，面板不该自己再拼一遍。
+//
+// 为什么必须显式声明：结果 codec 会剥掉未声明的键，"Host 说了、用户看不到"正是这一轮
+// 要修的问题。
+const EXTRACT_DEPS = () => z.object({
+  ok: z.boolean().nullable(),
+  missing: z.array(z.string()),
+  installHint: z.string(),
+});
 const KB_STATUS = () => z.object({
   enabled: z.boolean(),
   durability: z.enum(['confirmed', 'unconfirmed']),
@@ -170,6 +188,8 @@ const KB_STATUS = () => z.object({
   authorizedRoots: z.array(KB_ROOT()),
   // 选中但当前已撤销/未授权的根：前端可忽略，但它让"为什么没有结果"有答案。
   unavailableRoots: z.array(z.string().min(1).max(512)).optional(),
+  // 解析能力：`.optional()` 是给旧 Host 的（它不带这个字段），缺了不能让整次读取解挂。
+  extractDeps: EXTRACT_DEPS().optional(),
   unready: z.boolean().optional(),
 });
 // 「手工全量」的入参：`rootIds` 缺省 = 全部已授权根，与 `kb_index` 同名字段同义。

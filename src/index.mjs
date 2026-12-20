@@ -76,6 +76,7 @@ import {
   createKbIndex,
   createKbRead,
   createKbSearch,
+  createSearchAnchorLog,
   kbIndexPathsUnknown,
 } from './kb/tools-impl.mjs';
 import { createKbToolDefinitions, createKbToolGate, syncExistingAgents } from './kb/tools.mjs';
@@ -1322,11 +1323,17 @@ export function installKbTools({
 
   const indexBody = createKbIndex({ runIndex, rootsFor: selectionForContext, now });
 
+  // 本会话"最近一次检索词"的唯一存放处：`kb_search` 写完，`kb_read` 拿它当自动锚点
+  // （`kb_read({ query })` 在真机上模型从不传，见 tools-impl.mjs 的 createSearchAnchorLog）。
+  // 存的是 Session 对象（WeakMap），所以会话结束即释放，不需要清理逻辑。
+  const searchAnchors = createSearchAnchorLog();
+
   const searchBody = createKbSearch({
     searchKnowledge,
     readIndex,
     authorizedGroupIds: () => authorizedGroupIdsOf(knowledgeGrantsOf(service)),
     rootsFor: selectionForContext,
+    recordSearch: searchAnchors.record,
     now,
   });
   const readBody = createKbRead({
@@ -1334,6 +1341,7 @@ export function installKbTools({
     decode,
     verdict: citationVerdict,
     readLatest,
+    recentQueryOf: searchAnchors.recentQueryOf,
     now,
   });
 

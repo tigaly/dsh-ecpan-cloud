@@ -315,11 +315,14 @@ test('kb_read 的 schema 不再诱导大值：描述写出安全上限，并把"
     '提示词里的安全上限必须与实现同源');
 });
 
-test('kb_read 的 query 参数：schema 与提示词都指向"命中所在的那张 sheet"', () => {
+test('kb_read 的 query 参数：schema 与提示词都指向"命中所在的那一块"，且默认自动锚定', () => {
   // 0.7.33 的现场归因：带 offset 分页的 kb_read 实测里，官网 7 次、公司 8 次调用**全部**
   // offset:0，其中 6~7 次拿到同一段 returned≈12 950 / hasMore:true，模型从不跟 nextOffset。
-  // 所以工具必须接受"你检索用的词"，一次把命中所在的那一块给出来——描述与提示词都要说这件事，
-  // 否则模型只会继续传 offset:0。
+  // 所以工具必须接受"你检索用的词"，一次把命中所在的那一块给出来。
+  //
+  // 0.7.34 又补了一刀：提示词当时**要求**模型传 query，两条真机会话里它一次也没传
+  // （参数全是 `query=-`）。所以断言从"提示词要求传参"改成"默认自动锚定、只在需要
+  // 点名另一个检索词时才传"——这是更强的一条：它约束的行为不再依赖模型配合。
   const definitions = createKbToolDefinitions({
     search: async () => ({}),
     read: async () => ({}),
@@ -331,17 +334,29 @@ test('kb_read 的 query 参数：schema 与提示词都指向"命中所在的那
   assert.ok(query, 'kb_read 必须接受 query');
   assert.equal(String(query.type), 'string');
   assert.match(query.description, /=== Sheet: /u, '描述要写出正文里真实存在的 sheet 标记');
+  assert.match(query.description, /--- Slide N ---/u, 'pptx 的页标记也是真的，描述必须写出来');
+  assert.match(query.description, /--- Page N OCR ---/u, '扫描件 PDF 的页标记也是真的，描述必须写出来');
   assert.match(query.description, /anchoredAt/u, '要说明结果里的定位事实');
+  assert.match(query.description, /最近一次 kb_search/u,
+    '不传 query 时自动用本会话最近一次检索词，这一点必须写进 schema');
+  assert.match(query.description, /anchorSource/u, '锚点来源字段必须让模型知道');
   assert.match(query.description, /hasMore 为 false/u, '要说明整块给全时 hasMore 为 false');
   assert.match(query.description, /不要再读/u, '必须明确"整块给全就别再读"');
   assert.match(query.description, /块内/u, 'offset 在带 query 时是块内偏移，这一点必须写清楚');
   assert.match(query.description, new RegExp(String(KB_READ_ANCHOR_LEAD_CHARS), 'u'),
     '窗口的前后字数必须与实现同源');
   assert.match(read.description, /query/u, '工具描述本身也要指向 query');
+  assert.match(read.description, /不用你传 query/u, '工具描述必须说出"默认自动锚定"');
 
   const promptText = KB_USAGE_LINES.join('\n');
-  assert.match(promptText, /带上你检索用的词（query）/u, '提示词必须要求 kb_read 带 query');
+  assert.match(promptText, /自动用你本会话最近一次 kb_search 的检索词/u,
+    '提示词必须说"工具自己定锚点"，而不是要求模型传参（0.7.34 真机证明它不会传）');
+  assert.doesNotMatch(promptText, /要带上你检索用的词（query）/u,
+    '不能再保留"要求模型传 query"的旧指令：它已被证明无效，留着只会自相矛盾');
+  assert.match(promptText, /anchorSource/u, '提示词要让模型分得清自动锚点与自己显式传的锚点');
   assert.match(promptText, /=== Sheet: /u, '提示词要说明 xlsx 正文按 sheet 标记分块');
+  assert.match(promptText, /--- Slide N ---/u, '提示词要说明 pptx 按页分块');
+  assert.match(promptText, /--- Page N OCR ---/u, '提示词要说明扫描件 PDF 按页分块');
   assert.match(promptText, /hasMore:false 就说明这一块已经给全，不要再读/u,
     '提示词必须给出"拿到 false 就停"的明确动作');
   assert.match(promptText, new RegExp(String(KB_READ_ANCHOR_LEAD_CHARS), 'u'),

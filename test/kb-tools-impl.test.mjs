@@ -21,6 +21,7 @@ import {
   createKbIndex,
   createKbRead,
   createKbSearch,
+  createSearchAnchorLog,
   kbIndexPathsUnknown,
   kbModelView,
 } from '../src/kb/tools-impl.mjs';
@@ -97,6 +98,7 @@ function createSearch({
   indexError,
   authorized = [AUTHORIZED],
   allowlistThrows = false,
+  recordSearch,
 } = {}) {
   const calls = { searchKnowledge: [], readIndex: [], allowlist: 0 };
   const kbSearch = createKbSearch({
@@ -114,6 +116,7 @@ function createSearch({
       if (allowlistThrows) throw new Error('grant store unavailable');
       return authorized;
     },
+    ...(recordSearch === undefined ? {} : { recordSearch }),
     now: () => CLOCK,
   });
   return { kbSearch, calls };
@@ -841,7 +844,7 @@ function pagedBody(chars = 24_000) {
  * returns that many characters from the document's start, plus the document's real
  * length — exactly what `localBodyOf` does with a stored body.
  */
-function pagedReadOf(text, reads = []) {
+function pagedReadOf(text, reads = [], { recentQueryOf } = {}) {
   return createKbRead({
     decode: async () => ({ ok: true, payload: {} }),
     verdict: async () => ({ ok: true }),
@@ -850,6 +853,7 @@ function pagedReadOf(text, reads = []) {
       reads.push({ documentId, maxChars });
       return { text: text.slice(0, maxChars), totalChars: text.length };
     },
+    ...(recentQueryOf === undefined ? {} : { recentQueryOf }),
     now: () => CLOCK,
   });
 }
@@ -1388,6 +1392,296 @@ test('kb_read 带 query：转义安全线也管命中窗口，切短时 nextOffs
   assert.ok(pages > 1, '6 000 字的窗口转义后超线，确实要多段');
   assert.equal(joined, region, '各段拼起来正好是命中窗口的原文');
   assert.ok(joined.includes(HIT));
+});
+
+/* -------------------------------------------------------------------------- */
+/* 6d. kb_read 自动锚定：锚点来自本会话最近一次 kb_search，块标记三种         */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 一次真实的 `kb_search` → `kb_read`：两者共用同一份锚点账本。
+ *
+ * 这正是 `src/index.mjs` 的接线方式（`recordSearch` 与 `recentQueryOf` 来自同一个
+ * `createSearchAnchorLog()`），只是这里没有 Host。用真组合而不是手写一个"最近检索词"
+ * 字符串，是因为要证明的恰恰是"检索真的把词记下来了"这一步。
+ */
+function anchorPairOf(text, { documentId = 'doc-auto' } = {}) {
+  const anchors = createSearchAnchorLog();
+  const { kbSearch } = createSearch({
+    metadataHits: [metadataHit({ documentId })],
+    recordSearch: anchors.record,
+  });
+  const read = pagedReadOf(text, [], { recentQueryOf: anchors.recentQueryOf });
+  return { anchors, kbSearch, read };
+}
+
+/**
+ * 一份 pptx 正文，按生产者 `scripts/extract/ooxml.py` `_iter_pptx_lines` 的原样写：
+ * 每一页先写一个空行再写 `--- Slide N ---`（同一个 sink 会把第 1 页前那个空行吃掉），
+ * 所以"第 N 页"就是从它的标记行到下一个标记行。
+ */
+function pptxTextOf(slides) {
+  return slides
+    .map((lines, index) => `${index === 0 ? '' : '\n'}--- Slide ${index + 1} ---\n${lines}\n`)
+    .join('');
+}
+
+/**
+ * 一份扫描件 PDF 的 OCR 正文，按 `scripts/extract/image.py` `_ocr_sources` 的原样写：
+ * 每页一行 `--- Page N OCR ---`、正文紧随，页与页之间一个 `\n`。
+ */
+function ocrPdfTextOf(pages) {
+  return pages.map((lines, index) => `--- Page ${index + 1} OCR ---\n${lines}`).join('\n');
+}
+
+test('kb_read 自动锚定：xlsx 第 3 张表 —— 不传 query 也只返回命中那一张，整张给完 hasMore:false', async () => {
+  const ONE = sheetBlockOf('数智化能力平台', assetRows('数智化能力平台', 60));
+  const TWO = sheetBlockOf('项目管理平台', assetRows('项目管理平台', 60));
+  // 命中词只在第三张表的中部出现一次：上一行是表头，下一行是 IP 与主机名。
+  const THREE = sheetBlockOf('风险防控智慧监督平台', [
+    '部署服务 | 内网IP | 主机名称 | 系统类型 | 负责人',
+    ...assetRows('风控网关', 10),
+    '智慧风控流程引擎',
+    '10.153.244.141 | SZIDC-thinkrisk-001 | Linux | 张三',
+    ...assetRows('风控采集', 10),
+  ]);
+  const text = `${ONE}${TWO}${THREE}`;
+  assert.ok(text.indexOf('智慧风控流程引擎') > KB_READ_DEFAULT_MAX_CHARS,
+    'fixture：默认那一段头部读到不了命中的位置');
+
+  const { kbSearch, read } = anchorPairOf(text, { documentId: 'doc-assets' });
+  const session = {};
+  await kbSearch({ query: '智慧风控流程引擎' }, { session });
+
+  // 模型这一次**什么锚点参数都没传**——0.7.34 真机里的调用形状（参数全是 `query=-`）。
+  const result = await read({ documentId: 'doc-assets', mode: 'latest' }, { session });
+
+  assert.equal(result.block, '风险防控智慧监督平台', 'block 必须是命中所在的那张 sheet 名');
+  assert.equal(result.anchorSource, 'recent-search', '锚点来自本会话最近一次检索词，必须如实标注');
+  assert.ok(result.text.includes('10.153.244.141'), '命中下一行的内容也必须在（整张表给回）');
+  assert.equal(result.text.includes('=== Sheet: 数智化能力平台 ==='), false, '不能把第 1 个 sheet 带回来');
+  assert.equal(result.text.includes('=== Sheet: 项目管理平台 ==='), false, '也不能带别的 sheet');
+  assert.equal(result.text, text.slice(text.indexOf('=== Sheet: 风险防控智慧监督平台 ===')),
+    '整张 sheet = 从它自己的标记行到全文末尾（它是最后一张）');
+  assert.equal(result.anchoredAt, text.indexOf('智慧风控流程引擎'));
+  assert.equal(result.hasMore, false, '整张 sheet 都给了，hasMore 必须是 false（模型停下来的信号）');
+  assert.equal(result.truncated, false);
+  assert.equal('nextOffset' in result, false);
+  assert.equal(result.maxChars, KB_READ_SAFE_MAX_CHARS,
+    '自动锚定与显式锚点走同一条路：默认页长取安全上限，不是 6 000');
+  assert.equal(result.textLength, text.length, 'textLength 仍是全文长度');
+
+  // 模型真的看得到这三个字段：白名单里没有它们，定位事实就等于没给。
+  const view = kbModelView(result);
+  assert.equal(view.block, '风险防控智慧监督平台');
+  assert.equal(view.anchoredAt, result.anchoredAt);
+  assert.equal(view.anchorSource, 'recent-search', 'anchorSource 必须在模型可见白名单里');
+});
+
+test('kb_read 自动锚定：pptx 第 2 页 —— 命中在第 2 页就返回整页 Slide 2，不含第 1/3 页', async () => {
+  const HIT = '第二页的预算结论';
+  const text = pptxTextOf([
+    '封面 | 2027 规划',
+    `本页结论 | ${HIT}\n说明 | 只在这一页`,
+    '附页 | 名词表',
+  ]);
+
+  const { kbSearch, read } = anchorPairOf(text, { documentId: 'doc-deck' });
+  const session = {};
+  await kbSearch({ query: HIT }, { session });
+  const result = await read({ documentId: 'doc-deck', mode: 'latest' }, { session });
+
+  assert.equal(result.block, 'Slide 2', 'pptx 的块名是 Slide N');
+  assert.equal(result.anchorSource, 'recent-search');
+  assert.ok(result.text.includes(HIT), '命中的词本身必须在返回的正文里');
+  assert.ok(result.text.includes('说明 | 只在这一页'), '同一页的其它内容也要在（整页给回）');
+  assert.equal(result.text.includes('--- Slide 1 ---'), false, '不能把第 1 页的标志串带回来');
+  assert.equal(result.text.includes('--- Slide 3 ---'), false, '也不能带第 3 页');
+  assert.ok(result.text.startsWith('--- Slide 2 ---'), '返回的是那一页的原文，从它自己的标记行开始');
+  assert.equal(result.text, text.slice(text.indexOf('--- Slide 2 ---'), text.indexOf('--- Slide 3 ---')),
+    '整页 = 从第 2 页标记行到第 3 页标记行');
+  assert.equal(result.anchoredAt, text.indexOf(HIT));
+  assert.equal(result.hasMore, false, '整页给全了，hasMore 必须是 false');
+  assert.equal(result.textLength, text.length, 'textLength 仍是全文长度');
+});
+
+test('kb_read 自动锚定：扫描 PDF 第 3 页 OCR —— 命中在第 3 页就返回整页 Page 3 OCR', async () => {
+  const HIT = '扫描件第三页的审批意见';
+  const text = ocrPdfTextOf([
+    '第一页 | 封面 OCR',
+    '第二页 | 目录 OCR',
+    `第三页 | ${HIT}\n签署 | 张三`,
+  ]);
+
+  const { kbSearch, read } = anchorPairOf(text, { documentId: 'doc-scan' });
+  const session = {};
+  await kbSearch({ query: HIT }, { session });
+  const result = await read({ documentId: 'doc-scan', mode: 'latest' }, { session });
+
+  assert.equal(result.block, 'Page 3 OCR', 'OCR 页的块名是 Page N OCR');
+  assert.equal(result.anchorSource, 'recent-search');
+  assert.ok(result.text.includes(HIT));
+  assert.ok(result.text.includes('签署 | 张三'), '同一页的其它内容也要在');
+  assert.equal(result.text.includes('--- Page 1 OCR ---'), false, '不能把第 1 页带回来');
+  assert.equal(result.text.includes('--- Page 2 OCR ---'), false, '也不能带第 2 页');
+  assert.ok(result.text.startsWith('--- Page 3 OCR ---'), '从第 3 页自己的标记行开始');
+  assert.equal(result.text, text.slice(text.indexOf('--- Page 3 OCR ---')), '整页 = 标记行到全文末尾（它是最后一页）');
+  assert.equal(result.anchoredAt, text.indexOf(HIT));
+  assert.equal(result.hasMore, false);
+  assert.equal(result.textLength, text.length);
+});
+
+test('kb_read 自动锚定：docx 命中窗口 —— 无标记的 20 000 字给命中前后各 3 000 字，且与显式 query 逐字相同', async () => {
+  const HIT = '目标命中词';
+  const text = `${'甲'.repeat(15_000)}${HIT}${'乙'.repeat(4_997)}`;
+  assert.equal(text.length, 20_002);
+  assert.equal(text.indexOf(HIT), 15_000, 'fixture：命中正好在 15 000 处');
+
+  const { kbSearch, read } = anchorPairOf(text, { documentId: 'doc-notes' });
+  const session = {};
+  await kbSearch({ query: HIT }, { session });
+  const auto = await read({ documentId: 'doc-notes', mode: 'latest' }, { session });
+  const explicit = await read({ documentId: 'doc-notes', mode: 'latest', query: HIT }, { session });
+
+  assert.equal(auto.anchoredAt, 15_000, 'anchoredAt 必须是命中在全文里的字符偏移');
+  assert.equal('block' in auto, false, '没有块标记就没有 block');
+  assert.equal(auto.text.startsWith('…'), true, '窗口前面还有正文，必须用省略号如实标注');
+  assert.equal(auto.text.endsWith('…'), true, '窗口后面还有正文，同样标注');
+  assert.equal(auto.text.slice(1, -1),
+    text.slice(15_000 - KB_READ_ANCHOR_LEAD_CHARS, 15_000 + KB_READ_ANCHOR_LEAD_CHARS),
+    '窗口就是命中前后各 3 000 字的原文，一个字不改');
+  assert.equal(auto.hasMore, false, '锚定窗口整段给完了，不要再把模型送回翻页循环');
+
+  assert.equal(auto.anchorSource, 'recent-search');
+  assert.equal(explicit.anchorSource, 'explicit', '显式传的 query 必须标成 explicit');
+  // 逐字相同：自动锚点只是"替模型填了同一个参数"，不许因此改变返回的正文。
+  const withoutSource = ({ anchorSource, ...rest }) => rest;
+  assert.deepEqual(withoutSource(auto), withoutSource(explicit),
+    '自动锚定与显式 query 的结果必须逐字相同，只有 anchorSource 不同');
+});
+
+test('kb_read 自动锚定：会话里没检索过 —— 走默认分段读、不报错、不出现 anchorSource', async () => {
+  const text = pagedBody(24_000);
+  const anchors = createSearchAnchorLog();
+  const read = pagedReadOf(text, [], { recentQueryOf: anchors.recentQueryOf });
+  const session = {};
+
+  const result = await read({ documentId: 'doc-quiet', mode: 'latest' }, { session });
+  assert.equal(result.text, text.slice(0, KB_READ_DEFAULT_MAX_CHARS), '默认页长仍然是 6 000，一个字不差');
+  assert.equal(result.maxChars, KB_READ_DEFAULT_MAX_CHARS);
+  assert.equal('anchorSource' in result, false, '没有锚点就没有来源字段');
+  assert.equal('anchoredAt' in result, false);
+  assert.equal('block' in result, false);
+  assert.equal(result.hasMore, true);
+  assert.equal(result.nextOffset, KB_READ_DEFAULT_MAX_CHARS);
+
+  // 分段读也照旧：同一个会话继续翻页不受"没有锚点"影响。
+  const second = await read({ documentId: 'doc-quiet', mode: 'latest', offset: result.nextOffset }, { session });
+  assert.equal(second.offset, KB_READ_DEFAULT_MAX_CHARS);
+  assert.equal('anchorSource' in second, false);
+
+  // 宿主钩子坏掉也不能让 kb_read 挂掉：自动锚点是加速器，不是依赖。
+  const broken = pagedReadOf(text, [], {
+    recentQueryOf: () => {
+      throw new Error('host hook down');
+    },
+  });
+  const survived = await broken({ documentId: 'doc-quiet', mode: 'latest' }, { session });
+  assert.equal(survived.text, text.slice(0, KB_READ_DEFAULT_MAX_CHARS));
+  assert.equal('anchorSource' in survived, false);
+
+  // 没接锚点账本的宿主（省略 recentQueryOf）仍然完全是老行为。
+  const unwired = await pagedReadOf(text)({ documentId: 'doc-quiet', mode: 'latest' });
+  assert.deepEqual(withoutTokens(unwired), withoutTokens(result),
+    '省略 recentQueryOf 时的结果与"会话里没检索过"必须一模一样');
+
+  function withoutTokens(value) {
+    const { observedAt, ...rest } = value;
+    return rest;
+  }
+});
+
+test('kb_read 自动锚定：显式 query 永远优先 —— 账本里另有检索词时仍按模型点名的词定位', async () => {
+  const ONE = sheetBlockOf('旧检索词所在的表', assetRows('旧检索词', 30));
+  const TWO = sheetBlockOf('这次点名要的表', ['目标行 | 值', ...assetRows('新', 5)]);
+  const text = `${ONE}${TWO}`;
+
+  const { kbSearch, read } = anchorPairOf(text, { documentId: 'doc-two' });
+  const session = {};
+  await kbSearch({ query: '旧检索词' }, { session });
+  const result = await read({ documentId: 'doc-two', mode: 'latest', query: '目标行' }, { session });
+
+  assert.equal(result.block, '这次点名要的表', '显式 query 压过账本里的旧检索词');
+  assert.equal(result.anchorSource, 'explicit');
+  assert.equal(result.anchoredAt, text.indexOf('目标行'));
+});
+
+test('kb_read 自动锚定：账本里的检索词只有一个字时降级，不把一次读取变成报错', async () => {
+  const text = `${'甲'.repeat(500)}${'乙'.repeat(20_000)}`;
+  const { kbSearch, read } = anchorPairOf(text, { documentId: 'doc-short' });
+  const session = {};
+  await kbSearch({ query: '甲' }, { session });
+
+  const result = await read({ documentId: 'doc-short', mode: 'latest' }, { session });
+  assert.equal('anchorSource' in result, false, '单字词没有可用锚点：降级成普通分段读');
+  assert.equal(result.text, text.slice(0, KB_READ_DEFAULT_MAX_CHARS));
+  assert.equal(result.maxChars, KB_READ_DEFAULT_MAX_CHARS);
+
+  // 显式传单字词仍然是具名拒绝：既有契约一个字都没动。
+  await assert.rejects(
+    read({ documentId: 'doc-short', mode: 'latest', query: '甲' }, { session }),
+    rejection((error) => error.code === 'KB_INVALID_ARGUMENT' && error.reason === 'query-anchor-too-short'),
+  );
+});
+
+test('kb_read 自动锚定：锚点按会话隔离，另一个会话捡不到别人的检索词', async () => {
+  const HIT = '智慧风控流程引擎';
+  const text = sheetBlockOf('会话 A 的表', ['部署服务 | 内网IP', `${HIT} | 10.153.244.141`, ...assetRows('填充', 10)]);
+  const { kbSearch, read } = anchorPairOf(text, { documentId: 'doc-scope' });
+  const sessionA = {};
+  const sessionB = {};
+  // 记录时 Session 只挂在 `exec.session` 上（Host 真实的上下文可能有三种挂法，
+  // `createSearchAnchorLog` 三处都要认）。
+  await kbSearch({ query: HIT }, { exec: { session: sessionA } });
+
+  const inB = await read({ documentId: 'doc-scope', mode: 'latest' }, { session: sessionB });
+  assert.equal('anchorSource' in inB, false, '会话 B 不能捡到会话 A 的检索词');
+  const inA = await read({ documentId: 'doc-scope', mode: 'latest' }, { session: sessionA });
+  assert.equal(inA.anchorSource, 'recent-search', '同一个会话（哪怕 Session 挂在别处）必须取得到');
+  assert.equal(inA.block, '会话 A 的表');
+});
+
+test('kb_read 自动锚定：没有命中的检索（NO_EVIDENCE）不记账', async () => {
+  const anchors = createSearchAnchorLog();
+  const { kbSearch } = createSearch({ recordSearch: anchors.record });
+  const session = {};
+  await assert.rejects(
+    kbSearch({ query: '量子隧穿' }, { session }),
+    rejection((error) => error.code === KB_NO_EVIDENCE),
+  );
+  assert.equal(anchors.recentQueryOf({ session }), undefined,
+    '一个什么都没找到的词不该被拿去锚定下一次读取');
+});
+
+test('锚点账本的两个注入点都只接受函数：写错的接线当场报错，而不是悄悄失效', () => {
+  assert.throws(
+    () => createKbSearch({
+      searchKnowledge: async () => ({}),
+      readIndex: async () => [],
+      authorizedGroupIds: () => [AUTHORIZED],
+      recordSearch: 'not-a-function',
+    }),
+    /recordSearch/u,
+  );
+  assert.throws(
+    () => createKbRead({
+      readKnowledge: async () => ({}),
+      decode: async () => ({}),
+      verdict: async () => ({ ok: true }),
+      recentQueryOf: 'not-a-function',
+    }),
+    /recentQueryOf/u,
+  );
 });
 
 /* -------------------------------------------------------------------------- */

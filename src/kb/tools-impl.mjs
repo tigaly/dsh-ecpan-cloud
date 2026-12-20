@@ -960,10 +960,12 @@ export const MODEL_VISIBLE_FIELDS = Object.freeze([
   // `offset` past the end). Leaving any of them off this list would hide exactly the
   // facts this contract exists to publish.
   'text', 'textLength', 'maxChars', 'offset', 'returnedChars', 'hasMore', 'nextOffset', 'notice',
-  // `kb_read({ query })` 的定位事实：命中在全文里的字符偏移（`anchoredAt`）与它所在的
-  // sheet 名（`block`）。不带这两个字段，模型就分不清"这是全文开头"和"这是我要的那张表"，
-  // 而 0.7.33 的真机失败正是它在同一段 12 950 字上反复重读。
-  'anchoredAt', 'block',
+  // `kb_read` 的定位事实：命中在全文里的字符偏移（`anchoredAt`）、命中所在的块名
+  // （`block`：sheet 名 / `Slide 2` / `Page 3 OCR`）与这个锚点的来源（`anchorSource`：
+  // `'explicit'` 是模型自己传的 `query`，`'recent-search'` 是工具从本会话最近一次
+  // `kb_search` 里取的）。不带这三个字段，模型就分不清"这是全文开头"和"这是我要的那张表"，
+  // 也分不清那块是它点名要的还是工具替它猜的——0.7.33 的真机失败正是它在同一段 12 950 字上反复重读。
+  'anchoredAt', 'block', 'anchorSource',
   // `kb_index`'s answer: the chunk it honoured, the per-root crawl receipts
   // (`documents`/`filesSeen`/`bytesRead`/`skipped`/`stopReason`) and whether another
   // call continues the same corpus. Every one of these numbers is the pipeline's.
@@ -1077,6 +1079,10 @@ export function toLosslessJson(value) {
  *   the **session scope** (`/kb spaces`) resolved against the Session behind this
  *   call: the root ids the user limited the knowledge base to, or `undefined` for
  *   "every authorized root". It is host-side input, never a tool argument.
+ * @param {(context: object, query: string) => void} [options.recordSearch]
+ *   the session's "last search word" sink (`createSearchAnchorLog().record`): it feeds
+ *   `kb_read`'s automatic anchor. Called only for a search that produced hits, and a
+ *   throwing sink is swallowed — bookkeeping must never cost a successful search.
  * @param {() => number} [options.now]
  * @returns {(args: object, context?: object) => Promise<object>}
  *   Accepts `{ query, rootIds?, limit?, maxDepth?, maxItemsPerRoot?, strictFreshness? }`
@@ -1086,7 +1092,7 @@ export function toLosslessJson(value) {
  *   is *not* a miss and must never read as "the corpus has no answer").
  */
 export function createKbSearch({
-  searchKnowledge, readIndex, authorizedGroupIds, rootsFor, now = Date.now,
+  searchKnowledge, readIndex, authorizedGroupIds, rootsFor, recordSearch, now = Date.now,
 } = {}) {
   assertFunction(searchKnowledge, 'searchKnowledge');
   assertFunction(readIndex, 'readIndex');
@@ -1094,6 +1100,9 @@ export function createKbSearch({
   assertFunction(now, 'now');
   if (rootsFor !== undefined && typeof rootsFor !== 'function') {
     throw new TypeError('createKbSearch rootsFor must be a function when given');
+  }
+  if (recordSearch !== undefined && typeof recordSearch !== 'function') {
+    throw new TypeError('createKbSearch recordSearch must be a function when given');
   }
 
   return async function kbSearch(args = {}, context = {}) {
@@ -1253,6 +1262,17 @@ export function createKbSearch({
 
     if (hits.length === 0) {
       throw noEvidence({ coverage, scannedCount: coverage.scannedCount ?? null });
+    }
+
+    // 记下这次的检索词，作为本会话下一次 `kb_read` 的自动锚点（见
+    // {@link createSearchAnchorLog}）。位置在 `NO_EVIDENCE` 之后是刻意的：一个什么都没
+    // 找到的词不该被用来锚定下一次读取。记账失败也绝不能拖垮一次成功的检索。
+    if (typeof recordSearch === 'function') {
+      try {
+        recordSearch(context, query);
+      } catch {
+        // 记账是加速器的输入，不是检索结果的一部分。
+      }
     }
 
     return deepFreeze({
@@ -1930,34 +1950,152 @@ function firstHitOf(text, needles) {
 }
 
 /**
- * 正文里的 sheet 分隔标记，解析成"块"的区间。
+ * 本会话最近一次 `kb_search` 的检索词——`kb_read` 自动锚点的唯一来源。
  *
- * 生产者在 `scripts/extract/sheet.py:71`：`_SHEET_HEADER = "\n=== Sheet: %s ===\n"`，
- * 每个 worksheet 一行标题、随后是 ` | ` 连接的表格行、行间 `\n`；名称经过 `_squash`
- * （折叠空白），所以标题永远只占一行。真数据（0.7.32/0.7.33 两轮实测的同一份
- * 110 255 字正文）长这样：
+ * 为什么要有它（0.7.34 两轮真机）：`kb_read` 的 `query` 参数是 0.7.33 加上的，可官方
+ * （39 s）与公司（234 s）两条会话里模型**一次也没传**（参数全是 `query=-`）——靠提示词
+ * 让模型传参不成立，只能由工具自己把锚点定好。所以 `kb_search` 成功时把查询记在本会话
+ * 名下（`record`），`kb_read` 没拿到显式 `query` 时取回来（`recentQueryOf`）当锚点。
  *
- * ```text
+ * 三条硬规矩：
  *
- * === Sheet: 数智化能力平台 ===
- * 业务拓扑 | 池-拓扑资源池 | 所属可用区名称 | ... | 内网IP
- * ...
+ * 1. **按会话隔离**：键是 Session 对象本身（`WeakMap`，不持有 Session、不泄漏），与
+ *    `./state.mjs` 的耐久性见证同一个做法。`run()` 构造的上下文里 `session` 是
+ *    `{ agent, session, exec, … }`，但 `session` 也可能只挂在 `agent.session` 或
+ *    `exec.session` 上，所以三处都记、三处都查（同一对象去重）。
+ * 2. **取不到就是没有**：会话里没检索过就返回 `undefined`，`kb_read` 因此走原来那套
+ *    `offset` 分段——**降级路径不得报错**，这是本次最容易被实现搞坏的契约。
+ * 3. **只记成功的检索**：`NO_EVIDENCE`（一个命中都没有）的查询不记——拿一个什么都没
+ *    找到的词去锚定下一次读取，只会让那一页退回窗口并多一条 `notice`。
  *
- * === Sheet: 风险防控智慧监督平台 ===
- * 部署服务 | 内网IP | 主机名称 | ...
- * 智慧风控流程引擎 | 10.153.244.141 | SZIDC-thinkrisk-001 | ...
- * ```
+ * 记的是**最近一次**（覆盖，不是队列）：同一 turn 内是它，跨 turn 也还是它——"同一 turn
+ * 内优先"因此天然成立，不需要额外发明一个 turn 概念。
  *
- * 按**行首**匹配而不是全文找 `=== Sheet:`：Excel 的 sheet 名允许含 `=`，
- * 名字里出现 `===` 时非贪婪的全文匹配会切错位置；行首 + 贪婪 `(.+)` 取到行内最后一个
- * ` ===`，对这种名字也正确。`\r?` 兼容 CRLF 正文。
+ * @returns {{record: (context: object, query: string) => void,
+ *   recentQueryOf: (context: object) => string|undefined}} 两个纯记账函数
+ */
+export function createSearchAnchorLog() {
+  const bySession = new WeakMap();
+  // 没有 Session 对象时（程序化调用）退化成一份共享记录：只影响锚点，不影响读取本身。
+  // 生产路径上 `run()` 保证 Session 存在（`resolveSession` 会先拒绝），所以这条是兜底。
+  const shared = { query: undefined };
+
+  function record(context, query) {
+    const text = typeof query === 'string' ? query.trim() : '';
+    if (text === '') return;
+    const entry = Object.freeze({ query: text });
+    const sessions = sessionObjectsOf(context);
+    if (sessions.length === 0) {
+      shared.query = text;
+      return;
+    }
+    for (const session of sessions) bySession.set(session, entry);
+  }
+
+  function recentQueryOf(context) {
+    const sessions = sessionObjectsOf(context);
+    if (sessions.length === 0) return shared.query;
+    for (const session of sessions) {
+      const entry = bySession.get(session);
+      if (entry !== undefined) return entry.query;
+    }
+    return undefined;
+  }
+
+  return Object.freeze({ record, recentQueryOf });
+}
+
+/** 上下文里所有可能是"这个会话"的对象，去重、保持优先顺序。 */
+function sessionObjectsOf(context) {
+  const sessions = [];
+  const push = (value) => {
+    if (!isObjectLike(value) || sessions.includes(value)) return;
+    sessions.push(value);
+  };
+  if (isObjectLike(context)) {
+    push(context.session);
+    push(context.agent?.session);
+    push(context.exec?.session);
+  }
+  return sessions;
+}
+
+/**
+ * 自动锚点：取本会话最近一次检索词，**任何异常都当作"没有锚点"**。
+ *
+ * 与显式 `query` 的区别只有一条，但它是契约：显式传一个单字词是具名拒绝
+ * （`query-anchor-too-short`），自动取到的单字词则**降级**成普通分段读——模型并没有要求
+ * 锚定，把一次本该成功的读取变成报错是最差的结果。宿主的 `recentQueryOf` 抛错同理。
+ *
+ * @returns {string|undefined} 可用的锚点词
+ */
+function autoAnchorOf(recentQueryOf, context) {
+  if (typeof recentQueryOf !== 'function') return undefined;
+  let recorded;
+  try {
+    recorded = recentQueryOf(context);
+  } catch {
+    return undefined;
+  }
+  if (typeof recorded !== 'string') return undefined;
+  let query;
+  try {
+    query = queryOf(recorded);
+  } catch {
+    return undefined;
+  }
+  if (anchorNeedlesOf(query).length === 0) return undefined;
+  return query;
+}
+
+/**
+ * 正文里的**块标记**（提取器写进正文的，不是这里编的），解析成"块"的区间。
+ *
+ * 三种标记，全部按**行首**匹配（`^` + `m`），因为它们都独占一行：
+ *
+ * - **xlsx** —— `scripts/extract/sheet.py:71`：
+ *   `_SHEET_HEADER = "\n=== Sheet: %s ===\n"`，每个 worksheet 一行标题、随后是
+ *   ` | ` 连接的表格行、行间 `\n`；名称经过 `_squash`（折叠空白），所以标题永远只占
+ *   一行。真数据（0.7.32/0.7.33 两轮实测的同一份 110 255 字正文）长这样：
+ *
+ *   ```text
+ *
+ *   === Sheet: 数智化能力平台 ===
+ *   业务拓扑 | 池-拓扑资源池 | 所属可用区名称 | ... | 内网IP
+ *   ...
+ *
+ *   === Sheet: 风险防控智慧监督平台 ===
+ *   部署服务 | 内网IP | 主机名称 | ...
+ *   智慧风控流程引擎 | 10.153.244.141 | SZIDC-thinkrisk-001 | ...
+ *   ```
+ *
+ * - **pptx** —— `scripts/extract/ooxml.py` `_iter_pptx_lines`：每一页先写一个空行，再写
+ *   `--- Slide N ---`，所以"第 N 页"就是从这行到下一个标记行。
+ * - **扫描件 PDF 的 OCR** —— `scripts/extract/image.py` `_ocr_sources`：把每一页的 OCR
+ *   结果拼成 `--- Page N OCR ---` + 该页正文（N 是 PDF 的真实页号，只有含位图的页才有
+ *   标记）。
+ *
+ * docx / 图片的正文**没有**标记，它们继续走命中窗口那条路（见 `anchoredReadOf`）。
+ *
+ * 按**行首**匹配而不是全文找 `=== Sheet:`：Excel 的 sheet 名允许含 `=`，名字里出现
+ * `===` 时非贪婪的全文匹配会切错位置；行首 + 贪婪 `(.+)` 取到行内最后一个 ` ===`
+ * 对这种名字也正确。`\r?` 兼容 CRLF 正文。
+ *
+ * 故意**不**认 `--- Page N ---`：那确实也是 `scripts/extract/pdf.py:78`
+ * （`PAGE_SEPARATOR`）产出的标记，但它只插在页与页**之间**、第 1 页前没有，按块切会让
+ * "命中在第 1 页"退回窗口、"第 2 页起"才是整页；而跨页表格的答案本来就要前后两页，
+ * 命中窗口（前后各 3 000 字）对原生文本 PDF 反而更合适。这是显式的非目标，不是遗漏。
  *
  * @param {string} text 正文
- * @returns {readonly {start: number, end: number, name: string}[]} 按出现顺序的块区间
- *   （`start` 是标题行首，`end` 是下一个标题行首或文本末尾）
+ * @returns {readonly {start: number, end: number, kind: string, name: string}[]}
+ *   按出现顺序的块区间：`start` 是标记行首，`end` 是下一个标记行首或文本末尾，
+ *   `kind` 是 `'sheet' | 'slide' | 'page-ocr'`（只用于说明文字），`name` 就是 `block` 的值
  */
-function sheetBlocksOf(text) {
-  const marker = /^=== Sheet: (.+) ===\r?$/gmu;
+function blocksOf(text) {
+  // 三种标记各占一整行：`=== Sheet: 名称 ===` / `--- Slide N ---` / `--- Page N OCR ---`。
+  // 每次调用新建：`/g` 正则带 `lastIndex` 状态，模块级共享会让两次读取互相影响。
+  // （分支之间的 `|` 是正则的选择符；每个分支都以 `---` 或 `===` 结尾，注意别漏掉前导空格。）
+  const marker = /^(?:=== Sheet: (.+) ===|--- Slide (\d+) ---|--- Page (\d+) OCR ---)\r?$/gmu;
   const blocks = [];
   let previous;
   for (;;) {
@@ -1967,13 +2105,26 @@ function sheetBlocksOf(text) {
       previous.end = match.index;
       blocks.push(previous);
     }
-    previous = { start: match.index, end: text.length, name: match[1].trim() };
+    previous = { start: match.index, end: text.length, ...blockNameOf(match) };
   }
   if (previous !== undefined) blocks.push(previous);
   return blocks;
 }
 
-/** 命中落在哪个 sheet 块里；落在第一个标记之前（前言）就是 `undefined`。 */
+/**
+ * 一个标记匹配 → `{kind, name}`。
+ *
+ * `name` 是给模型看的块名，形状就是提取器里那个名字：sheet 名原样、`Slide 2`、
+ * `Page 3 OCR`。`kind` 只用来把 `notice` 写得像人话（见 {@link blockWhereOf}）。
+ */
+function blockNameOf(match) {
+  const [, sheetName, slide, ocrPage] = match;
+  if (sheetName !== undefined) return { kind: 'sheet', name: sheetName.trim() };
+  if (slide !== undefined) return { kind: 'slide', name: `Slide ${slide}` };
+  return { kind: 'page-ocr', name: `Page ${ocrPage} OCR` };
+}
+
+/** 命中落在哪个块里；落在第一个标记之前（前言）就是 `undefined`。 */
 function blockOf(blocks, at) {
   for (const block of blocks) {
     if (block.start <= at && at < block.end) return block;
@@ -1981,8 +2132,17 @@ function blockOf(blocks, at) {
   return undefined;
 }
 
+/** 一句话说清"这是哪一块"，只出现在 `notice` 里（模型读得懂的人话，不是契约）。 */
+function blockWhereOf(block) {
+  if (block === undefined) return '命中窗口';
+  if (block.kind === 'sheet') return `sheet「${block.name}」`;
+  if (block.kind === 'slide') return `幻灯片「${block.name}」`;
+  return `OCR 页「${block.name}」`;
+}
+
 /**
- * `kb_read({ query })` 的正文：定位命中，然后返回**包含它的结构块**。
+ * `kb_read` 的锚定正文：定位命中，然后返回**包含它的结构块**。锚点词来自显式 `query`，
+ * 或者（模型不传时）本会话最近一次 `kb_search` 的检索词——{@link createSearchAnchorLog}。
  *
  * 为什么要有它（两轮真机实测，0.7.32/0.7.33）：让模型自己跟 `nextOffset` 翻页这条路
  * 不成立——同一份 110k 字的 xlsx，官网跑 18 步、公司跑 9 步，其中 6~7 次 `kb_read`
@@ -1992,16 +2152,17 @@ function blockOf(blocks, at) {
  *
  * 三种路径：
  *
- * 1. **命中在 sheet 块内**（正文来自 `scripts/extract/sheet.py`）→ 返回整张 sheet
- *    （含它自己的 `=== Sheet: 名称 ===` 标题行，不含任何别的 sheet）。块内还有没给完的
- *    正文（超过字符上限或转义安全线）时 `hasMore:true` 且 `nextOffset` 是**块内**偏移，
- *    继续读时把同一个 `query` 和这个偏移一起传回来。
- * 2. **正文没有 sheet 标记**（docx/pdf/纯文本）→ 返回命中**前后各**
+ * 1. **命中在块标记之内**（xlsx 的 `=== Sheet: 名称 ===`、pptx 的 `--- Slide N ---`、
+ *    扫描件 PDF 的 `--- Page N OCR ---`，见 {@link blocksOf}）→ 返回**那一整块**
+ *    （含它自己的标记行，不含任何别的块）。块内还有没给完的正文（超过字符上限或转义
+ *    安全线）时 `hasMore:true` 且 `nextOffset` 是**块内**偏移，继续读时把同一个 `query`
+ *    和这个偏移一起传回来。
+ * 2. **正文没有块标记**（docx/图片/纯文本）→ 返回命中**前后各**
  *    {@link KB_READ_ANCHOR_LEAD_CHARS} 字的窗口，两端被截断处加 `…`。
  * 3. **本次可读正文里定位不到该词**（读者的取回窗口只有前 12 万字，或词写错了）→
  *    退回普通分段读，并用 `notice` 说明"query 未命中"，绝不假装锚定成功。
  *
- * `offset` 在这里的语义是**锚定块内偏移**（不是全文偏移）：sheet 块从它的标题行算起，
+ * `offset` 在这里的语义是**锚定块内偏移**（不是全文偏移）：块从它的标记行算起，
  * 窗口从窗口起点算起。`anchoredAt` 才是这个词在**全文**里的字符偏移，两者都如实报告。
  *
  * 越界的 `offset` 不是错误（既有契约）：返回空正文、`hasMore:false`、正确的
@@ -2029,13 +2190,13 @@ function anchoredReadOf({
     return { ...page, notice: page.notice === undefined ? notice : `${notice} ${page.notice}` };
   }
 
-  const block = blockOf(sheetBlocksOf(text), hit.at);
+  const block = blockOf(blocksOf(text), hit.at);
   const lead = Math.min(KB_READ_ANCHOR_LEAD_CHARS, Math.max(0, Math.floor(maxChars / 2)));
   const regionStart = block === undefined ? Math.max(0, hit.at - lead) : block.start;
   const regionEnd = block === undefined ? Math.min(text.length, hit.at + lead) : block.end;
   const region = text.slice(regionStart, regionEnd);
   const anchored = { anchoredAt: hit.at, ...(block === undefined ? {} : { block: block.name }) };
-  const where = block === undefined ? '命中窗口' : `sheet「${block.name}」`;
+  const where = blockWhereOf(block);
 
   if (offset >= region.length) {
     return {
@@ -2049,7 +2210,7 @@ function anchoredReadOf({
 
   const requested = region.slice(offset, offset + maxChars);
   if (block !== undefined) {
-    // sheet 块返回原文本身：不加省略号，模型拿到的就是可以直接引用的那张表。
+    // 整块返回原文本身：不加省略号，模型拿到的就是可以直接引用的那张表 / 那一页。
     const page = escapedPrefixOf(requested, KB_READ_SPILL_SAFE_CHARS);
     const consumed = offset + page.length;
     const hasMore = consumed < region.length;
@@ -2102,13 +2263,15 @@ function anchoredReadOf({
  * question left — "is there more?" — instead of the misleading "is the document longer
  * than one page?" (always true, even on the last page).
  *
- * 带 `query` 的那条路（{@link anchoredReadOf}）里，同一组字段回答的是**锚定块**的问题：
- * `offset` / `nextOffset` 是块内偏移，`hasMore` 是"这一块还没给完"（整张 sheet 给全时它
- * 必须是 false，这是模型停下来的信号），另加 `anchoredAt`（命中在全文中的偏移）与
- * `block`（命中的 sheet 名）。`textLength` 仍然是**全文**长度，不受块大小影响。
+ * 带锚点的那条路（{@link anchoredReadOf}）里，同一组字段回答的是**锚定块**的问题：
+ * `offset` / `nextOffset` 是块内偏移，`hasMore` 是"这一块还没给完"（整块给全时它必须
+ * 是 false，这是模型停下来的信号），另加 `anchoredAt`（命中在全文中的偏移）、
+ * `block`（命中的块名：sheet 名 / `Slide 2` / `Page 3 OCR`）与 `anchorSource`
+ * （这个锚点是谁给的：`'explicit'` 是模型自己传的 `query`，`'recent-search'` 是工具从本
+ * 会话最近一次 `kb_search` 里取的）。`textLength` 仍然是**全文**长度，不受块大小影响。
  */
 function finishRead({
-  body, maxChars, offset, now, citationId, documentId, payloadRevision, query,
+  body, maxChars, offset, now, citationId, documentId, payloadRevision, query, anchorSource,
 }) {
   const text = typeof body.text === 'string' ? body.text : '';
   if (text.length === 0) throw new KbToolImplError(KB_READ_EMPTY, 'body-without-text');
@@ -2148,10 +2311,13 @@ function finishRead({
   if (page.nextOffset !== undefined) result.nextOffset = page.nextOffset;
   if (page.notice !== undefined) result.notice = page.notice;
   // 定位过就必须说出定位在哪：`anchoredAt` 是命中在**全文**里的字符偏移，`block` 是
-  // 命中所在 sheet 的名称（只在命中真的落在某张 sheet 里时才有）。没有这两个字段，
+  // 命中所在那一块的名称（只在命中真的落在带标记的块里时才有）。没有这两个字段，
   // 模型无法判断拿到的是"全文开头"还是"我要的那块"，而这正是两轮真机里它反复重读的原因。
   if (page.anchoredAt !== undefined) result.anchoredAt = page.anchoredAt;
   if (page.block !== undefined) result.block = page.block;
+  // 锚点是谁给的同样要说：`'recent-search'` 时模型并没有传 `query`，它必须知道这块是
+  // "工具按我上一句检索词猜的"，而不是"我点名要的"。定位没命中时也照报——notice 会说没找到。
+  if (anchorSource !== undefined) result.anchorSource = anchorSource;
   const title = textOf(body.title, TITLE_MAX_CHARS);
   if (title !== undefined) result.title = title;
   const path = textOf(body.path, PATH_MAX_CHARS);
@@ -2191,6 +2357,11 @@ function finishRead({
  * is read, only *which part of it* comes back (see `anchoredReadOf`). It is therefore
  * validated here, before either path, so a malformed anchor never costs a fetch.
  *
+ * 没有显式 `query` 时**自动定锚点**（0.7.34 的真机结论：模型不会传这个参数，所以工具
+ * 自己取本会话最近一次 `kb_search` 的检索词，`recentQueryOf`）。三条边界：
+ * 显式值永远优先；取不到（会话里没检索过、或取到的是单字词）就当没有锚点、走原来那套
+ * `offset` 分段；`anchorSource` 如实说出这块是 `'explicit'` 还是 `'recent-search'` 给的。
+ *
  * @param {object} options
  * @param {(input: {citationId: string, payload: object, documentId: string, revision: object}) => Promise<object>} options.readKnowledge
  *   the body fetch; resolves to `{ text, title, path, revision, url }`.
@@ -2211,13 +2382,16 @@ function finishRead({
  *   anchor may sit anywhere in the document. The body it resolves must still be a prefix
  *   of the document starting at character 0, with `totalChars` when the reader knows the
  *   real length — this layer slices the page and reports the paging facts.
+ * @param {(context: object) => string|undefined} [options.recentQueryOf]
+ *   本会话最近一次成功 `kb_search` 的检索词（`createSearchAnchorLog().recentQueryOf`）。
+ *   省略时 `kb_read` 只有在模型显式传 `query` 时才锚定。
  * @param {() => number} [options.now]
  * @param {string} [options.secret] the citation secret, forwarded to `decode` when
  *   `decode` is the raw `decodeCitation`; omit when `decode` is already bound.
- * @returns {(args: object) => Promise<object>}
+ * @returns {(args: object, context?: object) => Promise<object>}
  */
 export function createKbRead({
-  readKnowledge, decode, verdict, readLatest, now = Date.now, secret,
+  readKnowledge, decode, verdict, readLatest, recentQueryOf, now = Date.now, secret,
 } = {}) {
   assertFunction(readKnowledge, 'readKnowledge');
   assertFunction(decode, 'decode');
@@ -2226,18 +2400,30 @@ export function createKbRead({
   if (readLatest !== undefined && typeof readLatest !== 'function') {
     throw new TypeError('kb tool impl requires readLatest to be a function when given');
   }
+  if (recentQueryOf !== undefined && typeof recentQueryOf !== 'function') {
+    throw new TypeError('kb tool impl requires recentQueryOf to be a function when given');
+  }
   if (secret !== undefined && typeof secret !== 'string') {
     throw new TypeError('kb tool impl requires secret to be a string when given');
   }
 
-  return async function kbRead(args = {}) {
+  return async function kbRead(args = {}, context = {}) {
     if (!isObjectLike(args)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'arguments-not-an-object');
     const maxChars = maxCharsOf(args.maxChars);
     const offset = offsetOf(args.offset);
     // `query` 是可选的第三种输入：给了它，本页不再"从 offset 开始的那一段"，而是
     // "命中所在的那一块"（见 `anchoredReadOf`）。空串/非字符串/控制字符是具名拒绝，
     // 与 `kb_search` 的 query 用同一套校验，免得两个工具的"合法查询"定义分家。
-    const query = args.query === undefined || args.query === null ? undefined : queryOf(args.query);
+    const explicitQuery = args.query === undefined || args.query === null
+      ? undefined
+      : queryOf(args.query);
+    // 没显式给就自动取：模型实测从不传 `query`（0.7.34 两条真机会话，参数全是 `query=-`），
+    // 与其继续在提示词里求它，不如由工具定锚点。取不到就是 `undefined`，一切照旧。
+    const autoQuery = explicitQuery === undefined ? autoAnchorOf(recentQueryOf, context) : undefined;
+    const query = explicitQuery ?? autoQuery;
+    const anchorSource = explicitQuery !== undefined
+      ? 'explicit'
+      : (autoQuery === undefined ? undefined : 'recent-search');
     // 带 `query` 时的默认页长是**安全上限**而不是 6 000：锚定的目的是一次就给全，
     // 一张 8 000 字的 sheet 若按默认 6 000 切掉尾巴，`hasMore:true` 就把模型送回了
     // 它接不住的翻页循环。调用方显式给了 `maxChars` 就仍按显式值（上限照样压得住）。
@@ -2279,7 +2465,7 @@ export function createKbRead({
       });
       if (!isObjectLike(body)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'read-latest-return');
       return deepFreeze(finishRead({
-        body, maxChars: pageMaxChars, offset, now, documentId, query,
+        body, maxChars: pageMaxChars, offset, now, documentId, query, anchorSource,
       }));
     }
 
@@ -2333,6 +2519,7 @@ export function createKbRead({
       documentId: payload.documentId,
       payloadRevision: payload.revision,
       query,
+      anchorSource,
     }));
   };
 }

@@ -326,12 +326,20 @@ kb_search({ query, rootIds?, limit=6, maxDepth?, maxItemsPerRoot? })
 kb_read({ citationId, maxChars?, offset?, query? })
 ```
 
-`kb_read` 的 `query`（0.7.33 之后新增）是"一次拿到答案所在的那一块"：给了它就在全文里定位这个词，
-正文按 `scripts/extract/sheet.py` 产出的 `=== Sheet: <名称> ===` 分块时返回**命中所在的那张 sheet 全文**，
-没有 sheet 标记时返回命中前后各 3 000 字的窗口（两端 `…`）；结果如实报告 `anchoredAt`（命中在全文中的字符偏移）
-与 `block`（sheet 名）。**整块给全时 `hasMore:false`**——这是模型停下来的唯一信号，因为两轮真机实测
-（0.7.32/0.7.33）证明让模型自己跟 `nextOffset` 翻页不成立：官网 7 次、公司 8 次 `kb_read` 全部 `offset:0`，
-其中 6~7 次拿到同一段。带 `query` 时 `offset` 与 `nextOffset` 都是**块内**偏移；不给 `query` 时行为与 0.7.33 完全一致。
+`kb_read` 的定位锚点（0.7.33 起有显式 `query`，0.7.34 起默认自动取）是"一次拿到答案所在的那一块"：
+在全文里定位锚点词，命中落在带标记的块里就返回**那一整块**——
+xlsx（`scripts/extract/sheet.py:71`）按 `=== Sheet: <名称> ===` 给整张 sheet、
+pptx（`scripts/extract/ooxml.py` `_iter_pptx_lines`）按 `--- Slide N ---` 给整页、
+扫描件 PDF 的 OCR（`scripts/extract/image.py` `_ocr_sources`）按 `--- Page N OCR ---` 给整页；
+docx / 图片 / 纯文本没有标记，给命中前后各 3 000 字的窗口（两端 `…`）。结果如实报告 `anchoredAt`
+（命中在全文中的字符偏移）、`block`（块名：sheet 名 / `Slide 2` / `Page 3 OCR`）与 `anchorSource`
+（`'explicit'` = 模型显式传的 `query`，`'recent-search'` = 工具取的本会话最近一次 `kb_search` 的检索词）。
+**整块给全时 `hasMore:false`**——这是模型停下来的唯一信号，因为两轮真机实测（0.7.32/0.7.33）证明让模型
+自己跟 `nextOffset` 翻页不成立：官网 7 次、公司 8 次 `kb_read` 全部 `offset:0`，其中 6~7 次拿到同一段。
+0.7.34 的两轮真机（官方 39 s / 公司 234 s）又证明**要求模型传 `query` 同样不成立**（参数全是 `query=-`），
+所以锚点默认自动取：`kb_search` 成功时把检索词记在本会话名下（`createSearchAnchorLog`，WeakMap 键是
+Session 对象），`kb_read` 没拿到显式 `query` 时取回来用；取不到（没检索过的会话、或单字词）就走原来的
+`offset` 分段，**不报错**。带锚点时 `offset` 与 `nextOffset` 都是**块内**偏移；一个锚点都没有时行为与 0.7.33 完全一致。
 
 **registry 四源同步（v1.3 修正评审 #30-B3：`command/done` 没有 `name` 字段）**
 
@@ -451,7 +459,7 @@ key = (providerId, cloudSubject, accountEpoch, rootId, kind, spaceId, resourceId
 **解析硬预算**（沿用 v1.1，全部必做）
 - OOXML：条目 ≤ 2000、总解压 ≤ 200MiB、单条 ≤ 50MiB、压缩比 > 100:1 → `TOO_LARGE`
 - PDF：页数 ≤ 500、解析 ≤ 20s；无文本层 → `NO_TEXT_LAYER`
-- 输出：摘录 ≤ 4KB；`kb_read` 单次正文 ≤ `maxChars`（默认 6 000，**字符安全上限 13 000**，调大只会被压到上限），**且 JSON 转义后 ≤ 13 000**（引号/反斜杠/换行密集的正文会更短，以 `returnedChars` 为准——落盘判定看的是转义后的长度，13 000 字全引号的正文渲染后是 26 204 字符）。超过任一上限的单次结果会被框架落盘成临时文件、模型只能看到首尾；内部取回上限仍是 120 000。长文档用 `offset` 分段读，结果里的 `offset` / `returnedChars` / `textLength` / `hasMore` / `nextOffset` 说明这一页在哪、下一页从哪读；`offset` 越界不报错，返回空正文 + `hasMore:false` + `notice`。带 `query` 时这两个上限对**锚定块**同样生效（整张 sheet 超线就 `truncated:true` + `hasMore:true`，并给出块内 `nextOffset`），默认页长取安全上限 13 000 而不是 6 000——锚定的目的是一次给全，切掉尾巴反而把模型送回它接不住的翻页循环。
+- 输出：摘录 ≤ 4KB；`kb_read` 单次正文 ≤ `maxChars`（默认 6 000，**字符安全上限 13 000**，调大只会被压到上限），**且 JSON 转义后 ≤ 13 000**（引号/反斜杠/换行密集的正文会更短，以 `returnedChars` 为准——落盘判定看的是转义后的长度，13 000 字全引号的正文渲染后是 26 204 字符）。超过任一上限的单次结果会被框架落盘成临时文件、模型只能看到首尾；内部取回上限仍是 120 000。长文档用 `offset` 分段读，结果里的 `offset` / `returnedChars` / `textLength` / `hasMore` / `nextOffset` 说明这一页在哪、下一页从哪读；`offset` 越界不报错，返回空正文 + `hasMore:false` + `notice`。带锚点（显式 `query` 或自动取的最近检索词）时这两个上限对**锚定块**同样生效（整块超线就 `truncated:true` + `hasMore:true`，并给出块内 `nextOffset`），默认页长取安全上限 13 000 而不是 6 000——锚定的目的是一次给全，切掉尾巴反而把模型送回它接不住的翻页循环。
 - 安全：禁宏、禁活动内容、纯文本化后再入库；临时件 `N:\`；全链路 `signal` 可取消
 - 性能门：不承诺固定秒数，用选定语料（≥200 文档）实测 p50/p95
 

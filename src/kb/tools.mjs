@@ -212,12 +212,19 @@ const KB_READ_PARAMETERS = deepFreeze({
       // 这个参数就是"快"的来源：0.7.32/0.7.33 两轮真机都证明模型接不住 offset 翻页
       // （6~7 次 kb_read 全是 offset:0，反复拿同一段 12 950 字）。所以定位交给工具，
       // 模型只需要把"它检索时用的词"带进来。
+      //
+      // 0.7.34 又证了一次：即使提示词要求传，模型也**一次都没传**（官方 39 s / 公司 234 s
+      // 两条会话，参数全是 `query=-`）。所以不传时工具自己取本会话最近一次 kb_search 的
+      // 检索词当锚点，这个参数降级为"有多个检索词时点名用哪一个"。
       type: 'string',
       description: '可选：你检索这个文档用的词（例如"风险防控智慧监督平台"）。'
-        + '给了它就一次返回**命中所在的那一块**，而不是从正文开头的一段：'
-        + 'xlsx 正文按 `=== Sheet: 名称 ===` 分块，命中在某张 sheet 里就返回该表全文，'
-        + `没有 sheet 标记的文档返回命中前后各 ${KB_READ_ANCHOR_LEAD_CHARS} 字的窗口（两端用 … 标明截断）。`
-        + '结果里的 anchoredAt 是命中在全文中的字符偏移，block 是命中所在的 sheet 名。'
+        + '**通常不用传**：不给时工具自动用本会话最近一次 kb_search 的检索词定位'
+        + '（结果里 anchorSource 为 "recent-search"）；显式给了就以你给的词为准（anchorSource 为 "explicit"）。'
+        + '有锚点就一次返回**命中所在的那一块**，而不是从正文开头的一段：'
+        + 'xlsx 正文按 `=== Sheet: 名称 ===` 分块，命中在某张 sheet 里就返回该表全文；'
+        + 'pptx 按 `--- Slide N ---` 分页、扫描件 PDF 按 `--- Page N OCR ---` 分页，命中在哪一页就给哪一整页；'
+        + `这些标记都没有的文档返回命中前后各 ${KB_READ_ANCHOR_LEAD_CHARS} 字的窗口（两端用 … 标明截断）。`
+        + '结果里的 anchoredAt 是命中在全文中的字符偏移，block 是命中所在的块名（sheet 名 / Slide 2 / Page 3 OCR）。'
         + '整块已经给全时 hasMore 为 false，**不要再读**；只有 hasMore 为 true 时才用 offset 继续，'
         + '此时 offset 与 nextOffset 都是块内偏移（把同一个 query 一起传回来）。'
         + 'query 至少 2 个字符；整句问题先拆成词（单字词不作锚点）。定位不到时照常分段读，并在 notice 里说明。',
@@ -467,9 +474,12 @@ export function createKbToolDefinitions({
       description: '用 kb_search 命中里的 documentId + mode:"latest" 取回该文档的最新正文；'
         + '若宿主提供了引用句柄，也可用 citationId 精确取回那一版（模型通常拿不到它）。'
         + '调用前会重新校验授权、祖先链与 revision。'
-        + '读长文档时把**你检索用的词**放在 query 里：工具会直接返回命中所在的那一块'
-        + '（xlsx 按 `=== Sheet: 名称 ===` 分块，命中在哪张 sheet 就给整张表；否则给命中前后各 '
-        + `${KB_READ_ANCHOR_LEAD_CHARS} 字的窗口），整块给全时 hasMore 为 false，不必再翻页。`
+        + '读长文档**不用你传 query**：工具会自动用本会话最近一次 kb_search 的检索词定位，'
+        + '直接返回命中所在的那一块'
+        + '（xlsx 按 `=== Sheet: 名称 ===` 给整张表、pptx 按 `--- Slide N ---` 给整页、'
+        + '扫描件 PDF 按 `--- Page N OCR ---` 给整页；这些标记都没有的文档给命中前后各 '
+        + `${KB_READ_ANCHOR_LEAD_CHARS} 字的窗口），整块给全时 hasMore 为 false，不必再翻页；`
+        + '结果里的 anchorSource 说明这块锚点是自动取的（"recent-search"）还是你显式传的（"explicit"）。'
         + `单次只返回一段正文（≤ ${KB_READ_SAFE_MAX_CHARS} 字，整段结果不进落盘）：`
         + '更长文档用 offset 接着读，结果里的 offset / returnedChars / hasMore / nextOffset 说明这一段在哪、下一段从哪开始。',
       parameters: KB_READ_PARAMETERS,

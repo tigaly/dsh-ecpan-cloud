@@ -59,7 +59,7 @@
  * *named* refusal for that one file, which the ingest records in `failures` and
  * carries on from.
  *
- * ## Excerpts, and why they need their own little store
+ * ## Excerpts, snippets, and why the excerpt needs its own little store
  * `index-store.mjs` stores tokenized chunks (space-separated CJK bigrams) and its
  * `search()` returns no body text at all — by design, the body is searched, never
  * re-published. A result without an excerpt still cites a document nothing can
@@ -68,11 +68,18 @@
  * line) in a subtitle file beside the index, keyed by `documentId`. On search the
  * best 200-character window around the query is cut from it — and **only** from it:
  * a term that sits deeper than the preview in a long document yields the head of the
- * preview, which is still a true snapshot of a document that matched (widening the
- * preview to find it would mean re-reading a document on every query, which is the
- * cost this whole subsystem exists to avoid). The preview is a *decoration*: a store
- * that cannot be read narrows nothing, it only leaves `excerpt` out, and a write
- * failure there never fails an index write.
+ * preview, which is still a true snapshot of a document that matched. The preview is
+ * a *decoration*: a store that cannot be read narrows nothing, it only leaves
+ * `excerpt` out, and a write failure there never fails an index write.
+ *
+ * A 200-character head window is enough for a card and **not** enough for a model:
+ * the field case (`资产盘点-现网.xlsx`, 110 255 characters, answer in the second
+ * sheet) put every hit's answer past the preview, and the model had to `kb_read` the
+ * whole workbook. So a hit also gets a `snippet` (see {@link snippetFor}): the raw
+ * `bodies.text` around the query, up to {@link KB_SNIPPET_MAX_CHARS}. That read is
+ * bounded (only the returned hits, at most `snippetScanChars` each) and it is a read
+ * of text already on disk — never a re-crawl, so the subsystem's "a search fires no
+ * provider requests" rule still holds.
  *
  * Deliberately separate from `index-store.mjs`: that file owns the searchable
  * corpus and its schema, and a preview column would have made every future index
@@ -88,6 +95,7 @@ import { resolveCreatorUsn } from '../cloud/group-disk-lister.mjs';
 import { KB_EXTRACT_LIMITS, extractText, toByteView } from './extract.mjs';
 import { KB_INGEST_LIMITS, ingestKnowledgeRoot } from './ingest.mjs';
 import { kbIndexPath, openKbIndex, spaceKeyOf } from './index-store.mjs';
+import { KB_SNIPPET_MAX_CHARS, needlesOf, snippetWindowOf } from './snippet.mjs';
 
 /** The failure vocabulary of this module. */
 export const KB_INDEX_SERVICE_ERROR_CODES = Object.freeze([
@@ -115,6 +123,9 @@ const ERROR_MESSAGES = Object.freeze({
 export const KB_INDEX_SERVICE_LIMITS = Object.freeze({
   excerptChars: 200,
   excerptSourceChars: 2_048,
+  // 定位 snippet 时最多扫多少存储正文：110k 字的 xlsx 远在界内；更大的文档先读前
+  // 400k，超出部分定位不到就如实返回 `undefined`，由调用方回退到正文头部预览。
+  snippetScanChars: 400_000,
 });
 
 /**
@@ -431,18 +442,6 @@ function excerptSourceOf(text) {
   return flattened.length > max ? flattened.slice(0, max) : flattened;
 }
 
-/** The query, and its words, as lower-case needles for the excerpt window. */
-function needlesOf(query) {
-  if (typeof query !== 'string') return Object.freeze([]);
-  const needles = [];
-  const whole = query.trim().toLowerCase();
-  if (whole !== '') needles.push(whole);
-  for (const word of whole.split(/\s+/u)) {
-    if (word.length >= 2 && !needles.includes(word)) needles.push(word);
-  }
-  return needles.slice(0, 8);
-}
-
 /**
  * Cut the window of `excerptChars` around the first needle found.
  *
@@ -719,6 +718,33 @@ export async function openKnowledgeIndexForRoot({
   }
 
   /**
+   * The query-located window of one document's stored body, or `undefined`.
+   *
+   * Read from `bodies` (the raw text), never from `chunks`: chunks hold the
+   * bigram token soup (`数智 智化 化能 …`) that FTS5 matches, which would be
+   * unreadable to a model and would look like corrupted text. A document whose row
+   * predates the `bodies` table answers `degraded: true`; it gets no snippet rather
+   * than a token soup presented as prose.
+   *
+   * The whole read is best-effort: a store failure must not fail the search (the
+   * hit is still a hit), and a body larger than the scan bound simply does not
+   * locate — the caller falls back to the head preview it already had.
+   *
+   * `truncated` is the window's own fact, not the document's: `true` means text was
+   * cut off on at least one side. The caller republishes it so a model can tell "this
+   * is the whole relevant passage" from "the table continues".
+   */
+  function snippetFor(active, documentId, query) {
+    try {
+      const body = active.bodyFor(String(documentId), KB_INDEX_SERVICE_LIMITS.snippetScanChars);
+      if (body === undefined || body === null || body.degraded === true) return undefined;
+      return snippetWindowOf(body.text, query, { maxChars: KB_SNIPPET_MAX_CHARS });
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * The directory→file map learned from the walk's own requests.
    *
    * `ingest.mjs` calls `readFile(item)` with the lister's entry, which carries no
@@ -885,6 +911,18 @@ export async function openKnowledgeIndexForRoot({
    * when the space has never been indexed — never `[]`, which would claim "the
    * corpus says no".
    *
+   * A hit additionally carries `snippet` when the query can be **located in the
+   * stored body** (`./snippet.mjs`): the raw text around the anchor, up to
+   * {@link KB_SNIPPET_MAX_CHARS}, plus `snippetTruncated` when the window was cut.
+   * This is what makes a deep hit answerable without `kb_read` on the whole
+   * document — `excerpt` is a 200-character card preview cut from the document
+   * *head*, and the field case (`资产盘点-现网.xlsx`, 110 255 characters, answer in
+   * the second sheet at ~102 000) shows a head preview cannot carry it. The two
+   * fields are deliberately independent: `excerpt` stays card-sized and
+   * head-anchored, `snippet` is locator-sized and match-anchored, and a hit whose
+   * text is only token soup (`degraded`) gets no `snippet` at all rather than
+   * unreadable tokens.
+   *
    * @param {{query: string, limit?: number, rootIds?: string[], mode?: 'all'|'any'}} input
    */
   async function search({ query, limit, rootIds, mode } = {}) {
@@ -917,6 +955,11 @@ export async function openKnowledgeIndexForRoot({
       if (typeof row.dirId === 'string' && row.dirId !== '') hit.dirId = row.dirId;
       const excerpt = excerptFor(row.documentId, query);
       if (excerpt !== undefined) hit.excerpt = excerpt;
+      const snippet = snippetFor(active, row.documentId, query);
+      if (snippet !== undefined) {
+        hit.snippet = snippet.text;
+        if (snippet.truncated) hit.snippetTruncated = true;
+      }
       hits.push(hit);
     }
     return hits;

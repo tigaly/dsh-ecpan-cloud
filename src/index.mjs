@@ -1189,7 +1189,14 @@ export function installKbTools({
             if (address !== null) remember(address);
             // A short body preview rides along with the hit: most questions are answered
             // from a few hundred characters, and every omitted `kb_read` is a whole model
-            // step (~20 s each in the field) that no longer has to happen.
+            // step (~20 s each in the field) that no longer has to happen. A hit that
+            // already carries a **query-located** snippet (`index-service.mjs`) keeps it:
+            // the head preview is the fallback for a body the locator could not resolve,
+            // not a replacement for a window that actually contains the match.
+            if (typeof hit.snippet === 'string' && hit.snippet !== '') {
+              hits.push(hit);
+              continue;
+            }
             const preview = typeof opened.bodyFor === 'function'
               ? (() => { try { return opened.bodyFor(hit.documentId, KB_SEARCH_PREVIEW_CHARS); } catch { return undefined; } })()
               : undefined;

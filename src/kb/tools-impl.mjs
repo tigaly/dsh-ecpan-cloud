@@ -536,10 +536,10 @@ function liveOf(value) {
  *
  * Deliberately an **allowlist**: `{ documentId, citationId, rootId, kind, groupId,
  * dirId, diskType, title, path, resource, fileSize, fileMd5, version, modifiedAt,
- * evidenceState, bodyIndexed, excerpt, score, source }` and nothing else. DESIGN
- * §10 item 2 keeps `rootUsn`/`creatorUsn`, `groupToken`, signed addresses and local
- * absolute paths out of a result; a spread of the provider object would put each of
- * them one field away from the prompt.
+ * evidenceState, bodyIndexed, excerpt, snippet, score, source }` and nothing else.
+ * DESIGN §10 item 2 keeps `rootUsn`/`creatorUsn`, `groupToken`, signed addresses and
+ * local absolute paths out of a result; a spread of the provider object would put
+ * each of them one field away from the prompt.
  *
  * @returns {object|null} `null` when the hit has no stable identity — an uncitable
  *   hit cannot be handed to a model, because `kb_read` would have nothing to take.
@@ -589,8 +589,30 @@ function normalizeHit(raw) {
   if (Number.isSafeInteger(raw.modifiedAt) && raw.modifiedAt >= 0) hit.modifiedAt = raw.modifiedAt;
   if (raw.evidenceState === 'fresh' || raw.evidenceState === 'stale') hit.evidenceState = raw.evidenceState;
   if (typeof raw.bodyIndexed === 'boolean') hit.bodyIndexed = raw.bodyIndexed;
-  const excerpt = typeof raw.excerpt === 'string' ? raw.excerpt : typeof raw.snippet === 'string' ? raw.snippet : undefined;
-  if (excerpt !== undefined) hit.excerpt = excerpt.length > KB_EXCERPT_MAX_CHARS ? excerpt.slice(0, KB_EXCERPT_MAX_CHARS) : excerpt;
+  // `excerpt` and `snippet` are two different facts and must stay two fields:
+  // - `excerpt` is the card-sized preview cut from the document **head** (200 chars);
+  // - `snippet` is the raw text **around the match** (`./snippet.mjs`, up to
+  //   `KB_SNIPPET_MAX_CHARS` = 1 200).
+  // The old fallback (`raw.excerpt ?? raw.snippet`) silently replaced the located
+  // window with the head preview whenever both were present, which is exactly the
+  // field bug that made `kb_search` unable to show an answer buried in a long
+  // workbook: the model saw the first sheet and had to `kb_read` the whole file.
+  const excerpt = typeof raw.excerpt === 'string' ? raw.excerpt : undefined;
+  const snippet = typeof raw.snippet === 'string' ? raw.snippet : undefined;
+  if (excerpt !== undefined) {
+    hit.excerpt = excerpt.length > KB_EXCERPT_MAX_CHARS ? excerpt.slice(0, KB_EXCERPT_MAX_CHARS) : excerpt;
+  } else if (snippet !== undefined) {
+    // No card-sized preview at all: the located window is the only preview this hit
+    // has, and the Client card reads `excerpt`. Keeping it here costs nothing and
+    // stops a body hit from rendering an empty card.
+    hit.excerpt = snippet.length > KB_EXCERPT_MAX_CHARS ? snippet.slice(0, KB_EXCERPT_MAX_CHARS) : snippet;
+  }
+  if (snippet !== undefined) {
+    hit.snippet = snippet.length > KB_EXCERPT_MAX_CHARS ? snippet.slice(0, KB_EXCERPT_MAX_CHARS) : snippet;
+    // "窗口外还有内容"是 snippet 自己的事实，必须原样带上：模型据此决定是直接
+    // 引用，还是这个表格确实被截短了。
+    if (raw.snippetTruncated === true) hit.snippetTruncated = true;
+  }
   hit.score = Number.isFinite(raw.score) ? raw.score : 0;
 
   return { hit, scopeIds, groupScoped: isGroupScoped(kind, rootId) };
@@ -854,6 +876,9 @@ export const MODEL_VISIBLE_FIELDS = Object.freeze([
   'rootId', 'kind', 'dirId', 'groupId', 'diskType', 'resource', 'id',
   'fileSize', 'fileMd5', 'version', 'revision', 'md5', 'parserVersion',
   'modifiedAt', 'bodyIndexed', 'source',
+  // 命中附近原文（`./snippet.mjs`）：定位到就带，定位不到就没有这个字段。
+  // `snippetTruncated` 表示窗口之外还有内容（定位窗口被切，或回退成正文头部预览被截断）。
+  'snippet', 'snippetTruncated',
   // `kb_read`'s body: the text itself and its truncation accounting.
   'text', 'textLength', 'maxChars',
   // `kb_index`'s answer: the chunk it honoured, the per-root crawl receipts

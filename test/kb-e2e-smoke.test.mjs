@@ -425,3 +425,52 @@ test('冒烟三：/kb index 在真有授权空间时真的抓取，且 [根] 能
   assert.equal(wrong.kind, 'error');
   assert.match(wrong.text, /^索引失败：SCOPE_NOT_GRANTED/u);
 });
+
+test('seam：kb_index 工具真的把 paths / mode 送到抓取层（单文件只走该目录，full 强制重读）', async (t) => {
+  // 这条钉的是 `installKbTools` 里那 8 行转发（`createKbIndex` → `runIndex` → `ingestGrantedRoots`）：
+  // 两个模块各自有测试，但这几个字段名写错的话，任何一端都不会红。
+  const dataDir = await tempDir('e2e-seam-paths-');
+  const artifactPath = join(dataDir, 'leased-body.txt');
+  await writeFile(artifactPath, BODY_TEXT, 'utf8');
+
+  const listings = [];
+  const groupDisk = ({ body }) => {
+    listings.push(body?.parentId ?? null);
+    if (!body?.parentId) {
+      return {
+        code: 'S_OK',
+        var: {
+          resultList: [{ groupId: GROUP_ID, groupName: '研发空间', createdByUsn: 777 }],
+          recordCount: 1,
+          pageCount: 1,
+        },
+      };
+    }
+    return listingPage([fileItem()]);
+  };
+  const service = createFakeService({ metadataHits: [], artifactPath, groupDisk });
+  const { ctx, installed } = await mountTools({ service, dataDir });
+  t.after(async () => {
+    installed.dispose();
+    await removeDir(dataDir);
+  });
+
+  // 1) 先建好索引，才能拿到命中里的 path（kb_index 的 paths 就是取这个值）
+  await callTool(ctx, 'kb_index', {});
+  const found = await callTool(ctx, 'kb_search', { query: BODY_WORD, limit: 5 });
+  assert.equal(found.hits.length, 1, '前置：索引里必须有一篇可命中');
+  const storedPath = found.hits[0].path;
+  assert.ok(typeof storedPath === 'string' && storedPath !== '', '命中必须带 path');
+
+  // 2) 只更新这一个文件 + 强制重读
+  const readsBefore = service.calls.read.length;
+  listings.length = 0;
+  const again = await callTool(ctx, 'kb_index', { paths: [storedPath], mode: 'full' });
+
+  assert.equal(again.totals.documents, 1, '指定单文件时只应处理这一个文档');
+  assert.equal(service.calls.read.length, readsBefore + 1,
+    'mode:"full" 必须跳过续跑探针、真的重读一次');
+  assert.ok(listings.length > 0, '定向抓取必须真的走了目录列举');
+  assert.deepEqual([...new Set(listings)], [DIR_ID],
+    `定向抓取只应列举该文件所在目录，实际列举了 ${JSON.stringify([...new Set(listings)])}`);
+});

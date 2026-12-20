@@ -100,6 +100,13 @@ export async function apply(ctx) {
 
 面板通过 `ctx.remote.$mount(TYPERT_REMOTE)` 连接 Host 的 `ecpanCloud` TypertRemoteService。Remote 缺失或挂载失败时只显示明确提示，不显示假数据，也不影响原 Host 云读取服务。协议 peer 是可选的，但真实面板需要当前 DSH 的 Typert Gateway 与 Remote 客户端设施。
 
+### 知识库全量同步
+
+- **手工全量**（面板按钮）走 Remote 端点 `kbIndexFull`：一次 `mode:'full'` 抓取（强制重读、跳过 unchanged 探针），返回 `{ documents, failures, continues }`。已有一次全量在跑时**立即**返回 `{ busy: true }`，不叠加第二次抓取；失败只给稳定码（`KB_INDEX_UNAVAILABLE`、`KB_INDEX_ROOT_UNAVAILABLE` 等），不透出 provider 原文。
+- **每周自动全量**：安装在 `ctx` 上注册一个周期任务，间隔常量 `KB_WEEKLY_SYNC_MS = 7 * 24 * 3600 * 1000`。**安装阶段不跑、不抓、不发任何请求**，第一次执行只发生在第一个周期到期时。每次触发都以稳定码 `kb-weekly-sync` 记日志（开始 / 完成含三个总量 / 因已有全量在跑而跳过 / 失败含稳定码）。
+- **关闭方式**：插件配置 `kbWeeklySync: false`，或环境变量 `ECPAN_KB_WEEKLY_SYNC=0|false|off|no`。关闭后连定时器都不注册。
+- 手工全量与每周任务共用同一个 single-flight runner（`src/kb/full-sync.mjs`），并且与 `kb_index`、`/kb index` 共用**同一条**抓取入口（`createKbRootIndexer` → `ingestGrantedRoots`）：授权仍然是 Grant 的，`rootIds` 只是收窄范围，不会放宽它。
+
 ## 开发与发布检查
 
 ```powershell
@@ -109,7 +116,7 @@ $env:ECPAN_CLOUD_TEST_BUILT='1'; node --test test/remote.e2e.test.mjs; Remove-It
 npm pack          # 生成可发布 tgz；本任务不执行 npm publish / git push
 ```
 
-测试与打包临时产物使用隔离卷 `N:\`。测试包含真实 `npm pack`、解包到无 `node_modules` 目录并导入 `lib/index.js` 的验收。`test/remote.e2e.test.mjs` 使用真实 Cordis、TypertRegistry、TypertGatewayService 与 ClientRemote，覆盖 11 个端点、RemoteResult、业务码和面板写回；上面的第二条命令再从构建后的 `lib/index.js` 重跑这三条真链路用例。
+测试与打包临时产物使用隔离卷 `N:\`。测试包含真实 `npm pack`、解包到无 `node_modules` 目录并导入 `lib/index.js` 的验收。`test/remote.e2e.test.mjs` 使用真实 Cordis、TypertRegistry、TypertGatewayService 与 ClientRemote，覆盖每个已声明的 Remote 端点（含 `kbIndexFull` 的稳定码投影）、RemoteResult、业务码和面板写回；上面的第二条命令再从构建后的 `lib/index.js` 重跑这三条真链路用例。
 
 ## 尚未纳入本包
 

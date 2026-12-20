@@ -58,6 +58,13 @@ import { join } from 'node:path';
 import { decodeCitation } from './kb/citation.mjs';
 import { mintKnowledgeCitation, requireCitationSecret } from './kb/mint.mjs';
 import { createKbProjection, installKbCommand, readKbEnabled } from './kb/state.mjs';
+import {
+  KB_WEEKLY_SYNC_CODE,
+  KB_WEEKLY_SYNC_MS,
+  createKbFullSync,
+  kbWeeklySyncEnabled,
+  startKbWeeklySync,
+} from './kb/full-sync.mjs';
 import { createKbSectionText } from './kb/prompt.mjs';
 import { createSpaceTitleCache } from './kb/space-titles.mjs';
 import { registerKbOpenRoute } from './kb/open-route.mjs';
@@ -157,6 +164,10 @@ function readConfig(config) {
       : null,
     citationMaxBytes: Number.isSafeInteger(source.citationMaxBytes) && source.citationMaxBytes > 0
       ? source.citationMaxBytes : null,
+    // The weekly full sync is on by default and has to be switchable off without a
+    // reload of anything else: an automatic crawl spends the account and the disk, so a
+    // deployment that does not want it must be able to say so in config.
+    kbWeeklySync: source.kbWeeklySync !== false,
   };
 }
 
@@ -543,6 +554,58 @@ async function bodyFromEnvelope(envelope, maxChars) {
 }
 
 /**
+ * The one root-crawl caller every explicit crawl in this package goes through.
+ *
+ * `kb_index` (through `installKbTools`), the `/kb index` command and the full sync
+ * (`kbIndexFull` and the weekly timer) all fill an index the same way, and the crawl's
+ * arguments are the one thing that must not be spelled twice: `mode:'full'` and
+ * `force:true` are the same instruction in two spellings, `paths` and `rootIds` narrow
+ * two different axes, and a second copy of this forwarding is how one surface would
+ * start crawling something another surface refuses.
+ *
+ * Nothing here runs at load: it only builds the caller.
+ *
+ * @param {object} options
+ * @param {object} [options.ctx] the Cordis context (`ingestGrantedRoots` reads it for
+ *   the published transport)
+ * @param {object} options.service the cloud facade
+ * @param {object} [options.config] plugin config
+ * @param {object} [options.env] environment fallback
+ * @param {string|null} [options.dataDir] the plugin data directory
+ * @param {() => number} [options.now] injected clock
+ * @returns {(input: {rootIds?: string[], selection?: string[], chunk?: number,
+ *   paths?: string[], mode?: 'incremental'|'full', force?: boolean}) => Promise<object>}
+ */
+export function createKbRootIndexer({
+  ctx = null,
+  service,
+  config = null,
+  env = process.env,
+  dataDir = null,
+  now = Date.now,
+} = {}) {
+  return async function runIndex({ rootIds, selection, chunk, paths, mode, force } = {}) {
+    return ingestGrantedRoots({
+      ctx,
+      service,
+      config,
+      env,
+      dataDir,
+      now,
+      ...(Array.isArray(rootIds) ? { rootIds } : {}),
+      ...(Array.isArray(selection) && selection.length > 0 ? { selection } : {}),
+      ...(Number.isSafeInteger(chunk) ? { chunk } : {}),
+      // `paths` is the file-level narrowing and `rootIds` the space-level one: both are
+      // forwarded, because `kb_index` may legitimately send both and the crawl resolves
+      // the paths *inside* the union rather than dropping one of the two.
+      ...(Array.isArray(paths) && paths.length > 0 ? { paths } : {}),
+      ...(mode === 'full' ? { mode: 'full' } : {}),
+      ...(force === true ? { force: true } : {}),
+    });
+  };
+}
+
+/**
  * Install `kb_search` / `kb_read` on a Cordis context — the three layers, wired.
  *
  * Until this existed the plugin had *every* knowledge capability except a way for a
@@ -565,6 +628,10 @@ async function bodyFromEnvelope(envelope, maxChars) {
  *   the registered `/kb` projection; without it the switch reads *closed*
  * @param {(input: object) => Promise<object>} [options.readLatest] a caller that owns
  *   the `documentId → latest body` resolver; omitted means the service-backed one
+ * @param {(input: object) => Promise<object>} [options.indexer] the one root-crawl
+ *   caller (see {@link createKbRootIndexer}). Omitted, this install builds its own;
+ *   the Host passes the instance it also uses for the full sync, so the `kb_index`
+ *   tool and the full crawl cannot drift apart in the arguments they forward.
  * @returns {object} `{ registered, names, definitions, gate, readLatest, mintStatus, dispose }`
  */
 export function installKbTools({
@@ -577,6 +644,7 @@ export function installKbTools({
   dataDir = null,
   projectionHandle = null,
   readLatest: readLatestOverride,
+  indexer: indexerOverride,
 } = {}) {
   const log = isObjectLike(logger) ? logger : null;
   const settings = readConfig(config);
@@ -1207,34 +1275,16 @@ export function installKbTools({
     return decodeCitation({ token, secret: key, now: clock ?? now });
   }
 
-  /**
-   * The explicit crawl behind the `kb_index` tool.
-   *
-   * `kb_search` only ever *opens* an index that exists (a search must not fire
-   * hundreds of requests), so something has to be allowed to fill one. That something
-   * is this call, and it is reachable only through an explicit act: the model calling
-   * `kb_index`, a human running `/kb index`, or an operator's own scheduled warm-up.
-   * Nothing here runs at load, on a timer, or on the first miss.
-   */
-  async function runIndex({ rootIds, selection, chunk, paths, mode, force } = {}) {
-    return ingestGrantedRoots({
-      ctx,
-      service,
-      config: settings,
-      env,
-      dataDir,
-      now,
-      ...(Array.isArray(rootIds) ? { rootIds } : {}),
-      ...(Array.isArray(selection) && selection.length > 0 ? { selection } : {}),
-      ...(Number.isSafeInteger(chunk) ? { chunk } : {}),
-      // `paths` is the file-level narrowing and `rootIds` the space-level one: both are
-      // forwarded, because `kb_index` may legitimately send both and the crawl resolves
-      // the paths *inside* the union rather than dropping one of the two.
-      ...(Array.isArray(paths) && paths.length > 0 ? { paths } : {}),
-      ...(mode === 'full' ? { mode: 'full' } : {}),
-      ...(force === true ? { force: true } : {}),
+  // The one crawl entry point this install owns. `installKbTools` normally builds it
+  // here, but the Host also needs it for the full sync (`kbIndexFull` + the weekly
+  // timer), and two separately written call sites would be two places for the crawl's
+  // arguments to drift apart. `indexer` lets the install hand in the instance it
+  // already built; a direct caller (a test, a composed Host) keeps the local one.
+  const runIndex = typeof indexer === 'function'
+    ? indexer
+    : createKbRootIndexer({
+      ctx, service, config: settings, env, dataDir, now,
     });
-  }
 
   const indexBody = createKbIndex({ runIndex, rootsFor: selectionForContext, now });
 
@@ -2252,6 +2302,17 @@ export function createKbIndexCommand({
  *
  * Exported so a real host and a test double share exactly one wiring path: there is
  * no "production wiring" and "test wiring" that could drift apart.
+ *
+ * @param {object} ctx a Cordis-like context
+ * @param {object} [options]
+ * @param {object} [options.config] plugin config (`dataDir`, `citationSecret`,
+ *   `citationDownloadHosts`, `kbWeeklySync`, `watchConnection`, `verifyIdentity`)
+ * @param {object} [options.env] environment fallback (`ECPAN_KB_WEEKLY_SYNC`, …)
+ * @param {object} [options.timers] the host timing facility (`setInterval` /
+ *   `clearInterval`) the weekly full sync is scheduled on; defaults to the globals
+ * @param {object} [options.kb] knowledge settings (`projectionHandle`, `spaceTitles`)
+ * @param {boolean} [options.remote] `false` skips the Remote mount (the plain Host
+ *   facade is published instead)
  */
 export async function installEcpanCloud(ctx, options = {}) {
   if (!ctx || typeof ctx.provide !== 'function') {
@@ -2542,6 +2603,12 @@ export async function installEcpanCloud(ctx, options = {}) {
   // search body, the read body and the citation mint are joined, and the disposer
   // it returns is folded into this install's `close()` below.
   let kbTools = null;
+  // The one crawl caller: `kb_index`, `/kb index` and the full sync share this
+  // instance, so a full run and an incremental run can never disagree about what they
+  // forward to `ingestGrantedRoots`.
+  const rootIndexer = createKbRootIndexer({
+    ctx, service, config, env, dataDir, now,
+  });
   try {
     const kbOptions = isObjectLike(options.kb) ? options.kb : {};
     kbTools = installKbTools({
@@ -2557,6 +2624,7 @@ export async function installEcpanCloud(ctx, options = {}) {
       dataDir,
       projectionHandle: kbOptions.projectionHandle ?? kbProjection ?? null,
       ...(typeof kbOptions.readLatest === 'function' ? { readLatest: kbOptions.readLatest } : {}),
+      indexer: rootIndexer,
     });
     if (kbTools.registered !== true) {
       logger?.warn?.('[ecpan-cloud] the knowledge tools are not live', kbTools.reason);
@@ -2568,45 +2636,70 @@ export async function installEcpanCloud(ctx, options = {}) {
       error?.code ?? 'kb-tools-failed');
   }
 
+  // --------------------------------------- the full crawl and its weekly schedule
+  // Two surfaces over one runner: the panel's "full sync" button (`kbIndexFull`) and
+  // the automatic weekly pass. Sharing one runner is what makes the button and the
+  // timer single-flight **with each other** — a manual run that is already going makes
+  // the timer's pass stand down (and vice versa) instead of crawling the same space
+  // twice.
+  const fullSync = createKbFullSync({ index: rootIndexer });
+  let weeklySync = null;
+  try {
+    weeklySync = startKbWeeklySync({
+      run: () => fullSync.runFullIndex(),
+      // `config.kbWeeklySync === false` (or `ECPAN_KB_WEEKLY_SYNC=off`) turns the timer
+      // off. Registration is inert: nothing runs, and nothing is fetched, until the
+      // first period elapses.
+      enabled: kbWeeklySyncEnabled({ config, env }),
+      intervalMs: KB_WEEKLY_SYNC_MS,
+      logger,
+      ...(isObjectLike(options.timers) ? { timers: options.timers } : {}),
+    });
+    if (weeklySync.enabled !== true) {
+      logger?.info?.('[ecpan-cloud] the weekly knowledge-base full sync is disabled', KB_WEEKLY_SYNC_CODE);
+    }
+  } catch (error) {
+    // A Host without a usable timer must still install; the full sync stays reachable
+    // through `kbIndexFull`, it just is not automatic.
+    logger?.warn?.('[ecpan-cloud] the weekly knowledge-base full sync could not be scheduled',
+      error?.code ?? KB_WEEKLY_SYNC_CODE);
+  }
+
   let closed = false;
   const close = async () => {
     if (closed) return;
     closed = true;
-    try {
-      unwatch();
-    } finally {
+    // One ordered list of independent teardowns instead of a `finally` pyramid: every
+    // release must run even when an earlier one throws, and the first failure is still
+    // reported to the caller (a closed Host that swallowed a teardown error would look
+    // reloaded while one of its registrations was still live).
+    let firstError = null;
+    const release = async (step) => {
       try {
-        try {
-          // The route and the projection are this install's own registrations:
-          // releasing them here is what keeps a reload from leaving a route pointed
-          // at a closed service or a projection folding a dead unit.
-          try {
-            // The tools go first: a schema that outlives its gate would be reachable
-            // for one step after the switch stopped being enforced.
-            kbTools?.dispose?.();
-          } finally {
-            try {
-              openRoute?.dispose?.();
-            } finally {
-              try {
-                // The command goes before the projection it reads: a handler that
-                // outlived its fold would answer `/kb index` by crawling under a
-                // switch no one can read any more.
-                kbCommand?.dispose?.();
-              } finally {
-                if (isObjectLike(kbProjection) && typeof kbProjection.dispose === 'function') {
-                  await kbProjection.dispose();
-                }
-              }
-            }
-          }
-        } finally {
-          await service.close();
-        }
-      } finally {
-        await transportProvider.close?.();
+        await step();
+      } catch (error) {
+        firstError ??= error;
       }
-    }
+    };
+    // The weekly timer goes first: a tick that starts while the stores are closing
+    // would crawl into an index whose handle is about to be released.
+    await release(() => weeklySync?.dispose?.());
+    await release(() => unwatch());
+    // The tools go before the route and the projection: a schema that outlives its
+    // gate would be reachable for one step after the switch stopped being enforced.
+    await release(() => kbTools?.dispose?.());
+    await release(() => openRoute?.dispose?.());
+    // The command goes before the projection it reads: a handler that outlived its
+    // fold would answer `/kb index` by crawling under a switch no one can read any more.
+    await release(() => kbCommand?.dispose?.());
+    await release(async () => {
+      if (isObjectLike(kbProjection) && typeof kbProjection.dispose === 'function') {
+        await kbProjection.dispose();
+      }
+    });
+    await release(() => service.close());
+    await release(() => transportProvider.close?.());
+    if (firstError !== null) throw firstError;
   };
   if (typeof ctx.effect === 'function') {
     // Cordis calls the callback to obtain the disposer; passing `close` itself
@@ -2628,6 +2721,9 @@ export async function installEcpanCloud(ctx, options = {}) {
           projectionHandle: kbOptions.projectionHandle ?? kbProjection ?? undefined,
           // The picker's titles: a cache, never a hard dependency (`kb/space-titles.mjs`).
           spaceTitles: kbOptions.spaceTitles ?? spaceTitles,
+          // The panel's "full sync" button: the same single-flight runner the weekly
+          // timer uses, so a click and the timer can never crawl at the same time.
+          runFullIndex: (input) => fullSync.runFullIndex(input),
         },
       });
       if (controller) {
@@ -2664,6 +2760,12 @@ export async function installEcpanCloud(ctx, options = {}) {
     // anything here" reading rather than a silent no-op.
     kbCommand,
     openRoute,
+    // The full crawl behind `kbIndexFull` and the weekly timer, plus the schedule
+    // itself (`null` when the timer could not be registered). Exposed for the same
+    // reason as the registrations above: "the index never refreshes by itself" has to
+    // be an inspectable reading, not a silence.
+    fullSync,
+    weeklySync,
   });
 }
 

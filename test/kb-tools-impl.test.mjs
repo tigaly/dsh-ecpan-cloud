@@ -13,6 +13,7 @@ import {
   KB_NO_EVIDENCE,
   KB_READ_DEFAULT_MAX_CHARS,
   KB_READ_MAX_CHARS,
+  KB_READ_SPILL_SAFE_CHARS,
   KB_READ_SAFE_MAX_CHARS,
   KB_SEARCH_LIMIT_DEFAULT,
   KbToolImplError,
@@ -999,6 +1000,74 @@ test('kb_read 默认参数下不落盘：模型看到的 payload 低于实测安
   const payloadLength = JSON.stringify(view).length;
   assert.ok(payloadLength < 13_000,
     `默认结果 ${payloadLength} 字必须低于安全线 13 000（实测落盘线 13 618）`);
+});
+
+test('kb_read 引号/反斜杠密集的正文也不得超过落盘安全线：按 JSON 转义后的长度再卡一次', async () => {
+  // verifier 在 0.7.32 + 字符上限上实测的漏洞：13 000 字**全由引号**组成的正文，渲染后是
+  // 26 204 字符 > 实测落盘线 13 618，照样落盘。字符上限看不出转义膨胀（CJK 基本 1:1），
+  // 而 xlsx/docx 导出的文本里引号、反斜杠、换行都很常见，所以还需要一层按转义长度卡的。
+  assert.equal(KB_READ_SPILL_SAFE_CHARS, 13_000, '转义安全线钉死在被验证过的值上');
+  assert.ok(KB_READ_SPILL_SAFE_CHARS < 13_618, '安全线必须低于实测落盘线 13 618');
+
+  const text = '"\\'.repeat(10_000); // 20 000 字，每个字符 JSON 里都占两个
+  assert.equal(text.length, 20_000);
+  const read = pagedReadOf(text);
+  const result = await read({ documentId: 'doc-quotes', mode: 'latest', maxChars: 120_000 });
+
+  const escaped = JSON.stringify(result.text).length - 2;
+  assert.ok(escaped <= KB_READ_SPILL_SAFE_CHARS,
+    `引号密集正文转义后 ${escaped} 字必须 ≤ 安全线 ${KB_READ_SPILL_SAFE_CHARS}`);
+  assert.ok(JSON.stringify(result.text).length <= KB_READ_SPILL_SAFE_CHARS + 2,
+    '连 JSON 的两个引号一起算也在安全线内');
+  assert.equal(result.maxChars, KB_READ_SAFE_MAX_CHARS, '字符上限本身不变');
+  assert.ok(result.returnedChars <= KB_READ_SAFE_MAX_CHARS);
+  assert.ok(result.returnedChars < KB_READ_SAFE_MAX_CHARS, '转义密集时必须真的缩短，而不是照发 13 000');
+  assert.equal(result.returnedChars, Math.floor(KB_READ_SPILL_SAFE_CHARS / 2), '每字占两个字符：正好一半');
+  assert.equal(result.text.length, result.returnedChars);
+  assert.equal(result.truncated, true, '被安全线截断仍如实报 truncated');
+  assert.equal(result.hasMore, true);
+  assert.equal(result.textLength, text.length, 'textLength 仍是全文长度');
+  assert.equal(result.nextOffset, result.returnedChars, '下一段从这一段的结尾开始');
+  const renderedPayload = JSON.stringify(kbModelView(result)).length;
+  assert.ok(renderedPayload < 13_618,
+    `模型看到的整段 payload ${renderedPayload} 字必须低于落盘线 13 618`);
+
+  // 默认页长 6 000 本来就是安全的（转义后 12 000），不缩：安全线只在需要时才动正文。
+  const byDefault = await read({ documentId: 'doc-quotes', mode: 'latest' });
+  assert.equal(byDefault.returnedChars, KB_READ_DEFAULT_MAX_CHARS);
+  assert.equal(JSON.stringify(byDefault.text).length - 2, 2 * KB_READ_DEFAULT_MAX_CHARS);
+});
+
+test('kb_read 引号密集的正文可以用 offset 翻页读完：每段都在安全线内，拼起来覆盖首尾', async () => {
+  const head = '首段特征词-HEAD';
+  const tail = '末段特征词-TAIL';
+  const text = head + '"\\'.repeat(9_000) + tail; // 18 000 字引号/反斜杠 + 首尾特征词
+  const read = pagedReadOf(text);
+
+  let cursor = 0;
+  let pages = 0;
+  let whole = '';
+  const pageTexts = [];
+  for (;;) {
+    const page = await read({ documentId: 'doc-quotes', mode: 'latest', offset: cursor });
+    pages += 1;
+    assert.ok(JSON.stringify(page.text).length - 2 <= KB_READ_SPILL_SAFE_CHARS,
+      `第 ${pages} 段转义后必须仍在安全线内`);
+    assert.ok(page.returnedChars > 0, '分页不能返回空段，否则循环原地打转');
+    assert.equal(page.textLength, text.length);
+    whole += page.text;
+    pageTexts.push(page.text);
+    if (!page.hasMore) break;
+    assert.equal(page.nextOffset, cursor + page.returnedChars);
+    cursor = page.nextOffset;
+    assert.ok(pages < 40, '分页必须终止');
+  }
+  assert.ok(pages > 1, '引号密集的正文确实需要多段');
+  assert.notEqual(pageTexts[0], pageTexts[1], '第二段必须是另一段正文');
+  assert.equal(whole.length, text.length, '各段拼起来就是全文');
+  assert.ok(whole.startsWith(head), '覆盖首段特征词');
+  assert.ok(whole.endsWith(tail), '覆盖末段特征词');
+  assert.ok(whole.includes(tail));
 });
 
 /* -------------------------------------------------------------------------- */

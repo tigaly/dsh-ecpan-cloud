@@ -301,6 +301,8 @@ test('kb_read 的 schema 不再诱导大值：描述写出安全上限，并把"
   assert.match(maxChars, new RegExp(String(KB_READ_SAFE_MAX_CHARS), 'u'),
     '描述里必须写明安全上限');
   assert.match(maxChars, /offset/u, '"要更多正文"必须指向 offset 分段');
+  assert.match(maxChars, /returnedChars/u,
+    '必须说明转义密集时实际字数更少、以 returnedChars 为准（否则模型会以为工具坏了）');
   assert.doesNotMatch(maxChars, /硬顶\s*1[2]?\s?0{3,}|硬顶/u,
     '描述里不能再用"硬顶"这种把大值写成方案的措辞');
   assert.match(read.description, /offset/u, '工具描述本身也要说明分段读');

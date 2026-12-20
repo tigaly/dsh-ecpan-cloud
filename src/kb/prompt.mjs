@@ -66,7 +66,7 @@ export const KB_USAGE_LINES = Object.freeze([
   // 真机证据（0.7.32）：模型显式传 maxChars:60000/120000 拿到 49 931 字，超过框架落盘阈值，
   // 结果被存成临时文件，于是它改用 grep 落盘文件 + 用 Python 开原始 xlsx，一轮 147 秒。
   // 正文有安全上限，所以"读全文"只能靠 offset 分段；这条说明必须和工具描述说同一件事。
-  `- kb_read 一次只返回一段正文（默认 ${KB_READ_DEFAULT_MAX_CHARS} 字，安全上限 ${KB_READ_SAFE_MAX_CHARS}，传更大的 maxChars 也只会被压到这个上限）。要读长文档就分段：先用 offset:0，把结果里的 nextOffset 原样当成下一次的 offset，直到 hasMore 为 false；不要为了绕过上限去加大 maxChars，也不要改用终端读原始文件。`,
+  `- kb_read 一次只返回一段正文（默认 ${KB_READ_DEFAULT_MAX_CHARS} 字，安全上限 ${KB_READ_SAFE_MAX_CHARS}，传更大的 maxChars 也只会被压到这个上限；引号/反斜杠/换行多时会更短，以 returnedChars 为准）。要读长文档就分段：先用 offset:0，把结果里的 nextOffset 原样当成下一次的 offset，直到 hasMore 为 false；不要为了绕过上限去加大 maxChars，也不要改用终端读原始文件。`,
   '- 内部资料问题不要开终端或写脚本去验证：索引就是权威来源。只有用户明确要求操作文件、跑命令时才用终端。',
 ]);
 

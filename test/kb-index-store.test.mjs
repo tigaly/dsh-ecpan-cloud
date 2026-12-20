@@ -20,6 +20,7 @@ import {
 import {
   KB_READ_DEFAULT_MAX_CHARS,
   KB_READ_MAX_CHARS,
+  KB_READ_SPILL_SAFE_CHARS,
   KB_READ_SAFE_MAX_CHARS,
   createKbRead,
   kbModelView,
@@ -845,13 +846,18 @@ test('真索引上 kb_read 的单次正文不超过安全上限，offset 能把�
   const explicit = await read({ documentId: 'doc-long', mode: 'latest', maxChars: 120_000 });
   assert.equal(explicit.maxChars, KB_READ_SAFE_MAX_CHARS, '显式 120000 被压到安全上限');
   assert.ok(KB_READ_MAX_CHARS > KB_READ_SAFE_MAX_CHARS, '120000 仍是内部真上限');
-  assert.equal(explicit.returnedChars, KB_READ_SAFE_MAX_CHARS);
-  assert.equal(explicit.text.length, KB_READ_SAFE_MAX_CHARS);
+  // 存下来的正文用 `\n\n` 连接 chunk，而换行在 JSON 里占两个字符，所以这一页会比字符上限
+  // 略短——这正是转义安全线在工作（纯 CJK 无转义时仍是整整 13 000 字，见 kb-tools-impl）。
+  assert.ok(explicit.returnedChars <= KB_READ_SAFE_MAX_CHARS);
+  assert.ok(explicit.returnedChars >= KB_READ_SAFE_MAX_CHARS - 100, '只有换行的转义开销，不该缩很多');
+  assert.equal(explicit.text.length, explicit.returnedChars);
+  assert.ok(JSON.stringify(explicit.text).length - 2 <= KB_READ_SPILL_SAFE_CHARS,
+    '这一页转义后也必须落在落盘安全线内');
   assert.equal(explicit.text.slice(0, 40), body.slice(0, 40), '首页从正文第一字开始');
   assert.equal(explicit.textLength, characterCount, 'textLength 是全文长度');
   assert.equal(explicit.truncated, true);
   assert.equal(explicit.hasMore, true);
-  assert.equal(explicit.nextOffset, KB_READ_SAFE_MAX_CHARS);
+  assert.equal(explicit.nextOffset, explicit.returnedChars);
   const explicitPayload = JSON.stringify(kbModelView(explicit)).length;
   assert.ok(explicitPayload < 13_618,
     `显式 120000 的请求实际给出 ${explicitPayload} 字 payload，必须低于实测落盘线`);

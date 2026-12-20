@@ -145,7 +145,7 @@ export const KB_SEARCH_LIVE_GRACE_MS = 300;
 const KB_SEARCH_BUDGET_EXPIRED = Symbol('kb-search-budget-expired');
 export const KB_SEARCH_LIMIT_MAX = 50;
 
-/** DESIGN §8: 摘录 ≤ 4KB, `kb_read` 单次正文 ≤ `maxChars` (default 6KB, safe top 13KB). */
+/** DESIGN §8: 摘录 ≤ 4KB, `kb_read` 单次正文 ≤ `maxChars` (default 6KB, safe top 13KB, 转义后 ≤ 13KB). */
 export const KB_EXCERPT_MAX_CHARS = 4_096;
 /**
  * 默认一次 `kb_read` 取多少字。
@@ -169,6 +169,21 @@ export const KB_READ_DEFAULT_MAX_CHARS = 6_000;
  * 不是加大这个数，而是用 `offset` 分段（每段 ≤ 本上限）。
  */
 export const KB_READ_SAFE_MAX_CHARS = 13_000;
+/**
+ * 一次 `kb_read` 正文在**落盘判定**里的安全长度：正文在 JSON 字符串里**转义之后**的长度上限。
+ *
+ * 为什么字符上限不够（verifier 在 0.7.32 + `KB_READ_SAFE_MAX_CHARS` 上实测出的漏洞）：框架
+ * 落盘看的是渲染后的 JSON 文本长度，而 `JSON.stringify` 会把 `"`、`\\`、换行、制表符各写
+ * 成两个字符、把其它控制符写成 `\u00XX` 六个。一篇 13 000 字**全是引号**的正文，渲染后是
+ * 26 204 字符 —— 字符上限 13 000 完全拦不住，照样落盘。CJK 正文基本 1:1，所以第一版
+ * （13 261 字符的 payload）没暴露这一点；xlsx/docx 导出的文本里引号、反斜杠、换行很常见。
+ *
+ * 取值与字符上限同源：同一台机器、同一条落盘路径实测 13 618 字不落盘 / 49 931 字落盘。
+ * 取 13 000，把约 600 字的余量留给结果外壳（documentId / textLength / title / revision
+ * 等字段，实测约 263 字）。两个上限是**与**关系：页长 ≤ 字符上限，且转义后 ≤ 本上限，
+ * 超了就继续缩短正文（见 `readWindowOf`），绝不抛错。
+ */
+export const KB_READ_SPILL_SAFE_CHARS = 13_000;
 /**
  * 内部真上限：一次读取最多从存储/下载里取回多少字（分段读的取回窗口也受它约束）。
  *
@@ -1716,6 +1731,44 @@ function revisionOf(payloadRevision, fresh) {
 }
 
 /**
+ * How many characters `text` occupies **inside a JSON string** — exactly the body
+ * `JSON.stringify` would write, without the surrounding quotes.
+ *
+ * This is the number the framework's spill decision is really made from, and it is not
+ * `text.length`: `"` and `\` cost two characters each, a newline costs two, and other
+ * control characters cost six. Delegating to `JSON.stringify` keeps this identical to
+ * the escaping the tool result actually goes through — a hand-written table would be a
+ * second, drifting definition of the same rule.
+ */
+function escapedLengthOf(text) {
+  return JSON.stringify(text).length - 2;
+}
+
+/**
+ * The longest prefix of `page` whose escaped length fits `budget`.
+ *
+ * Escaped length grows by at least one per added character, so it is monotone and a
+ * binary search finds the longest fitting prefix exactly. The common case (CJK or ASCII
+ * without escapable characters) is one comparison and returns the page untouched, which
+ * is why a normal read still returns exactly the character cap.
+ *
+ * Truncation here is not a failure: the caller reports the shorter page through
+ * `returnedChars` / `hasMore` / `nextOffset`, and paging continues from where it stopped.
+ */
+function escapedPrefixOf(page, budget) {
+  if (page.length === 0) return page;
+  if (escapedLengthOf(page) <= budget) return page;
+  let fits = 0;
+  let tooLong = page.length;
+  while (fits + 1 < tooLong) {
+    const middle = Math.floor((fits + tooLong) / 2);
+    if (escapedLengthOf(page.slice(0, middle)) <= budget) fits = middle;
+    else tooLong = middle;
+  }
+  return page.slice(0, fits);
+}
+
+/**
  * The page of `text` this call may return, and the facts that let a caller ask for the
  * next one.
  *
@@ -1742,6 +1795,13 @@ function revisionOf(payloadRevision, fresh) {
  * out (`grep` the spill file, open the workbook with Python): refusing a request the
  * tool *can* answer with data is a worse answer than an empty page that says why.
  *
+ * The page is then cut **again** to fit {@link KB_READ_SPILL_SAFE_CHARS} once escaped
+ * into JSON (`escapedPrefixOf`): the character cap and the escaped cap are an **AND**.
+ * A quote-dense page (13 000 characters of `"` renders as 26 204) is shortened until it
+ * fits, and `returnedChars` reports the shorter page — `hasMore` stays true because the
+ * text after it is still there. That is the whole contract: never spill, never throw,
+ * always say where the next page starts.
+ *
  * @returns {{text: string, hasMore: boolean, nextOffset?: number, notice?: string}}
  */
 function readWindowOf({
@@ -1754,13 +1814,23 @@ function readWindowOf({
       notice: `offset 超出全文长度：offset=${offset}，textLength=${totalChars}，本次没有可返回的正文。`,
     };
   }
-  const page = text.slice(offset, offset + maxChars);
-  if (page.length === 0) {
+  const requested = text.slice(offset, offset + maxChars);
+  if (requested.length === 0) {
     return {
       text: '',
       hasMore: false,
       notice: `offset 超出本次可读正文：本次只读到前 ${text.length} 字（全文 ${totalChars} 字），`
         + `offset=${offset} 落在可读窗口之外。`,
+    };
+  }
+  const page = escapedPrefixOf(requested, KB_READ_SPILL_SAFE_CHARS);
+  if (page.length === 0) {
+    // 走不到：一个字符最多转义成 6 个字符（`\u00XX`），安全线 13 000。仍然不返回
+    // 空正文 + hasMore:true —— 那会让分页循环原地打转。
+    return {
+      text: '',
+      hasMore: false,
+      notice: '正文转义后超过单次安全长度，本次没有可返回的正文。',
     };
   }
   const hasMore = offset + page.length < totalChars;

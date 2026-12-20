@@ -195,6 +195,8 @@ const KB_READ_PARAMETERS = deepFreeze({
       description: `单次返回的正文上限，默认 ${KB_READ_DEFAULT_MAX_CHARS}，安全上限 ${KB_READ_SAFE_MAX_CHARS}。`
         + `传更大的值只会被压到 ${KB_READ_SAFE_MAX_CHARS}，不会报错——单次结果超过这个长度会被框架落盘成文件，`
         + '模型只能看到首尾，反而更慢。要多读正文请用 offset 分段，不要加大这个值；'
+        + '正文里引号、反斜杠、换行多时实际返回的字数会更少（以 returnedChars 为准）：那是为了连同转义一起算，'
+        + '保证整段结果不被落盘；'
         + 'truncated 为 true 时 textLength 仍是全文长度，可据此判断还差多少。',
     },
     offset: {

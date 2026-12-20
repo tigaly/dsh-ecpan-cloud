@@ -336,7 +336,7 @@ const methods = {
     result: SOURCE_REMOVE_RESULT,
   },
   kbIndexFull: {
-    description: '手工触发一次知识库全量同步（强制重读、跳过 unchanged 探针），'
+    description: '手工触发一次知识库全量同步（回填：只重读还缺可读正文的文档，已有正文的计 unchanged），'
       + '返回本次运行的文档数 / 失败数 / 是否还有后续；已有一次全量在跑时直接返回 '
       + '{ busy: true }，不叠加第二次抓取。',
     // 参数名就是线格式：客户端必须传一个对象（`kbIndexFull({})` 或

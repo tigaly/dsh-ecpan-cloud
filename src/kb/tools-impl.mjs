@@ -1391,7 +1391,7 @@ function indexedRootOf(entry) {
  *
  * @param {object} options
  * @param {(input: {rootIds?: string[], selection?: string[], chunk: number,
- *   paths?: string[], mode?: 'full', force?: true}) => Promise<object>} options.runIndex
+ *   paths?: string[], mode?: 'full'}) => Promise<object>} options.runIndex
  *   the injected crawl entry point (the Host owns grants, transport and the index).
  * @param {(context: object) => string[] | undefined} [options.rootsFor]
  *   the session scope (`/kb spaces`), the same host-side input `kb_search` takes: a
@@ -1416,10 +1416,12 @@ function indexedRootOf(entry) {
  * holds the index — so an unresolvable one comes back as the Host's
  * `KB_INDEX_PATH_UNKNOWN` and is re-raised as-is (see the catch below).
  *
- * `mode:'full'` is forwarded as `mode:'full'` **and** `force:true`: the boolean is
- * what every layer below actually branches on (`ingest.mjs` skips its resume probe,
- * `index-store.mjs` skips its no-op write), while the name is carried so a Host can
- * report what the run was. The default mode writes neither field: sending
+ * `mode:'full'` is forwarded as **just** `mode:'full'`. It no longer carries
+ * `force:true`: `full` means *backfill* (re-read only the documents still missing a
+ * readable body, count the rest as `unchanged`), while `force` still means
+ * *unconditional re-read*. Sending both made every call redo the same prefix up to the
+ * byte ceiling, so `unchanged` stayed 0 and the index never advanced — the defect this
+ * forward is now written around. The default mode writes neither field: sending
  * `mode:'incremental'` on every call would make a default look like a caller's
  * decision.
  */
@@ -1449,7 +1451,7 @@ export function createKbIndex({ runIndex, rootsFor, now = Date.now } = {}) {
         ...(selection === undefined ? {} : { selection }),
         chunk,
         ...(paths === undefined ? {} : { paths }),
-        ...(mode === 'full' ? { mode, force: true } : {}),
+        ...(mode === 'full' ? { mode } : {}),
       });
     } catch (error) {
       // The pipeline's stable code is kept (`KB_INGEST_CRAWLER_UNAVAILABLE`,

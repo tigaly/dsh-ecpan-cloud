@@ -1012,12 +1012,17 @@ test('failures 只留 code：id/name/stage 一律不进结果，数量仍与 tot
 /* 7b. kb_index's two new arguments: `mode:'full'` and `paths`                */
 /* -------------------------------------------------------------------------- */
 
-test('kb_index mode:"full" 以 {mode, force:true} 传给 runIndex；缺省 incremental 不写这两个字段', async () => {
+test('kb_index mode:"full" 只以 {mode:"full"} 传给 runIndex，绝不带 force:true；缺省 incremental 不写这两个字段', async () => {
   const { kbIndex, calls } = createIndex({ results: [{ rootId: 'group-disk-750780', result: crawlResult() }] });
 
   await kbIndex({ rootIds: ['group-disk-750780'], chunk: 10, mode: 'full' });
   assert.equal(calls[0].mode, 'full', 'mode 必须原样到达 runIndex');
-  assert.equal(calls[0].force, true, 'full 必须翻译成 force:true —— 下游真正分支的是这个布尔值');
+  // 这条是缺陷的回归线：`full` 以前同时送 `force:true`，于是抓取层每次从头无条件重读，
+  // `unchanged` 恒为 0、索引永远推进不了（真机：documents 1799 / bodies 543）。
+  // `force` 是无条件重读（重建/调试用），`full` 是只补缺正文的回填——两个不同的指令，
+  // 所以 full 这一路**不许**再带上 force。
+  assert.equal(Object.hasOwn(calls[0], 'force'), false,
+    'mode:"full" 不得翻译成 force:true —— 那会让每次调用重做同一批');
   assert.equal(calls[0].chunk, 10);
   assert.deepEqual([...KB_INDEX_MODES], ['incremental', 'full']);
 

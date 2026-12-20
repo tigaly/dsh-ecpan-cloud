@@ -1817,9 +1817,12 @@ async function planRequestedPathCrawls({
  * @param {string[]} [options.paths] stored display paths to re-index; when given, only
  *   those documents are re-read (grouped by directory) and unresolvable ones are the
  *   named refusal `KB_INDEX_PATH_UNKNOWN`
- * @param {'incremental'|'full'} [options.mode] the run's mode; `'full'` means the same
- *   thing as `force: true` (both are accepted because both travel from `kb_index`)
- * @param {boolean} [options.force] re-read documents the resume probe calls unchanged
+ * @param {'incremental'|'full'} [options.mode] the run's mode; `'full'` is **backfill**:
+ *   re-read only the documents whose readable body is still missing, so repeated calls
+ *   advance through a corpus bigger than one run's budget instead of re-reading the
+ *   same prefix. It is *not* `force` (see the note on `forced`/`backfilling` below).
+ * @param {boolean} [options.force] re-read **every** document, unconditionally — the
+ *   rebuild/debug spelling; it wins over `mode:'full'` when both are given.
  * @returns {Promise<{results: readonly {rootId: string, result: object}[]}>}
  */
 export async function ingestGrantedRoots({
@@ -1871,10 +1874,19 @@ export async function ingestGrantedRoots({
 
   const results = [];
   let firstError = null;
-  // `mode:'full'` and `force:true` are the same instruction spelled by two layers;
-  // accepting both here is what keeps "the caller asked to force" from depending on
-  // which one a particular caller happened to send.
-  const forced = force === true || mode === 'full';
+  // `force` and `mode:'full'` are **not** the same instruction any more, and the
+  // difference is the whole point of the fix:
+  //
+  // - `force: true` — re-read everything, unconditionally (a rebuild; debugging);
+  // - `mode:'full'` — **backfill**: re-read only the documents whose readable body is
+  //   still missing, count the rest as `unchanged`. Spelling it as `force` made every
+  //   call re-read the same prefix up to the byte ceiling, so `unchanged` stayed 0 and
+  //   the index could never finish (measured: `documents 1799 / bodies 543`, forever).
+  //
+  // Every surface that crawls comes through here — `kb_index`, `/kb index` and
+  // `kbIndexFull` — so this is the one place the meaning is decided.
+  const forced = force === true;
+  const backfilling = !forced && mode === 'full';
   const crawl = async (root, onlyFileNames) => {
     try {
       const result = await ingestKnowledgeRootOnce({
@@ -1888,6 +1900,7 @@ export async function ingestGrantedRoots({
         ...(Number.isSafeInteger(chunk) ? { chunk } : {}),
         ...(onlyFileNames === undefined ? {} : { onlyFileNames }),
         ...(forced ? { force: true } : {}),
+        ...(backfilling ? { backfill: true } : {}),
       });
       results.push(Object.freeze({ rootId: root.rootId, result }));
     } catch (error) {
@@ -2007,7 +2020,10 @@ export async function ingestGrantedRoots({
  *   inside the crawled root; omitted means every file (`kb_index({ paths })` narrows
  *   through this after resolving each path to a directory)
  * @param {boolean} [options.force] skip the resume probe and force the write through
- *   the store's no-op path (`kb_index` `mode:"full"`)
+ *   the store's no-op path (an unconditional re-read)
+ * @param {boolean} [options.backfill] re-read only the documents whose readable body is
+ *   still missing; a document that has one is counted `unchanged` and not re-read
+ *   (`mode:"full"`, and what `kbIndexFull` means)
  * @param {number} [options.chunk] documents this run may add **beyond what the index
  *   already holds** (`src/kb/index-service.mjs` derives the budget's baseline from
  *   `progress().documents`). This is what makes repeated calls walk forward instead
@@ -2030,6 +2046,7 @@ export async function ingestKnowledgeRootOnce({
   chunk,
   onlyFileNames,
   force,
+  backfill,
   config = null,
   env = process.env,
   now = Date.now,
@@ -2210,6 +2227,7 @@ export async function ingestKnowledgeRootOnce({
       ...(Number.isSafeInteger(chunk) ? { chunk } : {}),
       ...(onlyFileNames === undefined ? {} : { onlyFileNames }),
       ...(force === true ? { force: true } : {}),
+      ...(backfill === true ? { backfill: true } : {}),
     });
   } finally {
     opened.close();

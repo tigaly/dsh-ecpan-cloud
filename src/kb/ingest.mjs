@@ -63,6 +63,21 @@ import { KB_PARSER_VERSION } from './index-store.mjs';
  * its own no-op path either (see `index-store.mjs` `upsertDocument`); that is how an
  * old index gets its `bodies` rows back instead of staying token soup.
  *
+ * ## `backfill` is a third question, and it is the one that can finish
+ * `hasDocument` compares a provider revision; it cannot see that a row's **readable
+ * body** is missing (`bodies` is a later table, and those rows carry a revision that
+ * never moved). So a repair run built on `force` re-reads the *same* prefix of the
+ * corpus on every call: with a byte ceiling below the whole space, each call stops at
+ * the same file, `unchanged` stays 0 and the index never advances — measured on a
+ * real space as `documents 1799 / bodies 543`, forever.
+ *
+ * `backfill: true` asks the other question (`index.hasBody(id)`), so a document that
+ * already has a body counts as `unchanged` **without being re-read**, and every call
+ * spends its budget on documents that still need one. Repeated calls therefore walk
+ * forward and terminate. It is deliberately a *separate* option from `force`, which
+ * keeps its old meaning (unconditional re-read) for rebuilds and debugging; when
+ * `force` is set it wins and `backfill` is not consulted.
+ *
  * ## Narrowing a run to a few files
  * `onlyFileNames` is a `Set` of file **display names**: when it is given, every other
  * file the walk meets is not even considered (it is never downloaded, extracted or
@@ -433,6 +448,9 @@ function directoryIdOf(context) {
  *   omitted means every file the walk meets
  * @param {boolean} [options.force] skip the `hasDocument` probe and push the write
  *   through the store's no-op fast path (a genuine re-read; defaults to `false`)
+ * @param {boolean} [options.backfill] re-read **only** the documents whose readable
+ *   body (`bodies` row) is missing; a document that already has one is counted as
+ *   `unchanged` and not re-read (defaults to `false`)
  * @param {AbortSignal} [options.signal]
  * @param {() => number} [options.now] injected clock (epoch ms)
  * @returns {Promise<{documents: number, filesSeen: number, bytesRead: number,
@@ -451,6 +469,7 @@ export async function ingestKnowledgeRoot({
   limits = KB_INGEST_LIMITS,
   onlyFileNames,
   force,
+  backfill,
   signal,
   now = Date.now,
 } = {}) {
@@ -468,10 +487,14 @@ export async function ingestKnowledgeRoot({
   if (force !== undefined && force !== null && typeof force !== 'boolean') {
     throw invalidArgument('invalid-force', 'force must be a boolean.');
   }
+  if (backfill !== undefined && backfill !== null && typeof backfill !== 'boolean') {
+    throw invalidArgument('invalid-backfill', 'backfill must be a boolean.');
+  }
   // `null` and `undefined` both mean "no name filter". An empty Set is *not* the same
   // thing: it means "no file matches", which is a legitimate and cheap answer.
   const wantedNames = onlyFileNames instanceof Set ? onlyFileNames : null;
   const forced = force === true;
+  const backfilling = backfill === true;
   const readLimitFor = typeof readLimitOf === 'function'
     ? (item) => readLimitOf(item)
     : () => KB_EXTRACT_LIMITS.maxTextBytes;
@@ -561,13 +584,30 @@ export async function ingestKnowledgeRoot({
     }
 
     const revision = revisionOf(item, runStamp);
-    // `force` is the caller's answer to "the stored copy is what is wrong": the probe
-    // can only compare the provider's revision, which is unchanged by a parser or a
-    // schema repair, so a forced run must not consult it at all.
-    if (!forced && index.hasDocument({ documentId: item.id, revision }) === true) {
-      skipped.unchanged += 1;
-      documents += 1;
-      continue;
+    // 两个探针，二选一，**不是叠加**——顺序就是语义：
+    //
+    // 1. `force` —— 调用方说"库里存着的那份是错的"，所以 provider 的 revision 与已存
+    //    的正文都不许用来跳过这次读。这是调试/重建用的旧含义，**不得**改。
+    // 2. 否则：`backfill` 在且索引真的能回答时用**回填探针**（`bodies` 行在不在），
+    //    其余情况才退回原来的续跑探针（`hasDocument`，比 revision）。
+    //
+    // 为什么是二选一而不是"先问正文、再问 revision"：`hasDocument` 对缺正文的文档
+    // 一定答「已索引」（行在，revision 也没动），把它留在回填路径里就等于一篇都不读
+    // ——那正是真机上的缺陷本身。注入的假件可能只有 `hasDocument`/`upsertDocument`，
+    // 所以这里按 `typeof` 降级：没有 `hasBody` 时退回续跑探针，而不是直接抛。
+    if (!forced) {
+      if (backfilling && typeof index.hasBody === 'function') {
+        if (index.hasBody(item.id) === true) {
+          skipped.unchanged += 1;
+          documents += 1;
+          continue;
+        }
+        // 缺正文：落到下面的读取。绝不能在这里再问 `hasDocument`。
+      } else if (index.hasDocument({ documentId: item.id, revision }) === true) {
+        skipped.unchanged += 1;
+        documents += 1;
+        continue;
+      }
     }
 
     let bytes;
@@ -635,7 +675,15 @@ export async function ingestKnowledgeRoot({
         // The store's second guard: its `(revision, parserVersion)` no-op path would
         // otherwise throw this fresh text away, which is exactly the repair `force`
         // was asked to perform.
-        ...(forced ? { rewrite: true } : {}),
+        //
+        // `backfill` needs it for the *same* reason, and forgetting it is a silent
+        // half-fix: the document it re-reads has an unchanged revision (that is why
+        // the resume probe would have skipped it) and a current parserVersion, so the
+        // store's fast path would accept the write as "nothing changed" and never
+        // touch `bodies` — the re-download would cost bytes and leave the index
+        // exactly as unreadable as before. Asserted by "bodies 严格增长" in
+        // `test/kb-ingest.test.mjs`.
+        ...(forced || backfilling ? { rewrite: true } : {}),
       });
     } catch (error) {
       throwIfAborted(signal);

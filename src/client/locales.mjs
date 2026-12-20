@@ -81,12 +81,14 @@ export const en = Object.freeze({
   kbFullSyncTitle: 'Index maintenance',
   kbFullSyncButton: 'Full sync now',
   kbFullSyncBusy: 'Syncing…',
-  kbFullSyncDescription: 'A full sync runs automatically once a week; to rebuild right now, use the button above.',
+  kbFullSyncDescription: 'A full sync runs automatically once a week; to run one right now, use the button above.',
   kbFullSyncUnsupported: 'This Host does not support a manual full sync.',
   kbFullSyncDone: 'Full sync finished: {documents} document(s), {failures} failure(s).',
+  // 见 zh 的同名注释：一次没跑完时不用上面那句（"finished" 是假的），只说处理了多少。
+  kbFullSyncProgress: 'This run processed: {documents} document(s), {failures} failure(s).',
   kbFullSyncFailed: 'Full sync failed ({code}).',
   kbFullSyncRunning: 'A full sync is already running; try again later.',
-  kbFullSyncContinues: 'This run reached its per-run limit, so some documents are still pending; run it again to continue.',
+  kbFullSyncContinues: 'This run reached its per-run limit, so some documents are still pending; the next run continues from the unprocessed part.',
   // 「知识库来源」——用户面只出现空间名字、目录和是否生效；Grant/scope/callerId 这些
   // 后台概念不进入任何一条文案（旧编辑器仍留在页面下方，但不需要用户理解它）。
   sourcesTitle: 'Knowledge sources',
@@ -368,12 +370,17 @@ export const zh = Object.freeze({
   kbFullSyncTitle: '索引维护',
   kbFullSyncButton: '立即全量同步',
   kbFullSyncBusy: '同步中…',
-  kbFullSyncDescription: '每周自动同步一次全量；如需立即重建，可点上面的按钮。',
+  kbFullSyncDescription: '每周自动同步一次全量；如需立即补跑，可点上面的按钮。',
   kbFullSyncUnsupported: '当前 Host 不支持手工全量同步',
   kbFullSyncDone: '全量同步完成：文档 {documents} 份，失败 {failures} 份。',
+  // 一次没跑完时**不许**用上面那句：真机上它曾把「本次截断在第 541 篇」显示成
+  // 「全量同步完成」，而下面的继续句又承诺「再点一下就能多处理一批」——两句都是假的
+  // （当时每次调用都从头重读同一批）。现在 mode:'full' 是会推进的回填，下面这句只说
+  // 事实，承诺部分交给 kbFullSyncContinues，且措辞对齐真实行为。
+  kbFullSyncProgress: '本次已处理：文档 {documents} 份，失败 {failures} 份。',
   kbFullSyncFailed: '全量同步失败（{code}）。',
   kbFullSyncRunning: '已有一次全量同步在进行中，请稍后再试。',
-  kbFullSyncContinues: '本次运行已到单次上限，仍有文档未处理；再次点击可继续。',
+  kbFullSyncContinues: '本次运行已到单次上限，仍有文档未处理；下一次运行会从未处理的部分继续。',
   // 「知识库来源」——用户面只出现空间名字、目录和是否生效；Grant/scope/callerId 这些
   // 后台概念不进入任何一条文案（旧编辑器仍留在页面下方，但不需要用户理解它）。
   sourcesTitle: '知识库来源',

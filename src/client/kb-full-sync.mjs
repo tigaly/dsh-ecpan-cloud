@@ -201,10 +201,19 @@ export function KbFullSyncCard({ cloud, t: suppliedT, locale = 'zh' }) {
         tone: 'success',
         counts,
         continues,
-        message: t('kbFullSyncDone', {
-          documents: counts.documents ?? '?',
-          failures: counts.failures ?? '?',
-        }),
+        // `continues: true` 时**绝不能**用 `kbFullSyncDone`：那句里有"完成/finished"，
+        // 而一次被单次上限截断的运行没有完成任何东西。真机上它把「截断在第 541 篇」
+        // 显示成「全量同步完成：文档 541 份」，正好是这个缺陷骗人的那一半。
+        // 截断时只说这次处理了多少（事实），承诺交给下面那行继续句。
+        message: continues
+          ? t('kbFullSyncProgress', {
+            documents: counts.documents ?? '?',
+            failures: counts.failures ?? '?',
+          })
+          : t('kbFullSyncDone', {
+            documents: counts.documents ?? '?',
+            failures: counts.failures ?? '?',
+          }),
       });
     } catch (error) {
       if (!mounted.current) return;

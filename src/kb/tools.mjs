@@ -220,8 +220,10 @@ const KB_INDEX_PARAMETERS = deepFreeze({
       type: 'string',
       enum: ['incremental', 'full'],
       description: 'incremental（默认）：已入库且 revision 未变的文档不再下载。'
-        + 'full：跳过"未变就跳过"的检查，强制重新下载并重新写库，用于回填旧的正文'
-        + '（老索引只有检索词、没有可读原文）或修复正文质量；与 paths 一起用时只强制重读指定的那几个文件。',
+        + 'full：回填——只重新下载"还缺可读正文"的文档（老索引只有检索词、没有可读原文的那批），'
+        + '已经有正文的文档算 unchanged、不再重读。一次跑不完时 continues 为 true，'
+        + '下一次运行会从未处理的部分继续，所以对同一批文档重复调用是推进而不是重做；'
+        + '与 paths 一起用时只回填指定的那几个文件。',
     },
   },
   required: [],
@@ -439,7 +441,8 @@ export function createKbToolDefinitions({
         + '单次最多新增 chunk 个文档（默认 120，上限 500），未跑完时结果里的 continues 为 true，'
         + '按 chunk 再调用几次即可继续推进同一批资料。'
         + '只更新命中里的某几个文件时传 paths（照抄命中的 path），不必整棵树重走；'
-        + '需要强制重读已入库的文档（例如老索引没有可读正文、只能用检索词拼出来）时传 mode:"full"。'
+        + '需要回填已入库但还没有可读正文的文档（例如老索引只能用检索词拼出来）时传 mode:"full"：'
+        + '它只重读缺正文的那批，已有正文的算 unchanged，所以重复调用会一路推进而不是反复重做同一批。'
         + '它会真实下载并解析文件，比检索昂贵得多，索引已建好且结果未被截断时不要反复调用。'
         + `${hint}`,
       parameters: KB_INDEX_PARAMETERS,

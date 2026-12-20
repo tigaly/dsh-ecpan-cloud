@@ -257,6 +257,21 @@ function forceOf(value) {
   return value;
 }
 
+/**
+ * Validate `ingest({ backfill })`: absent is `false`, anything non-boolean is refused.
+ *
+ * The same rule as `force`, for the same reason: reading `'yes'` as `true` would turn
+ * a typo into "re-read the whole corpus", and reading it as `false` would silently
+ * keep the index incomplete while every call reports a clean run.
+ */
+function backfillOf(value) {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== 'boolean') {
+    throw invalidArgument('invalid-backfill', 'backfill must be a boolean.');
+  }
+  return value;
+}
+
 /** `group-disk-<groupId>[-<dirId>]`, the root id `cloud/knowledge.mjs` mints. */
 const GROUP_DISK_ROOT_ID = /^group-disk-([0-9]{1,32})(?:-(.+))?$/u;
 const GROUP_SPACE_ROOT_ID = /^group-([0-9]{1,32})(?:-(.+))?$/u;
@@ -754,8 +769,14 @@ export async function openKnowledgeIndexForRoot({
    * refused argument must not leave a file behind that a later search reads as
    * "built but empty".
    *
+   * `options.backfill` is the third request: re-read **only** the documents whose
+   * readable body is still missing, so repeated runs advance through a corpus bigger
+   * than one run's budget instead of re-reading the same prefix (see `ingest.mjs`).
+   * It is what `mode:'full'` means; `force` keeps its own meaning (unconditional
+   * re-read for a rebuild).
+   *
    * @param {{chunk?: number, onlyFileNames?: Set<string>, force?: boolean,
-   *   signal?: AbortSignal}} [options]
+   *   backfill?: boolean, signal?: AbortSignal}} [options]
    */
   async function ingest(options = {}) {
     assertOpen();
@@ -764,6 +785,7 @@ export async function openKnowledgeIndexForRoot({
     const chunk = chunkOf(options?.chunk);
     const onlyFileNames = onlyFileNamesOf(options?.onlyFileNames);
     const force = forceOf(options?.force);
+    const backfill = backfillOf(options?.backfill);
     if (target.kind !== undefined && target.kind !== 'group-disk') {
       throw new KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'unsupported-root-kind');
     }
@@ -815,6 +837,12 @@ export async function openKnowledgeIndexForRoot({
       readFile: readDocument,
       index: {
         hasDocument: (input) => active.hasDocument(input),
+        // 回填探针：真 store 上一定存在，但这里仍按 `typeof` 转发而不是无条件挂上去，
+        // 因为「索引表面可以是任何实现了 hasDocument/upsertDocument 的对象」是这个
+        // 服务的既有约定，回填不该成为第一个破坏它的调用方。
+        ...(typeof active.hasBody === 'function'
+          ? { hasBody: (documentId) => active.hasBody(documentId) }
+          : {}),
         upsertDocument: (input) => {
           // `input` is forwarded verbatim, and that includes the `dirId` the ingest
           // learned from the walk: this wrapper may decorate the store's answer with
@@ -834,6 +862,7 @@ export async function openKnowledgeIndexForRoot({
       ...(readLimitOf === null ? {} : { readLimitOf }),
       ...(onlyFileNames === undefined ? {} : { onlyFileNames }),
       ...(force ? { force: true } : {}),
+      ...(backfill ? { backfill: true } : {}),
       limits: runLimits,
       ...(runSignal === undefined || runSignal === null ? {} : { signal: runSignal }),
       now,

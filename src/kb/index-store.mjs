@@ -716,6 +716,7 @@ const SEARCH_SQL = `
  *   upsertDocument: (input: object) => {documentId: string, changed: boolean, indexed: boolean, chunks: number},
  *   search: (input: object) => {documentId: string, revision: any, title: string, path: string, dirId?: string, score: number}[],
  *   hasDocument: (input: object) => boolean,
+ *   hasBody: (documentId: string|number) => boolean,
  *   documentsAtPath: (path: string) => object[],
  *   progress: () => {documents: number, chunks: number, updatedAt: number|null},
  *   close: () => void,
@@ -790,6 +791,9 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
     // ordering the ingest assigned, so a join here reproduces the extracted text.
     chunksOf: db.prepare('SELECT body FROM chunks WHERE documentId = ? ORDER BY seq ASC'),
     getBody: db.prepare('SELECT text, updatedAt FROM bodies WHERE documentId = ?'),
+    // 只问"这行在不在"，不取正文：回填探针要为每一篇已索引文档问一次，把 20 万字的
+    // 正文搬进内存只为判一个布尔值是纯浪费（`SELECT 1 … LIMIT 1` 走主键索引即返回）。
+    hasBody: db.prepare('SELECT 1 AS present FROM bodies WHERE documentId = ? LIMIT 1'),
     deleteBody: db.prepare('DELETE FROM bodies WHERE documentId = ?'),
     upsertBody: db.prepare(`
       INSERT INTO bodies (documentId, text, updatedAt) VALUES (?, ?, ?)
@@ -1042,6 +1046,30 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
     return row.revision === canonicalRevision(revision);
   }
 
+  /**
+   * 回填探针：这个文档的**可读正文**（`bodies` 行）在不在？
+   *
+   * 它和 {@link hasDocument} 回答的是**两个不同的问题**，而 `mode:'full'` 以前拿后者
+   * 回答前者。`hasDocument` 只比较 provider 的 revision，它对「行在、但正文是空的或
+   * 不存在的」这种状态**无从判断**：
+   *
+   * - `bodies` 表是后加的，早于它的索引只有检索词汤（`bodyFor` 的 `degraded: true`），
+   *   这些行的 revision 与刚抓回来的一模一样；
+   * - 于是"把缺正文的文档补上"这个动作一旦用 `hasDocument` 当探针，答案永远是
+   *   「不用读」——这正是真机上 1799 篇文档只有 543 篇有正文、`bodies` 再也长不上去
+   *   的那一半原因（另一半是 `force` 让每次调用都从头重读同一批）。
+   *
+   * 因此回填必须问这一行在不在，而不是问 revision 变没变。
+   *
+   * @param {string|number} documentId cloud document id
+   * @returns {boolean} `bodies` 表里有这一行
+   */
+  function hasBody(documentId) {
+    assertOpen();
+    const id = documentIdOf(documentId);
+    return statements.hasBody.get(id) !== undefined;
+  }
+
   /** Index size and the last write, for a panel or a progress line. */
   function progress() {
     assertOpen();
@@ -1134,6 +1162,7 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
     upsertDocument,
     search,
     hasDocument,
+    hasBody,
     documentFor,
     documentsAtPath,
     bodyFor,

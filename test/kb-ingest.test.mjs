@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
-import { openKbIndex, spaceKeyOf } from '../src/kb/index-store.mjs';
+import { kbIndexPath, openKbIndex, spaceKeyOf } from '../src/kb/index-store.mjs';
 import { ingestKnowledgeRoot } from '../src/kb/ingest.mjs';
 import {
   KB_EXTRACT_LIMITS,
@@ -66,7 +67,7 @@ async function tempIndex(t) {
 
 /** Counts the two index calls a resume probe is made of. */
 function countingIndex(index) {
-  const counts = { upsert: 0, hasDocument: 0 };
+  const counts = { upsert: 0, hasDocument: 0, hasBody: 0 };
   return {
     counts,
     handle: {
@@ -78,8 +79,34 @@ function countingIndex(index) {
         counts.hasDocument += 1;
         return index.hasDocument(input);
       },
+      hasBody(documentId) {
+        counts.hasBody += 1;
+        return index.hasBody(documentId);
+      },
     },
   };
+}
+
+/**
+ * 把几个文档的**可读正文**从真索引里删掉，模拟 `bodies` 表引入之前建出来的索引。
+ *
+ * 这是真机缺陷的真实形状：`documents` 里行齐全、revision 也没动，但 `bodies` 缺行。
+ * `upsertDocument` 永远会顺手写正文，所以「行在、正文不在」这个状态只能直接落到
+ * SQLite 文件上造出来——用假 store 造它只会测到假件，测不到真探针。
+ */
+function dropBodies(dataDir, documentIds) {
+  const db = new DatabaseSync(kbIndexPath({ dataDir, spaceKey: spaceKeyOf(SPACE) }));
+  try {
+    const remove = db.prepare('DELETE FROM bodies WHERE documentId = ?');
+    for (const id of documentIds) remove.run(id);
+  } finally {
+    db.close();
+  }
+}
+
+/** 真索引里现在有正文的文档数（按 `hasBody` 数，不读正文）。 */
+function bodyCount(index, documentIds) {
+  return documentIds.filter((id) => index.hasBody(id) === true).length;
 }
 
 function fakeMd5(seed) {
@@ -157,7 +184,7 @@ function readerFor(files) {
 }
 
 function ingest(index, {
-  layout, files, root = GROUP, limits, signal, extract, onlyFileNames, force,
+  layout, files, root = GROUP, limits, signal, extract, onlyFileNames, force, backfill,
 }) {
   const disk = fakeDisk(layout);
   const reader = readerFor(files);
@@ -172,6 +199,7 @@ function ingest(index, {
     ...(extract === undefined ? {} : { extract }),
     ...(onlyFileNames === undefined ? {} : { onlyFileNames }),
     ...(force === undefined ? {} : { force }),
+    ...(backfill === undefined ? {} : { backfill }),
   });
   return { run, disk, reader };
 }
@@ -454,6 +482,197 @@ test('force 跳过续跑探针：unchanged 文档被重读并真正重写（bodi
     return true;
   });
   assert.deepEqual(refused.reader.calls, []);
+});
+
+// ---------------------------------------------------------------------------
+// Case 3d: `backfill` — the repair probe that can actually finish.
+// ---------------------------------------------------------------------------
+
+/**
+ * A store double shaped like a real one: every id in `indexed` already has a row, and
+ * only the ids in `bodiesWithText` have a readable body.
+ *
+ * `hasDocument` answers **true for every indexed id** — that is not a convenience, it
+ * is the defect: a row that predates the `bodies` table carries the current revision,
+ * so the resume probe says "indexed, skip" about a document nobody can read.
+ */
+function fakeIndexedStore({ indexed, bodiesWithText }) {
+  const counts = { upsert: 0, hasDocument: 0, hasBody: 0 };
+  const handle = {
+    upsertDocument() {
+      counts.upsert += 1;
+      return { changed: true, indexed: true, chunks: 1 };
+    },
+    hasDocument(input) {
+      counts.hasDocument += 1;
+      return indexed.has(String(input?.documentId)) === true;
+    },
+    hasBody(documentId) {
+      counts.hasBody += 1;
+      return bodiesWithText.has(String(documentId));
+    },
+  };
+  return { counts, handle };
+}
+
+test('backfill 只补缺正文：只有 1 篇有正文 → reader 只被调 2 次、那 1 篇计 unchanged', async () => {
+  const layout = {
+    [GROUP]: [
+      diskItem({ id: 'f-1', name: '甲.txt' }),
+      diskItem({ id: 'f-2', name: '乙.txt' }),
+      diskItem({ id: 'f-3', name: '丙.txt' }),
+    ],
+  };
+  const files = {
+    'f-1': { text: '甲正文：正文已存在的文档。' },
+    'f-2': { text: '乙正文：缺正文的文档之一。' },
+    'f-3': { text: '丙正文：缺正文的文档之二。' },
+  };
+  const store = fakeIndexedStore({
+    indexed: new Set(['f-1', 'f-2', 'f-3']),
+    // 三篇都已索引，只有 f-1 有可读正文。
+    bodiesWithText: new Set(['f-1']),
+  });
+
+  const { run, reader } = ingest(store.handle, { layout, files, backfill: true });
+  const result = await run();
+
+  assert.deepEqual(reader.calls, ['f-2', 'f-3'], '只重读缺正文的两篇，f-1 不得被下载');
+  assert.equal(result.skipped.unchanged, 1, '已有正文的那篇必须计 unchanged');
+  assert.equal(result.documents, 3, 'unchanged 仍计入覆盖数（与既有语义一致）');
+  assert.equal(result.bytesRead > 0, true, '两篇缺正文的真的读了');
+  assert.equal(store.counts.upsert, 2, '回填写入两篇');
+  assert.equal(store.counts.hasBody, 3, '每篇都要问一次正文在不在');
+  // 关键：回填路径**不能**退回 `hasDocument`。它对这 3 篇全答「已索引」，
+  // 一退回去就变成 0 次读取，也就是真机上那个「永远补不完」。
+  assert.equal(store.counts.hasDocument, 0, '回填时不得再问 hasDocument');
+  assert.deepEqual(result.failures, []);
+});
+
+test('backfill 在没有 hasBody 的假件上降级到续跑探针，而不是抛', async () => {
+  // 注入的索引可能只实现了 hasDocument/upsertDocument（历史契约）。回填必须按
+  // `typeof index.hasBody === 'function'` 降级，不能因为少一个方法就把整个抓取打断。
+  const counts = { hasDocument: 0, upsert: 0 };
+  const bareIndex = {
+    hasDocument(input) {
+      counts.hasDocument += 1;
+      return ['f-1', 'f-2', 'f-3'].includes(String(input?.documentId));
+    },
+    upsertDocument() {
+      counts.upsert += 1;
+      return { changed: true, indexed: true, chunks: 1 };
+    },
+  };
+  const { run, reader } = ingest(bareIndex, {
+    layout: {
+      [GROUP]: [
+        diskItem({ id: 'f-1', name: '甲.txt' }),
+        diskItem({ id: 'f-2', name: '乙.txt' }),
+        diskItem({ id: 'f-3', name: '丙.txt' }),
+      ],
+    },
+    files: {
+      'f-1': { text: '甲正文' },
+      'f-2': { text: '乙正文' },
+      'f-3': { text: '丙正文' },
+    },
+    backfill: true,
+  });
+
+  const result = await run();
+  assert.equal(result.skipped.unchanged, 3, '没有 hasBody 时退回续跑探针，三篇都算 unchanged');
+  assert.deepEqual(reader.calls, [], '降级路径不得凭空重读');
+  assert.equal(counts.hasDocument, 3);
+  assert.equal(counts.upsert, 0);
+
+  // 非布尔的 backfill 是具名拒绝，不是"读成真"。
+  const refused = ingest(bareIndex, { layout: { [GROUP]: [] }, files: {}, backfill: 'yes' });
+  await assert.rejects(refused.run, (error) => {
+    assert.equal(error.code, 'KB_INGEST_INVALID_ARGUMENT');
+    assert.equal(error.reason, 'invalid-backfill');
+    return true;
+  });
+});
+
+test('backfill 可续跑：真索引 + 上限截断，连续两次调用读到不重叠的文档、bodies 严格增长', async (t) => {
+  const { index, dataDir } = await tempIndex(t);
+  const ids = ['f-1', 'f-2', 'f-3', 'f-4', 'f-5', 'f-6'];
+  const layout = {
+    [GROUP]: ids.map((id, position) => diskItem({ id, name: `文档${position + 1}.txt` })),
+  };
+  // 每篇都超过单次字节上限，所以一次调用只读得动一篇 —— 这是真机
+  // `documents 541 / bytesRead 268MB / continues true` 的缩影。
+  const files = Object.fromEntries(ids.map((id, position) => [id, {
+    text: `文档编号第${position + 1}号：` + 'b'.repeat(900),
+  }]));
+  const limits = { maxBytes: 900 };
+
+  // 1) 先建出一份"行齐全"的索引（六篇都有正文）。
+  assert.equal((await ingest(index, { layout, files }).run()).documents, 6);
+  assert.equal(bodyCount(index, ids), 6, '前置：六篇此时都有正文');
+
+  // 2) 把前三篇的正文删掉 —— `bodies` 表引入之前建的索引就是这个形状。
+  dropBodies(dataDir, ['f-1', 'f-2', 'f-3']);
+  assert.equal(bodyCount(index, ids), 3, '前置：只剩三篇有正文');
+
+  // 3) 每次调用只推进一篇，正文行数必须逐次 +1，且读到的是**新**文档。
+  const runs = [];
+  let previousBodies = bodyCount(index, ids);
+  for (let round = 0; round < 3; round += 1) {
+    const attempt = ingest(index, { layout, files, backfill: true, limits });
+    const outcome = await attempt.run();
+    const bodies = bodyCount(index, ids);
+    runs.push({ calls: [...attempt.reader.calls], documents: outcome.documents, bodies, truncated: outcome.truncated });
+    assert.ok(bodies > previousBodies,
+      `第 ${round + 1} 次调用后正文数必须严格增长：${previousBodies} → ${bodies}`);
+    previousBodies = bodies;
+  }
+
+  // 两次调用读到的是**不同**文档：这就是"再点一次继续推进"，而不是重做同一批。
+  assert.deepEqual(runs[0].calls, ['f-1'], '第一次只读第一篇（每次只够读一篇）');
+  assert.deepEqual(runs[1].calls, ['f-2'], '第二次从下一篇继续，而不是再读一遍 f-1');
+  assert.deepEqual(runs[2].calls, ['f-3']);
+  assert.deepEqual(runs[0].calls.filter((id) => runs[1].calls.includes(id)), [],
+    '两次读到的文档集合不得重叠');
+  assert.deepEqual(runs.map((entry) => entry.bodies), [4, 5, 6], '正文行数逐次 +1');
+  assert.deepEqual(runs.map((entry) => entry.documents), [1, 2, 3],
+    'documents 是覆盖数：本次读到第几篇（含 unchanged）');
+  assert.equal(runs[0].truncated, true, '单次上限内没走完 → 仍然报 continues');
+
+  // 4) 缺正文的都补齐之后再跑一次：一篇都不读、不再截断 —— 这才是"跑完了"。
+  const settled = ingest(index, { layout, files, backfill: true, limits });
+  const done = await settled.run();
+  assert.deepEqual(settled.reader.calls, [], '全部有正文时回填不得再读任何文件');
+  assert.equal(done.truncated, false, '没有待回填的文档时不再截断');
+  assert.equal(done.documents, 6, '六篇全部计入覆盖数');
+  assert.equal(bodyCount(index, ids), 6, '六篇正文全部补齐');
+});
+
+test('force 旧语义不变：全部已有正文也照样全部重读，而 backfill 一篇都不读', async (t) => {
+  const { index } = await tempIndex(t);
+  const ids = ['f-1', 'f-2', 'f-3'];
+  const layout = { [GROUP]: ids.map((id, position) => diskItem({ id, name: `保留${position + 1}.txt` })) };
+  const files = Object.fromEntries(ids.map((id, position) => [id, { text: `保留正文第${position + 1}号` }]));
+
+  assert.equal((await ingest(index, { layout, files }).run()).documents, 3);
+  assert.equal(bodyCount(index, ids), 3, '前置：三篇都有正文');
+
+  // 同一份状态、两个指令，行为必须相反 —— 这就是"force 没被这次改动顺手改掉"。
+  const backfilled = ingest(index, { layout, files, backfill: true });
+  const skipped = await backfilled.run();
+  assert.deepEqual(backfilled.reader.calls, [], 'backfill：全部已有正文 → 一篇都不重读');
+  assert.equal(skipped.skipped.unchanged, 3);
+
+  const forced = ingest(index, { layout, files, force: true });
+  const reread = await forced.run();
+  assert.deepEqual(forced.reader.calls, ids, 'force：无条件重读全部，与正文在不在无关');
+  assert.equal(reread.skipped.unchanged, 0, 'force 不得把任何文档算成 unchanged');
+  assert.equal(reread.bytesRead > 0, true);
+
+  // force 与 backfill 同时给出时 force 赢（重建优先于回填）。
+  const both = ingest(index, { layout, files, force: true, backfill: true });
+  await both.run();
+  assert.deepEqual(both.reader.calls, ids, 'force 与 backfill 同时给出时按 force 全读');
 });
 
 // ---------------------------------------------------------------------------

@@ -102,7 +102,7 @@ export async function apply(ctx) {
 
 ### 知识库全量同步
 
-- **手工全量**（面板按钮）走 Remote 端点 `kbIndexFull`：一次 `mode:'full'` 抓取（强制重读、跳过 unchanged 探针），返回 `{ documents, failures, continues }`。已有一次全量在跑时**立即**返回 `{ busy: true }`，不叠加第二次抓取；失败只给稳定码（`KB_INDEX_UNAVAILABLE`、`KB_INDEX_ROOT_UNAVAILABLE` 等），不透出 provider 原文。
+- **手工全量**（面板按钮）走 Remote 端点 `kbIndexFull`：一次 `mode:'full'` 抓取，即**回填**——只重读还缺可读正文（`bodies` 行）的文档，已有正文的计 `unchanged` 且不再重读，所以对同一批资料反复点会一路推进直到跑完（`continues: true` 表示本次没跑完，下一次从未处理的部分继续）。返回 `{ documents, failures, continues }`。已有一次全量在跑时**立即**返回 `{ busy: true }`，不叠加第二次抓取；失败只给稳定码（`KB_INDEX_UNAVAILABLE`、`KB_INDEX_ROOT_UNAVAILABLE` 等），不透出 provider 原文。注意：`force: true` 是另一个指令（无条件重读全部，重建/调试用），`mode:'full'` 不再等价于它。
 - **每周自动全量**：安装在 `ctx` 上注册一个周期任务，间隔常量 `KB_WEEKLY_SYNC_MS = 7 * 24 * 3600 * 1000`。**安装阶段不跑、不抓、不发任何请求**，第一次执行只发生在第一个周期到期时。每次触发都以稳定码 `kb-weekly-sync` 记日志（开始 / 完成含三个总量 / 因已有全量在跑而跳过 / 失败含稳定码）。
 - **关闭方式**：插件配置 `kbWeeklySync: false`，或环境变量 `ECPAN_KB_WEEKLY_SYNC=0|false|off|no`。关闭后连定时器都不注册。
 - 手工全量与每周任务共用同一个 single-flight runner（`src/kb/full-sync.mjs`），并且与 `kb_index`、`/kb index` 共用**同一条**抓取入口（`createKbRootIndexer` → `ingestGrantedRoots`）：授权仍然是 Grant 的，`rootIds` 只是收窄范围，不会放宽它。

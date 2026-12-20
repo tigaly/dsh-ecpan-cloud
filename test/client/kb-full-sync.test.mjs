@@ -247,7 +247,7 @@ test('Host 回答 { busy: true } 时不得报成功：显示"已在跑"，按钮
   assert.doesNotMatch(JSON.stringify(tree.toJSON()), /全量同步完成/u, '并发保护命中时不得显示"完成"');
 });
 
-test('continues: true 时数字照报，但必须多说一句"还没跑完"', async (t) => {
+test('continues: true 时数字照报，但不得承诺"再次点击可继续"，也不得说"完成"', async (t) => {
   const cloud = {
     async kbIndexFull() { return { ok: true, value: { documents: 120, failures: 0, continues: true } }; },
   };
@@ -256,7 +256,40 @@ test('continues: true 时数字照报，但必须多说一句"还没跑完"', as
   await act(() => one(tree, 'kb-full-sync-button').props.onClick());
 
   assert.match(textOf(one(tree, 'kb-full-sync-feedback')), /120/u);
-  assert.match(textOf(one(tree, 'kb-full-sync-continues')), /再次点击可继续/u);
+  // 真机实测：第 1 次 documents 541、第 2 次 534、unchanged 恒 0 —— 当时"再点一下就能
+  // 多处理一批"是假的（每次调用都从头重读同一批）。语义修好之后承诺是真的，但这句
+  // 文案当时骗过人，所以它必须换成一个**只描述事实**的说法。
+  assert.match(textOf(one(tree, 'kb-full-sync-continues')), /下一次运行会从未处理的部分继续/u);
+
+  const rendered = JSON.stringify(tree.toJSON());
+  assert.doesNotMatch(rendered, /再次点击可继续/u, '不得再承诺"再点一下就能多处理一批"');
+  assert.doesNotMatch(rendered, /run it again/iu);
+  // 一次被单次上限截断的运行没有完成任何东西：不许出现"完成"/"complete"。
+  assert.doesNotMatch(rendered, /完成/u, 'continues 时不得出现"完成"');
+  assert.doesNotMatch(rendered, /complete|finished/iu, 'continues 时不得出现 complete/finished');
+  // 但它仍然必须报出这次到底处理了多少（事实），而不是只留一句"还没跑完"。
+  assert.match(rendered, /本次已处理/u);
+});
+
+test('continues: true 的英文渲染同样不得出现 run it again / complete / finished', async (t) => {
+  const cloud = {
+    async kbIndexFull() { return { ok: true, value: { documents: 7, failures: 1, continues: true } }; },
+  };
+  const tree = await render(t, card(cloud, 'en'));
+
+  await act(() => one(tree, 'kb-full-sync-button').props.onClick());
+
+  const rendered = JSON.stringify(tree.toJSON());
+  assert.match(textOf(one(tree, 'kb-full-sync-feedback')), /7/u);
+  assert.doesNotMatch(rendered, /run it again/iu);
+  assert.doesNotMatch(rendered, /complete|finished/iu);
+  assert.match(textOf(one(tree, 'kb-full-sync-continues')), /the next run continues/u);
+  // 没截断时仍然说 finished —— 那一次是真的完成了，这句话不是缺陷。
+  const done = { async kbIndexFull() { return { ok: true, value: { documents: 7, failures: 1, continues: false } }; } };
+  const doneTree = await render(t, card(done, 'en'));
+  await act(() => one(doneTree, 'kb-full-sync-button').props.onClick());
+  assert.match(JSON.stringify(doneTree.toJSON()), /finished/iu);
+  assert.equal(byTestId(doneTree, 'kb-full-sync-continues').length, 0, '没截断时不该有继续句');
 });
 
 test('读不到 documents / failures 时显示 ?，不显示 0', async (t) => {
@@ -372,7 +405,8 @@ test('卡片 DOM 里不得出现 b/strong 或内联 font-weight；源码里不�
 
 test('中英文新增的键完全一致，且周期那句在两种语言里都在', () => {
   for (const key of ['kbFullSyncTitle', 'kbFullSyncButton', 'kbFullSyncBusy', 'kbFullSyncDescription',
-    'kbFullSyncUnsupported', 'kbFullSyncDone', 'kbFullSyncFailed', 'kbFullSyncRunning', 'kbFullSyncContinues']) {
+    'kbFullSyncUnsupported', 'kbFullSyncDone', 'kbFullSyncFailed', 'kbFullSyncRunning', 'kbFullSyncContinues',
+    'kbFullSyncProgress']) {
     assert.equal(Object.hasOwn(zh, key), true, `zh 缺 ${key}`);
     assert.equal(Object.hasOwn(en, key), true, `en 缺 ${key}`);
   }
@@ -380,6 +414,13 @@ test('中英文新增的键完全一致，且周期那句在两种语言里都�
   assert.match(zh.kbFullSyncDescription, /每周自动同步一次全量/u);
   assert.match(en.kbFullSyncDescription, /once a week/u);
   assert.equal(translator('zh')('kbFullSyncDone', { documents: 3, failures: 1 }), '全量同步完成：文档 3 份，失败 1 份。');
+  // 截断时用的那句只说事实：既没有"完成"，也没有"再点一下就能多处理一批"。
+  assert.match(translator('zh')('kbFullSyncProgress', { documents: 3, failures: 1 }), /本次已处理/u);
+  assert.doesNotMatch(translator('zh')('kbFullSyncProgress', { documents: 3, failures: 1 }), /完成/u);
+  assert.doesNotMatch(translator('en')('kbFullSyncProgress', { documents: 3, failures: 1 }), /complete|finished/iu);
+  assert.doesNotMatch(zh.kbFullSyncContinues, /再次点击可继续/u);
+  assert.doesNotMatch(en.kbFullSyncContinues, /run it again/iu);
+  assert.match(zh.kbFullSyncContinues, /下一次运行会从未处理的部分继续/u);
   assert.equal(translator('en')('kbFullSyncFailed', { code: 'KB_INDEX_UNAVAILABLE' }),
     'Full sync failed (KB_INDEX_UNAVAILABLE).');
 });

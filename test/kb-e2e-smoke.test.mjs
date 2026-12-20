@@ -1,11 +1,53 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readdir } from 'node:fs/promises';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { createKbIndexCommand, ingestKnowledgeRootOnce, installKbTools } from '../src/index.mjs';
 import { KB_TOOL_NAMES } from '../src/kb/tools.mjs';
 import { removeDir, tempDir } from './helpers.mjs';
+
+/**
+ * 这个数据目录里那个索引文件 —— 由目录扫描得到，而不是按 spaceKey 重算。
+ *
+ * 重算会把"测试怎么拼 key"变成被测事实的一部分，而这条 seam 只想证明"工具层真的让
+ * 抓取层读/不读了"。一个空间一个文件，所以唯一性由目录本身保证。
+ */
+async function indexFileOf(dataDir) {
+  // 同目录里还躺着 `<key>.excerpts.sqlite`（预览用的旁路文件），它不是索引本体。
+  const entries = (await readdir(join(dataDir, 'kb-index')))
+    .filter((name) => name.endsWith('.sqlite') && !name.includes('.excerpts.'));
+  assert.equal(entries.length, 1, `期望恰好一个索引文件，实际 ${JSON.stringify(entries)}`);
+  return join(dataDir, 'kb-index', entries[0]);
+}
+
+/**
+ * 把若干文档的可读正文从索引里删掉，模拟 `bodies` 表引入**之前**建出来的索引。
+ *
+ * `upsertDocument` 永远会顺手写正文，所以"行在、正文不在"这个状态只能直接落到
+ * SQLite 文件上造；用假 store 造它只会测到假件，测不到真探针。
+ */
+async function dropBodies(dataDir, documentIds) {
+  const db = new DatabaseSync(await indexFileOf(dataDir));
+  try {
+    const remove = db.prepare('DELETE FROM bodies WHERE documentId = ?');
+    for (const id of documentIds) remove.run(id);
+  } finally {
+    db.close();
+  }
+}
+
+/** 这个文档在索引里有没有可读正文（直接看 `bodies` 表，绕开应用层）。 */
+async function indexHasBody(dataDir, documentId) {
+  const db = new DatabaseSync(await indexFileOf(dataDir));
+  try {
+    return db.prepare('SELECT 1 AS present FROM bodies WHERE documentId = ? LIMIT 1').get(documentId) !== undefined;
+  } finally {
+    db.close();
+  }
+}
 
 /**
  * The跨模块冒烟 that `docs/knowledge-base/SMOKE-cdacf05.md` left unrun.
@@ -426,9 +468,9 @@ test('冒烟三：/kb index 在真有授权空间时真的抓取，且 [根] 能
   assert.match(wrong.text, /^索引失败：SCOPE_NOT_GRANTED/u);
 });
 
-test('seam：kb_index 工具真的把 paths / mode 送到抓取层（单文件只走该目录，full 强制重读）', async (t) => {
-  // 这条钉的是 `installKbTools` 里那 8 行转发（`createKbIndex` → `runIndex` → `ingestGrantedRoots`）：
-  // 两个模块各自有测试，但这几个字段名写错的话，任何一端都不会红。
+test('seam：kb_index 工具真的把 paths / mode 送到抓取层（单文件只走该目录，full 只补缺正文）', async (t) => {
+  // 这条钉的是 `installKbTools` 里那 8 行转发（`createKbIndex` → `runIndex` →
+  // `ingestGrantedRoots`）：两个模块各自有测试，但这几个字段名写错的话，任何一端都不会红。
   const dataDir = await tempDir('e2e-seam-paths-');
   const artifactPath = join(dataDir, 'leased-body.txt');
   await writeFile(artifactPath, BODY_TEXT, 'utf8');
@@ -462,26 +504,37 @@ test('seam：kb_index 工具真的把 paths / mode 送到抓取层（单文件�
   const storedPath = found.hits[0].path;
   assert.ok(typeof storedPath === 'string' && storedPath !== '', '命中必须带 path');
 
-  // 2) 只更新这一个文件 + 强制重读
+  // 2) 这篇**已经有正文**，所以 `mode:'full'`（回填）不该再重读它。
+  //    这一条是缺陷的回归线：真机上 `mode:'full'` 曾把 force 一起送下去，于是每次调用
+  //    都从头重读同一批（documents 541 → 534，unchanged 恒 0，bodies 永远停在 543）。
   const readsBefore = service.calls.read.length;
   listings.length = 0;
   const again = await callTool(ctx, 'kb_index', { paths: [storedPath], mode: 'full' });
-
   assert.equal(again.totals.documents, 1, '指定单文件时只应处理这一个文档');
-  assert.equal(service.calls.read.length, readsBefore + 1,
-    'mode:"full" 必须跳过续跑探针、真的重读一次');
+  assert.equal(service.calls.read.length, readsBefore, '已有正文的文档在 full 下不得被重读');
   assert.ok(listings.length > 0, '定向抓取必须真的走了目录列举');
   assert.deepEqual([...new Set(listings)], [DIR_ID],
     `定向抓取只应列举该文件所在目录，实际列举了 ${JSON.stringify([...new Set(listings)])}`);
+
+  // 3) 把这篇的可读正文删掉（`bodies` 表引入之前建的索引就是这个形状），再跑 full：
+  //    这次必须真的重读，而且正文必须回到索引里 —— 否则"回填"只是把字节又下载了一遍。
+  await dropBodies(dataDir, [APP_FILE_ID]);
+  assert.equal(await indexHasBody(dataDir, APP_FILE_ID), false, '前置：正文已被删掉');
+  const readsBeforeBackfill = service.calls.read.length;
+  const backfilled = await callTool(ctx, 'kb_index', { paths: [storedPath], mode: 'full' });
+  assert.equal(backfilled.totals.documents, 1);
+  assert.equal(service.calls.read.length, readsBeforeBackfill + 1, '缺正文时 full 必须真的重读一次');
+  assert.equal(await indexHasBody(dataDir, APP_FILE_ID), true, '回填必须把正文写回去（rewrite）');
+  const reread = await callTool(ctx, 'kb_search', { query: BODY_WORD, limit: 5 });
+  assert.equal(reread.hits.length, 1, '回填后正文仍可命中');
 });
 test('seam：kb_index 的 paths 经工具层真的只抓目标目录（其余目录一次都不列举）', async (t) => {
   // `installKbTools` 里那几行转发（`createKbIndex` → `runIndex` → `ingestGrantedRoots`）此前
   // 没有任何端到端覆盖：两个模块各有测试，但转发里字段写错时两端都不会红。
   // 这条只断言能可靠证明的部分——`paths` 生效时抓取从目标文件所在目录开始，而不是空间根。
-  // `mode:'full'` 的强制重读确实被本文件的第一条 seam 覆盖，但要按整条转发来理解：
-  // `kb_index` 同时送 `mode:'full'` 与 `force:true`，`ingestGrantedRoots` 里是
-  // `forced = force === true || mode === 'full'`，所以只删其中一条不会红（冗余），
-  // **两条都删**才会让第一条 seam 报 `mode:"full" 必须跳过续跑探针、真的重读一次`。
+  // `mode:'full'` 的转发确实被本文件的第一条 seam 覆盖（它现在断言的是**回填**语义：
+  // 已有正文不重读、缺正文必重读），但那条测试的意义在于"工具层送的字段真的到了抓取层"：
+  // 只要 `createKbIndex` 把 `mode:'full'` 丢掉，第一条就会报"缺正文时 full 必须真的重读一次"。
   const dataDir = await tempDir('e2e-seam-paths-');
   const artifactPath = join(dataDir, 'leased-body.txt');
   await writeFile(artifactPath, BODY_TEXT, 'utf8');

@@ -2,10 +2,15 @@
  * The **full** knowledge-base crawl, and the weekly schedule that repeats it.
  *
  * ## Why this module exists
- * `mode:'full'` already worked inside `kb_index` (it forces a re-read and skips the
- * `unchanged` probe), but it was reachable only by a model calling the tool or a human
- * typing `/kb index`. Two surfaces were missing and both live here instead of inside
- * the tool body:
+ * `mode:'full'` already worked inside `kb_index` — and it means **backfill**: re-read
+ * only the documents whose readable body is still missing, counting the ones that
+ * already have one as `unchanged` (it is *not* `force`, which re-reads everything
+ * unconditionally). That distinction is what makes the button and the weekly pass
+ * able to finish a corpus larger than one run's budget: every call spends its budget
+ * on documents that still need a body, so repeated calls walk forward. This module is
+ * nonetheless the only caller that spells `mode:'full'` without `force`, and it hands
+ * the crawl to `ingestGrantedRoots` like every other surface does. Two surfaces were
+ * missing and both live here instead of inside the tool body:
  *
  * 1. a **host method** a cloud panel can call ("full sync" button), which must not be
  *    able to start a second crawl while one is already running — two crawls in one
@@ -280,7 +285,7 @@ export function startKbWeeklySync({
         note('info', '[ecpan-cloud] a knowledge-base full sync was already running; this week\'s pass was skipped', KB_WEEKLY_SYNC_CODE);
         return outcome;
       }
-      note('info', `[ecpan-cloud] the weekly knowledge-base full sync finished: ${outcome?.documents ?? 0} documents, ${outcome?.failures ?? 0} failures${outcome?.continues === true ? ', another pass continues the corpus' : ''}`, KB_WEEKLY_SYNC_CODE);
+      note('info', `[ecpan-cloud] the weekly knowledge-base full sync finished: ${outcome?.documents ?? 0} documents, ${outcome?.failures ?? 0} failures${outcome?.continues === true ? ', the next pass continues from where this one stopped' : ''}`, KB_WEEKLY_SYNC_CODE);
       return outcome;
     } catch (error) {
       // The code, never the provider's text: a message can carry a path or an address.

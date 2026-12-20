@@ -330,9 +330,12 @@ kb_read({ citationId, maxChars?, offset?, query? })
 在全文里定位锚点词，命中落在带标记的块里就返回**那一整块**——
 xlsx（`scripts/extract/sheet.py:71`）按 `=== Sheet: <名称> ===` 给整张 sheet、
 pptx（`scripts/extract/ooxml.py` `_iter_pptx_lines`）按 `--- Slide N ---` 给整页、
-扫描件 PDF 的 OCR（`scripts/extract/image.py` `_ocr_sources`）按 `--- Page N OCR ---` 给整页；
+原生文本 PDF（`scripts/extract/pdf.py:78` `PAGE_SEPARATOR`）按 `--- Page N ---` 给整页——它的标记只插在
+页与页之间、第 1 页前没有，所以**首个标记之前的那一段就是第 1 页**（`block: Page 1`）；
+扫描件 PDF 的 OCR（`scripts/extract/image.py` `_ocr_sources`）按 `--- Page N OCR ---` 给整页。
+命中在哪一页就只给那一页，**不**为了拼跨页内容去扩块。
 docx / 图片 / 纯文本没有标记，给命中前后各 3 000 字的窗口（两端 `…`）。结果如实报告 `anchoredAt`
-（命中在全文中的字符偏移）、`block`（块名：sheet 名 / `Slide 2` / `Page 3 OCR`）与 `anchorSource`
+（命中在全文中的字符偏移）、`block`（块名：sheet 名 / `Slide 2` / `Page 3` / `Page 3 OCR`）与 `anchorSource`
 （`'explicit'` = 模型显式传的 `query`，`'recent-search'` = 工具取的本会话最近一次 `kb_search` 的检索词）。
 **整块给全时 `hasMore:false`**——这是模型停下来的唯一信号，因为两轮真机实测（0.7.32/0.7.33）证明让模型
 自己跟 `nextOffset` 翻页不成立：官网 7 次、公司 8 次 `kb_read` 全部 `offset:0`，其中 6~7 次拿到同一段。

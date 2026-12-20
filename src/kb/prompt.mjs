@@ -68,7 +68,7 @@ export const KB_USAGE_LINES = Object.freeze([
   // 0.7.34 真机（官方 39 s / 公司 234 s）：提示词要求"带上你检索用的词（query）"，模型
   // **一次也没传**（参数全是 `query=-`）。所以这条不再要求它传参，而是告诉它工具已经替它
   // 定好锚点：读的时候什么都不用加，多次检索后要指定词时才显式传 query。
-  `- kb_read 会自动用你本会话最近一次 kb_search 的检索词定位，**通常不用你传 query**：它直接给你命中所在的那一块——xlsx 正文按 \`=== Sheet: 名称 ===\` 分块，命中在某张 sheet 里就给整张表；pptx 按 \`--- Slide N ---\` 分页，扫描件 PDF 按 \`--- Page N OCR ---\` 分页，命中在哪一页就给哪一整页；这三类都没有的文档给命中前后各 ${KB_READ_ANCHOR_LEAD_CHARS} 字的窗口。结果里的 block 是块名（sheet 名 / Slide 2 / Page 3 OCR），anchoredAt 是这个词在全文中的位置，anchorSource 说明锚点是自动取（"recent-search"）还是你显式传的（"explicit"）。拿到 hasMore:false 就说明这一块已经给全，不要再读第二次。`,
+  `- kb_read 会自动用你本会话最近一次 kb_search 的检索词定位，**通常不用你传 query**：它直接给你命中所在的那一块——xlsx 正文按 \`=== Sheet: 名称 ===\` 分块，命中在某张 sheet 里就给整张表；pptx 按 \`--- Slide N ---\` 分页，PDF 按 \`--- Page N ---\` 分页（第 1 页没有这个标记，它前面的那一段就是 Page 1），扫描件 PDF 按 \`--- Page N OCR ---\` 分页，命中在哪一页就给哪一整页（跨页内容不会替你拼起来，需要时再查另一页）；这些标记都没有的文档给命中前后各 ${KB_READ_ANCHOR_LEAD_CHARS} 字的窗口。结果里的 block 是块名（sheet 名 / Slide 2 / Page 3 / Page 3 OCR），anchoredAt 是这个词在全文中的位置，anchorSource 说明锚点是自动取（"recent-search"）还是你显式传的（"explicit"）。拿到 hasMore:false 就说明这一块已经给全，不要再读第二次。`,
   `- kb_read 一次只返回一段正文（默认 ${KB_READ_DEFAULT_MAX_CHARS} 字，安全上限 ${KB_READ_SAFE_MAX_CHARS}，传更大的 maxChars 也只会被压到这个上限；引号/反斜杠/换行多时会更短，以 returnedChars 为准）。仍是 hasMore:true 时要读更多就分段：先用 offset:0，把结果里的 nextOffset 原样当成下一次的 offset，直到 hasMore 为 false；不要为了绕过上限去加大 maxChars，也不要改用终端读原始文件。`,
   '- 内部资料问题不要开终端或写脚本去验证：索引就是权威来源。只有用户明确要求操作文件、跑命令时才用终端。',
 ]);

@@ -1434,6 +1434,17 @@ function ocrPdfTextOf(pages) {
   return pages.map((lines, index) => `--- Page ${index + 1} OCR ---\n${lines}`).join('\n');
 }
 
+/**
+ * 一份**原生文本** PDF 的正文，按 `scripts/extract/pdf.py` `_assemble` 的原样写：
+ * 页与页之间插 `\n--- Page N ---\n`，**第 1 页前不加**（这条是真的：同一个模块的 selftest
+ * 断言 `--- Page 1 ---` 不出现），所以第 1 页只能靠"首个标记之前的那一段"认出来。
+ */
+function textPdfTextOf(pages) {
+  return pages
+    .map((lines, index) => `${index === 0 ? '' : `\n--- Page ${index + 1} ---\n`}${lines}`)
+    .join('');
+}
+
 test('kb_read 自动锚定：xlsx 第 3 张表 —— 不传 query 也只返回命中那一张，整张给完 hasMore:false', async () => {
   const ONE = sheetBlockOf('数智化能力平台', assetRows('数智化能力平台', 60));
   const TWO = sheetBlockOf('项目管理平台', assetRows('项目管理平台', 60));
@@ -1529,6 +1540,74 @@ test('kb_read 自动锚定：扫描 PDF 第 3 页 OCR —— 命中在第 3 页�
   assert.equal(result.anchoredAt, text.indexOf(HIT));
   assert.equal(result.hasMore, false);
   assert.equal(result.textLength, text.length);
+});
+
+test('kb_read 自动锚定：文本型 PDF 第 3 页 —— 命中在第 3 页就返回整页 Page 3，不含第 1 页', async () => {
+  const HIT = '第三页的验收结论';
+  const text = textPdfTextOf([
+    '第一页 | 封面\n第一页第二行',
+    '第二页 | 目录\n第二页第二行',
+    `第三页 | ${HIT}\n第三页第二行`,
+  ]);
+  // fixture 就是真形状：`_assemble` 只在页与页之间插标记，第 1 页前没有。
+  assert.equal(text.includes('--- Page 1 ---'), false, 'fixture：原生 PDF 不会有 `--- Page 1 ---`');
+  assert.ok(text.indexOf('--- Page 2 ---') > 0, 'fixture：首个标记之前确实还有第 1 页正文');
+
+  const { kbSearch, read } = anchorPairOf(text, { documentId: 'doc-pdf' });
+  const session = {};
+  await kbSearch({ query: HIT }, { session });
+  const result = await read({ documentId: 'doc-pdf', mode: 'latest' }, { session });
+
+  assert.equal(result.block, 'Page 3', '文本型 PDF 的块名是 Page N');
+  assert.equal(result.anchorSource, 'recent-search');
+  assert.ok(result.text.includes(HIT));
+  assert.ok(result.text.includes('第三页第二行'), '同一页的其它内容也要在（整页给回）');
+  assert.equal(result.text.includes('第一页 | 封面'), false, '不能把第 1 页的正文带回来');
+  assert.equal(result.text.includes('--- Page 2 ---'), false, '也不能带第 2 页的标记');
+  assert.ok(result.text.startsWith('--- Page 3 ---'), '从第 3 页自己的标记行开始');
+  assert.equal(result.text, text.slice(text.indexOf('--- Page 3 ---')),
+    '整页 = 第 3 页标记行到全文末尾（它是最后一页），不跨页拼接');
+  assert.equal(result.anchoredAt, text.indexOf(HIT));
+  assert.equal(result.hasMore, false);
+  assert.equal(result.truncated, false);
+  assert.equal(result.textLength, text.length);
+});
+
+test('kb_read 自动锚定：文本型 PDF 第 1 页 —— 首个标记之前那一段就是 Page 1，不是整篇头部窗口', async () => {
+  const HIT = '第一页的签署意见';
+  const text = textPdfTextOf([
+    `第一页 | ${HIT}\n第一页第二行`,
+    '第二页 | 目录',
+    '第三页 | 附录',
+  ]);
+  assert.equal(text.indexOf('--- Page 2 ---'), text.indexOf('\n--- Page 2 ---') + 1, 'fixture：标记紧跟第 1 页');
+
+  const { kbSearch, read } = anchorPairOf(text, { documentId: 'doc-pdf-first' });
+  const session = {};
+  await kbSearch({ query: HIT }, { session });
+  const result = await read({ documentId: 'doc-pdf-first', mode: 'latest' }, { session });
+
+  // 命中的词在第 0 段（首个标记之前）：那一段就是第 1 页。
+  assert.equal(result.block, 'Page 1', '首个标记之前的那一段必须被认成 Page 1');
+  assert.equal(result.anchorSource, 'recent-search');
+  assert.equal(result.anchoredAt, text.indexOf(HIT));
+  assert.ok(result.text.startsWith('第一页 |'), '第 1 页从正文第 0 个字开始，不是被裁过的窗口');
+  assert.equal(result.text, text.slice(0, text.indexOf('--- Page 2 ---')),
+    '整页 = 第 0 段（到第 2 页标记之前），既不丢也只有一个 `…`-free 原文片段');
+  assert.equal(result.text.startsWith('…'), false, '整页给全时不许带省略号（那是窗口的标记）');
+  assert.equal(result.text.includes('第二页 | 目录'), false, '不能带第 2 页的正文');
+  assert.equal(result.text.includes('--- Page 2 ---'), false, '也不能带第 2 页的标记');
+  assert.equal(result.hasMore, false);
+  assert.equal(result.offset, 0);
+  assert.equal(result.textLength, text.length, 'textLength 仍是全文长度');
+
+  // 反向对照：同一份正文里命中在第 2 页时拿到的是第 2 页整页——第 1 页与第 2 页各归各，
+  // 跨页内容不会被拼进同一个块里。
+  const second = await read({ documentId: 'doc-pdf-first', mode: 'latest', query: '第二页 | 目录' }, { session });
+  assert.equal(second.block, 'Page 2');
+  assert.equal(second.text, text.slice(text.indexOf('--- Page 2 ---'), text.indexOf('--- Page 3 ---')),
+    '第 2 页 = 它自己的标记到第 3 页标记，不许为了跨页去扩块');
+  assert.equal(second.text.includes('第一页 |'), false);
 });
 
 test('kb_read 自动锚定：docx 命中窗口 —— 无标记的 20 000 字给命中前后各 3 000 字，且与显式 query 逐字相同', async () => {

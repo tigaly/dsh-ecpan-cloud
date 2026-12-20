@@ -336,6 +336,8 @@ test('kb_read 的 query 参数：schema 与提示词都指向"命中所在的那
   assert.match(query.description, /=== Sheet: /u, '描述要写出正文里真实存在的 sheet 标记');
   assert.match(query.description, /--- Slide N ---/u, 'pptx 的页标记也是真的，描述必须写出来');
   assert.match(query.description, /--- Page N OCR ---/u, '扫描件 PDF 的页标记也是真的，描述必须写出来');
+  assert.match(query.description, /--- Page N ---/u, '原生文本 PDF 的页标记也要写出来（第 1 页靠首个标记之前认）');
+  assert.match(query.description, /第 1 页没有标记/u, '第 1 页无标记这条规则必须写进 schema，否则模型会以为 Page 1 丢了');
   assert.match(query.description, /anchoredAt/u, '要说明结果里的定位事实');
   assert.match(query.description, /最近一次 kb_search/u,
     '不传 query 时自动用本会话最近一次检索词，这一点必须写进 schema');
@@ -357,6 +359,8 @@ test('kb_read 的 query 参数：schema 与提示词都指向"命中所在的那
   assert.match(promptText, /=== Sheet: /u, '提示词要说明 xlsx 正文按 sheet 标记分块');
   assert.match(promptText, /--- Slide N ---/u, '提示词要说明 pptx 按页分块');
   assert.match(promptText, /--- Page N OCR ---/u, '提示词要说明扫描件 PDF 按页分块');
+  assert.match(promptText, /--- Page N ---/u, '提示词要说明原生文本 PDF 按页分块');
+  assert.match(promptText, /第 1 页没有这个标记/u, '提示词要说清第 1 页为何没有标记');
   assert.match(promptText, /hasMore:false 就说明这一块已经给全，不要再读/u,
     '提示词必须给出"拿到 false 就停"的明确动作');
   assert.match(promptText, new RegExp(String(KB_READ_ANCHOR_LEAD_CHARS), 'u'),

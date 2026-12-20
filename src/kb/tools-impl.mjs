@@ -193,7 +193,8 @@ export const KB_READ_SPILL_SAFE_CHARS = 13_000;
 export const KB_READ_MAX_CHARS = 120_000;
 
 /**
- * `kb_read({ query })` 在没有 sheet 标记的正文里，命中位置**前后各**留多少字。
+ * `kb_read` 的锚点在**没有块标记**的正文里（docx / 图片 / 纯文本；xlsx 的 sheet、pptx 的
+ * slide、两种 PDF 的页都各走整块），命中位置**前后各**留多少字。
  *
  * 为什么是 3 000：真机案例《资产盘点-现网.xlsx》（110 255 字）的答案不是一个点，
  * 而是「风险防控智慧监督平台」那张表的若干行虚拟机记录（每行约 350 字，三行 ~1 200 字）。
@@ -2051,7 +2052,7 @@ function autoAnchorOf(recentQueryOf, context) {
 /**
  * 正文里的**块标记**（提取器写进正文的，不是这里编的），解析成"块"的区间。
  *
- * 三种标记，全部按**行首**匹配（`^` + `m`），因为它们都独占一行：
+ * 四种标记，全部按**行首**匹配（`^` + `m`），因为它们都独占一行：
  *
  * - **xlsx** —— `scripts/extract/sheet.py:71`：
  *   `_SHEET_HEADER = "\n=== Sheet: %s ===\n"`，每个 worksheet 一行标题、随后是
@@ -2074,6 +2075,9 @@ function autoAnchorOf(recentQueryOf, context) {
  * - **扫描件 PDF 的 OCR** —— `scripts/extract/image.py` `_ocr_sources`：把每一页的 OCR
  *   结果拼成 `--- Page N OCR ---` + 该页正文（N 是 PDF 的真实页号，只有含位图的页才有
  *   标记）。
+ * - **原生文本 PDF** —— `scripts/extract/pdf.py:78` `PAGE_SEPARATOR = "\n--- Page N ---\n"`，
+ *   由 `_assemble` 只插在页与页**之间**（第 1 页前没有），所以第一个 `--- Page N ---`
+ *   之前的那一段**就是第 1 页**：见下面的补块规则。
  *
  * docx / 图片的正文**没有**标记，它们继续走命中窗口那条路（见 `anchoredReadOf`）。
  *
@@ -2081,21 +2085,27 @@ function autoAnchorOf(recentQueryOf, context) {
  * `===` 时非贪婪的全文匹配会切错位置；行首 + 贪婪 `(.+)` 取到行内最后一个 ` ===`
  * 对这种名字也正确。`\r?` 兼容 CRLF 正文。
  *
- * 故意**不**认 `--- Page N ---`：那确实也是 `scripts/extract/pdf.py:78`
- * （`PAGE_SEPARATOR`）产出的标记，但它只插在页与页**之间**、第 1 页前没有，按块切会让
- * "命中在第 1 页"退回窗口、"第 2 页起"才是整页；而跨页表格的答案本来就要前后两页，
- * 命中窗口（前后各 3 000 字）对原生文本 PDF 反而更合适。这是显式的非目标，不是遗漏。
- *
  * @param {string} text 正文
  * @returns {readonly {start: number, end: number, kind: string, name: string}[]}
  *   按出现顺序的块区间：`start` 是标记行首，`end` 是下一个标记行首或文本末尾，
- *   `kind` 是 `'sheet' | 'slide' | 'page-ocr'`（只用于说明文字），`name` 就是 `block` 的值
+ *   `kind` 是 `'sheet' | 'slide' | 'page-ocr' | 'page'`（只用于说明文字），`name` 就是
+ *   `block` 的值。原生文本 PDF 的第 1 页没有标记，会按"首个标记之前 = 第 1 页"补成块。
  */
+const BLOCK_MARKER_SOURCE = [
+  '^(?:',
+  '=== Sheet: (.+) ===',
+  '|--- Slide (\\d+) ---',
+  '|--- Page (\\d+) OCR ---',
+  '|--- Page (\\d+) ---',
+  ')\\r?$',
+].join('');
+
 function blocksOf(text) {
-  // 三种标记各占一整行：`=== Sheet: 名称 ===` / `--- Slide N ---` / `--- Page N OCR ---`。
   // 每次调用新建：`/g` 正则带 `lastIndex` 状态，模块级共享会让两次读取互相影响。
-  // （分支之间的 `|` 是正则的选择符；每个分支都以 `---` 或 `===` 结尾，注意别漏掉前导空格。）
-  const marker = /^(?:=== Sheet: (.+) ===|--- Slide (\d+) ---|--- Page (\d+) OCR ---)\r?$/gmu;
+  // 正则源按分支拼（`BLOCK_MARKER_SOURCE`）：分支之间的 `|` 紧跟在 ` ---` 后面，整条写成
+  // 一个字面量时那一格空格太容易丢——丢了以后 `--- Slide N ---` 会悄悄变成"N 后无空格"，
+  // 而所有 sheet 用例照样绿（它就是那样漏过一次）。
+  const marker = new RegExp(BLOCK_MARKER_SOURCE, 'gmu');
   const blocks = [];
   let previous;
   for (;;) {
@@ -2108,6 +2118,22 @@ function blocksOf(text) {
     previous = { start: match.index, end: text.length, ...blockNameOf(match) };
   }
   if (previous !== undefined) blocks.push(previous);
+  // 原生文本 PDF 的第 1 页没有 `--- Page 1 ---`（`pdf.py` 的 `_assemble` 只在页与页之间
+  // 插标记），所以第一个标记之前的那一段就是第 1 页：不补这一块，"命中在第 1 页"会退回
+  // 整篇的命中窗口，而扫描件（有 `--- Page 1 OCR ---`）却能拿到整页——同一个问题在两种
+  // PDF 上给出两种形状，那正是要补的空洞。
+  //
+  // 只认"第一个标记是文本型 PDF 的页标记"：xlsx/pptx 若真有一段前言（真实提取器里没有），
+  // 它仍然是前言、不是"第 0 张表"，不给它编名字。
+  const first = blocks[0];
+  if (first !== undefined && first.kind === 'page' && first.start > 0) {
+    blocks.unshift({
+      start: 0,
+      end: first.start,
+      kind: 'page',
+      name: `Page ${Math.max(1, first.number - 1)}`,
+    });
+  }
   return blocks;
 }
 
@@ -2115,16 +2141,24 @@ function blocksOf(text) {
  * 一个标记匹配 → `{kind, name}`。
  *
  * `name` 是给模型看的块名，形状就是提取器里那个名字：sheet 名原样、`Slide 2`、
- * `Page 3 OCR`。`kind` 只用来把 `notice` 写得像人话（见 {@link blockWhereOf}）。
+ * `Page 3 OCR`、`Page 2`。`kind` 只用来把 `notice` 写得像人话（见 {@link blockWhereOf}）。
  */
 function blockNameOf(match) {
-  const [, sheetName, slide, ocrPage] = match;
+  const [, sheetName, slide, ocrPage, textPage] = match;
   if (sheetName !== undefined) return { kind: 'sheet', name: sheetName.trim() };
   if (slide !== undefined) return { kind: 'slide', name: `Slide ${slide}` };
-  return { kind: 'page-ocr', name: `Page ${ocrPage} OCR` };
+  if (ocrPage !== undefined) return { kind: 'page-ocr', name: `Page ${ocrPage} OCR` };
+  // `number` 只服务于"首个标记之前补第 1 页"那条规则：`--- Page 2 ---` 前面就是第 1 页。
+  return { kind: 'page', name: `Page ${textPage}`, number: Number(textPage) };
 }
 
-/** 命中落在哪个块里；落在第一个标记之前（前言）就是 `undefined`。 */
+/**
+ * 命中落在哪个块里。
+ *
+ * `undefined` 只有两种可能：正文里一个标记都没有（docx/图片/纯文本），或者命中落在
+ * 第一个标记之前而那个标记不是文本型 PDF 的页标记——xlsx/pptx 的前言不是"第 0 块"，
+ * 这时照旧走命中窗口。原生 PDF 的"首个标记之前"已在 `blocksOf` 里补成第 1 页。
+ */
 function blockOf(blocks, at) {
   for (const block of blocks) {
     if (block.start <= at && at < block.end) return block;
@@ -2137,7 +2171,8 @@ function blockWhereOf(block) {
   if (block === undefined) return '命中窗口';
   if (block.kind === 'sheet') return `sheet「${block.name}」`;
   if (block.kind === 'slide') return `幻灯片「${block.name}」`;
-  return `OCR 页「${block.name}」`;
+  if (block.kind === 'page-ocr') return `OCR 页「${block.name}」`;
+  return `PDF 页「${block.name}」`;
 }
 
 /**
@@ -2153,10 +2188,12 @@ function blockWhereOf(block) {
  * 三种路径：
  *
  * 1. **命中在块标记之内**（xlsx 的 `=== Sheet: 名称 ===`、pptx 的 `--- Slide N ---`、
- *    扫描件 PDF 的 `--- Page N OCR ---`，见 {@link blocksOf}）→ 返回**那一整块**
- *    （含它自己的标记行，不含任何别的块）。块内还有没给完的正文（超过字符上限或转义
- *    安全线）时 `hasMore:true` 且 `nextOffset` 是**块内**偏移，继续读时把同一个 `query`
- *    和这个偏移一起传回来。
+ *    扫描件 PDF 的 `--- Page N OCR ---`、原生文本 PDF 的 `--- Page N ---`，见
+ *    {@link blocksOf}）→ 返回**那一整块**（含它自己的标记行，不含任何别的块）。原生 PDF
+ *    的第 1 页没有标记，按"首个标记之前 = 第 1 页"给（块名 `Page 1`）；命中在哪一页就只给
+ *    那一页，**不**为了拼跨页表格去扩块——跨页内容本来就该分两次读。块内还有没给完的正文
+ *    （超过字符上限或转义安全线）时 `hasMore:true` 且 `nextOffset` 是**块内**偏移，继续读
+ *    时把同一个 `query` 和这个偏移一起传回来。
  * 2. **正文没有块标记**（docx/图片/纯文本）→ 返回命中**前后各**
  *    {@link KB_READ_ANCHOR_LEAD_CHARS} 字的窗口，两端被截断处加 `…`。
  * 3. **本次可读正文里定位不到该词**（读者的取回窗口只有前 12 万字，或词写错了）→

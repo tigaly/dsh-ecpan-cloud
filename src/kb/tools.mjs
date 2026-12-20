@@ -222,9 +222,10 @@ const KB_READ_PARAMETERS = deepFreeze({
         + '（结果里 anchorSource 为 "recent-search"）；显式给了就以你给的词为准（anchorSource 为 "explicit"）。'
         + '有锚点就一次返回**命中所在的那一块**，而不是从正文开头的一段：'
         + 'xlsx 正文按 `=== Sheet: 名称 ===` 分块，命中在某张 sheet 里就返回该表全文；'
-        + 'pptx 按 `--- Slide N ---` 分页、扫描件 PDF 按 `--- Page N OCR ---` 分页，命中在哪一页就给哪一整页；'
+        + 'pptx 按 `--- Slide N ---` 分页、PDF 按 `--- Page N ---` 分页（第 1 页没有标记，'
+        + '它前面的那一段就是 Page 1）、扫描件 PDF 按 `--- Page N OCR ---` 分页，命中在哪一页就给哪一整页；'
         + `这些标记都没有的文档返回命中前后各 ${KB_READ_ANCHOR_LEAD_CHARS} 字的窗口（两端用 … 标明截断）。`
-        + '结果里的 anchoredAt 是命中在全文中的字符偏移，block 是命中所在的块名（sheet 名 / Slide 2 / Page 3 OCR）。'
+        + '结果里的 anchoredAt 是命中在全文中的字符偏移，block 是命中所在的块名（sheet 名 / Slide 2 / Page 3 / Page 3 OCR）。'
         + '整块已经给全时 hasMore 为 false，**不要再读**；只有 hasMore 为 true 时才用 offset 继续，'
         + '此时 offset 与 nextOffset 都是块内偏移（把同一个 query 一起传回来）。'
         + 'query 至少 2 个字符；整句问题先拆成词（单字词不作锚点）。定位不到时照常分段读，并在 notice 里说明。',
@@ -477,6 +478,7 @@ export function createKbToolDefinitions({
         + '读长文档**不用你传 query**：工具会自动用本会话最近一次 kb_search 的检索词定位，'
         + '直接返回命中所在的那一块'
         + '（xlsx 按 `=== Sheet: 名称 ===` 给整张表、pptx 按 `--- Slide N ---` 给整页、'
+        + 'PDF 按 `--- Page N ---` 给整页（第 1 页无标记，它前面那一段就是 Page 1）、'
         + '扫描件 PDF 按 `--- Page N OCR ---` 给整页；这些标记都没有的文档给命中前后各 '
         + `${KB_READ_ANCHOR_LEAD_CHARS} 字的窗口），整块给全时 hasMore 为 false，不必再翻页；`
         + '结果里的 anchorSource 说明这块锚点是自动取的（"recent-search"）还是你显式传的（"explicit"）。'

@@ -289,7 +289,23 @@ test('冒烟一：正文命中经工具层（kb_search → kb_read），文件�
   assert.equal(found.bodyIndex.ok, true, 'the local pass must have consulted a real index');
   assert.equal(found.bodyIndex.hits, 1);
   assert.equal(found.coverage.complete, 'unknown', 'a group-disk space is never provably complete');
-  assert.equal(service.calls.search.length, 1, 'one Grant, one provider search');
+  // 改写（契约变更，不是放松）：本地已命中时**不发起**云端走查，所以"一个 Grant 一次
+  // provider search"从 1 变成 0。旧断言假设两路都跑；实测 300ms 宽限下本地命中的调用
+  // 仍要 352~416ms（冷开索引 1 278ms），因为 HTTP 一旦发出就不可取消。`live:true` 仍是
+  // "同时问云端"的显式路径，下一段断言它确实发一次。
+  assert.equal(service.calls.search.length, 0, '本地命中不得发起云端搜索');
+  assert.equal(found.coverage.live, false, '没有走云端时必须标注 live:false');
+
+  const liveFound = await callTool(ctx, 'kb_search', { query: BODY_WORD, limit: 5, live: true });
+  assert.equal(service.calls.search.length, 1, 'live:true 时才向 provider 发一次搜索');
+  assert.equal(liveFound.coverage.live, true, 'live:true 表示这次确实问过云端');
+
+  // 跳过云端不能顺手丢引用：本地索引里存着 revision，Host 仍然要为正文命中铸造
+  // citationId，卡片才有可点开的 href（否则这轮改动会让"可引用回答"退化）。
+  const args = { query: BODY_WORD, limit: 5 };
+  const meta = ctx.tools.registered.get('kb_search').output.presentationMeta(args, found);
+  assert.equal(typeof meta.hits[0].citationId, 'string', '本地命中也要有 citationId');
+  assert.match(meta.hits[0].href, /^\/plugins\/ecpan-kb\/open\//u, '卡片链接来自同一枚 token');
 
   const read = await callTool(ctx, 'kb_read', { documentId: hit.documentId, mode: 'latest' });
   assert.equal(read.documentId, APP_FILE_ID);

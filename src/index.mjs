@@ -191,8 +191,16 @@ export const KB_CITATION_PARSER_VERSION = 1;
 const KB_SEARCH_REASON = 'knowledge base tool';
 const KB_READ_REASON = 'knowledge base read';
 
-/** Mirrors `src/kb/tools-impl.mjs` `KB_READ_DEFAULT_MAX_CHARS` (a bound, not a policy). */
-const KB_READ_DEFAULT_MAX_CHARS = 40_000;
+/**
+ * How much body a local/provider read may *retrieve* before `kb_read` cuts it.
+ *
+ * The tool's own hard top, deliberately not the caller's default: the cut has to
+ * happen once, in `finishRead`, which is the only layer that also knows the
+ * document's full length (`totalChars`). Cutting here would make a 6 000-character
+ * request look like a 6 000-character document (`truncated: false`) — the real field
+ * bug where a 110 255-character workbook reported `textLength: 60000`.
+ */
+const KB_READ_FETCH_MAX_CHARS = 120_000;
 
 /** The local index pass's default page size (`src/kb/index-store.mjs` caps at 200). */
 /** 命中随带的正文字符数：足够回答“这份文档说了什么”，又不至于把上下文塞满。 */
@@ -435,7 +443,11 @@ function addressOfHit(raw, grant) {
   const dirId = kbIdOf(raw.dirId) ?? kbIdOf(raw.resource?.dirId) ?? kbIdOf(root?.resource?.dirId);
   const parentId = kbIdOf(raw.parentId);
   const rootUsn = kbIdOf(raw.rootUsn);
-  const md5 = kbTextOf(raw.fileMd5, 128);
+  // A body hit carries its revision as `revision` (the index's stored form), while a
+  // provider hit carries `fileMd5`/`version`. Both name the same facts, and a citation
+  // cannot be minted without one of them, so both spellings are read here.
+  const md5 = kbTextOf(raw.fileMd5, 128) ?? kbTextOf(raw.revision?.md5, 128);
+  const version = raw.version ?? raw.revision?.version;
   return Object.freeze({
     documentId,
     rootId,
@@ -446,7 +458,7 @@ function addressOfHit(raw, grant) {
     ...(parentId === undefined ? {} : { parentId }),
     ...(rootUsn === undefined ? {} : { rootUsn }),
     ...(md5 !== undefined && KB_MD5.test(md5) ? { md5 } : {}),
-    ...(raw.version === undefined || raw.version === null || raw.version === '' ? {} : { version: raw.version }),
+    ...(version === undefined || version === null || version === '' ? {} : { version }),
   });
 }
 
@@ -501,7 +513,7 @@ async function textOfArtifact(artifact, maxChars) {
   if (path === undefined) return '';
   const extension = extname(path).slice(1).toLowerCase();
   if (!KB_TEXT_ARTIFACT_EXTENSIONS.includes(extension)) return '';
-  const requested = Number.isSafeInteger(maxChars) && maxChars > 0 ? maxChars : KB_READ_DEFAULT_MAX_CHARS;
+  const requested = Number.isSafeInteger(maxChars) && maxChars > 0 ? maxChars : KB_READ_FETCH_MAX_CHARS;
   const bytes = Math.min(Math.max(requested * 4, 64 * 1024), KB_ARTIFACT_MAX_BYTES);
   let handle;
   try {
@@ -881,7 +893,7 @@ export function installKbTools({
     // field case (an .xlsx with 215 indexed chunks) answered "该引用没有可返回的正文",
     // so the model downloaded the workbook and opened it with Python instead.
     if (id !== undefined) {
-      const local = await localBodyOf(id, maxChars);
+      const local = await localBodyOf(id, KB_READ_FETCH_MAX_CHARS);
       if (local !== undefined) return local;
     }
     const address = id === undefined ? undefined : addresses.get(id);
@@ -912,7 +924,7 @@ export function installKbTools({
       ...(address.rootUsn === undefined ? {} : { rootUsn: address.rootUsn }),
       download: downloadOptions(),
     });
-    return bodyFromEnvelope(envelope, maxChars);
+    return bodyFromEnvelope(envelope, KB_READ_FETCH_MAX_CHARS);
   }
 
   /**
@@ -1162,6 +1174,19 @@ export function installKbTools({
     const hits = [];
     let answered = 0;
     let firstError = null;
+    // The same minter the metadata pass uses, read lazily: a body-only answer still
+    // has to be citable (without a `citationId` the Client card has no open route and
+    // `kb_read(citationId)` cannot name the document), but a pass that produced no
+    // address-able hit must not record a mint-skip of its own.
+    let key;
+    let keyRead = false;
+    const mintKey = () => {
+      if (!keyRead) {
+        keyRead = true;
+        key = citationKey();
+      }
+      return key;
+    };
     for (const grant of knowledgeGrantsOf(service)) {
       for (const root of knowledgeRootsFromGrant(grant)) {
         if (root.resource?.kind !== 'group-disk') continue;
@@ -1187,23 +1212,24 @@ export function installKbTools({
             // unaddressable metadata hit is.
             const address = addressOfHit(hit, grant);
             if (address !== null) remember(address);
+            const cited = address === null ? hit : withCitation(hit, address, grant, mintKey());
             // A short body preview rides along with the hit: most questions are answered
             // from a few hundred characters, and every omitted `kb_read` is a whole model
             // step (~20 s each in the field) that no longer has to happen. A hit that
             // already carries a **query-located** snippet (`index-service.mjs`) keeps it:
             // the head preview is the fallback for a body the locator could not resolve,
             // not a replacement for a window that actually contains the match.
-            if (typeof hit.snippet === 'string' && hit.snippet !== '') {
-              hits.push(hit);
+            if (typeof cited.snippet === 'string' && cited.snippet !== '') {
+              hits.push(cited);
               continue;
             }
             const preview = typeof opened.bodyFor === 'function'
-              ? (() => { try { return opened.bodyFor(hit.documentId, KB_SEARCH_PREVIEW_CHARS); } catch { return undefined; } })()
+              ? (() => { try { return opened.bodyFor(cited.documentId, KB_SEARCH_PREVIEW_CHARS); } catch { return undefined; } })()
               : undefined;
             if (preview !== undefined && typeof preview.text === 'string' && preview.text !== '') {
-              hits.push({ ...hit, snippet: preview.text, snippetTruncated: preview.truncated === true });
+              hits.push({ ...cited, snippet: preview.text, snippetTruncated: preview.truncated === true });
             } else {
-              hits.push(hit);
+              hits.push(cited);
             }
           }
         } catch (error) {
@@ -1229,7 +1255,7 @@ export function installKbTools({
       ...(actor === null ? {} : { actor }),
       download: downloadOptions(),
     });
-    return bodyFromEnvelope(envelope, KB_READ_DEFAULT_MAX_CHARS);
+    return bodyFromEnvelope(envelope, KB_READ_FETCH_MAX_CHARS);
   }
 
   /**

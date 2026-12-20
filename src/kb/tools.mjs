@@ -181,7 +181,11 @@ const KB_READ_PARAMETERS = deepFreeze({
       description: '可选：宿主侧引用句柄（kb_search 命中由宿主换成它）。'
         + '模型通常拿不到它；只有宿主显式提供时才用它精确取回旧版本，与 documentId 二选一。',
     },
-    maxChars: { type: 'integer', description: '正文返回上限，默认 40000，硬顶 120000。' },
+    maxChars: {
+      type: 'integer',
+      description: '正文返回上限，默认 6000（默认值刻意压在大结果落盘阈值以下，避免框架把正文存成文件后再让模型二次读取），硬顶 120000。'
+        + '需要更多正文时显式传更大的值；truncated 为 true 时 textLength 仍是全文长度，可据此判断还差多少。',
+    },
   },
   required: [],
 });

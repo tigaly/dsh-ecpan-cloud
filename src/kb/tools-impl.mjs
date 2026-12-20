@@ -126,11 +126,18 @@ export const KB_SEARCH_LIMIT_DEFAULT = 6;
 export const KB_SEARCH_LIVE_BUDGET_MS = 2_000;
 
 /**
- * How long a search the local mirror already answered still waits for the cloud pass.
- * The walk is a bonus there (newer, not-yet-indexed documents), so it must not cost
- * the full budget: 300 ms catches a warm response and keeps 18 searches at ~5 s
- * instead of 36 s. Past it the walk is abandoned and coverage.live reads false -
- * never a claim that it finished.
+ * Retired: how long a search the local mirror already answered used to wait for the
+ * cloud pass.
+ *
+ * Kept only so a caller that imported it keeps compiling; `createKbSearch` no longer
+ * reads it. Field measurement of the build that used it (grace = 300 ms) showed the
+ * wait was pure cost — local-hit calls took 352–416 ms warm and 1 278 ms cold, and the
+ * walk cannot be cancelled, so the 300 ms window never made a call cheaper than simply
+ * not starting the walk. The local pass now decides first (see `createKbSearch`), and
+ * `live: true` is the only path that consults the provider when the mirror answered.
+ *
+ * @deprecated the search path never waits on a cancelable-looking timer; kept only so
+ * a caller that imported it keeps compiling.
  */
 export const KB_SEARCH_LIVE_GRACE_MS = 300;
 
@@ -138,9 +145,17 @@ export const KB_SEARCH_LIVE_GRACE_MS = 300;
 const KB_SEARCH_BUDGET_EXPIRED = Symbol('kb-search-budget-expired');
 export const KB_SEARCH_LIMIT_MAX = 50;
 
-/** DESIGN §8: 摘录 ≤ 4KB, `kb_read` ≤ `maxChars` (default 40KB, hard top 120KB). */
+/** DESIGN §8: 摘录 ≤ 4KB, `kb_read` ≤ `maxChars` (default 6KB, hard top 120KB). */
 export const KB_EXCERPT_MAX_CHARS = 4_096;
-export const KB_READ_DEFAULT_MAX_CHARS = 40_000;
+/**
+ * 默认一次 `kb_read` 取多少字。
+ *
+ * 现场测量（三轮真实会话的 `kb_read` 结果与落盘文件对照）：13 618 字的工具结果**没有**
+ * 触发 spill，49 931 字的结果触发了——框架把完整结果落盘，模型只拿到首尾 + 文件路径，
+ * 于是又多走一步去二次读。6 000 字远低于实测的 13 618 字上界，留足余量给 JSON 包装与
+ * 中文 token 估算；需要更多正文时由调用方显式传 `maxChars`（硬顶 120 000）。
+ */
+export const KB_READ_DEFAULT_MAX_CHARS = 6_000;
 export const KB_READ_MAX_CHARS = 120_000;
 
 /** Same bound `index-store.mjs` uses, so a query accepted here is indexable. */
@@ -887,7 +902,10 @@ export const MODEL_VISIBLE_FIELDS = Object.freeze([
   'chunk', 'totals', 'continues', 'documents', 'filesSeen', 'bytesRead',
   'skipped', 'stopReason', 'unsupported', 'tooLarge', 'unchanged',
   // `coverage`/`bodyIndex` detail (stable codes only, never a provider message).
-  'complete', 'scannedCount', 'failures', 'ok', 'code',
+  // `live` says whether the cloud pass was actually consulted; the prompt refers to
+  // it, and without it in this list the projection silently dropped the one signal a
+  // model needs to tell "mirror only" from "corpus re-consulted".
+  'complete', 'live', 'scannedCount', 'failures', 'ok', 'code',
 ]);
 
 /**
@@ -1029,74 +1047,89 @@ export function createKbSearch({
     // must not make them in the first place.
     const scope = readScope(authorizedGroupIds);
 
-    // The two passes are independent, so they are *started* together and consumed
-    // in the original order below. `searchKnowledge` walks the provider over HTTP
-    // (tens to hundreds of ms); `readIndex` reads the local SQLite mirror (a few
-    // ms). Awaiting the first before starting the second made every call pay
-    // `a + b` for `max(a, b)` of real work: the local pass sat behind a network
-    // walk it never depends on.
+    // ## Why the local pass is awaited *before* the cloud pass is started
+    // The cloud walk cannot be cancelled: once `searchKnowledge` has fired its HTTP
+    // requests, a short timer only stops *waiting* for them, not the walk itself, and
+    // the call still pays the local read plus that wait. Field measurement of a
+    // `KB_SEARCH_LIVE_GRACE_MS = 300` build: local-hit calls took 352/355/358/416 ms
+    // (first, cold index open: 1 278 ms) while local-miss calls took ~2 050 ms (the
+    // full budget). So the "short grace window" was a promise to stop waiting for
+    // work that should never have started.
     //
-    // Everything after this point keeps the order it always had: the metadata
-    // envelope is still validated first, metadata hits are still admitted first
-    // (that is what decides result order and which source labels a duplicate), the
-    // scope filter still runs there, and a metadata failure still decides the call.
-    const metadataPass = searchKnowledge({
-      query,
-      rootIds: scopedRoots,
-      ...(selection === undefined ? {} : { selection }),
-      limit,
-      ...scanControls,
-    });
-    // Deferred one microtask for two reasons: a synchronous throw from `readIndex`
-    // lands in `bodySettled` (it used to land in the `try` around the await), and it
-    // keeps the metadata pass first in the event order the tests observe.
-    const bodySettled = Promise.resolve()
+    // The order is now: read the mirror (cheap, decides everything), and only when
+    // the mirror has **nothing** does the provider get asked — then with the full
+    // budget, because it is the only source. `live: true` is unchanged: it always
+    // consults the provider and waits for it.
+    const readLocal = () => Promise.resolve()
       .then(() => readIndex({
         rootIds: scopedRoots,
         ...(selection === undefined ? {} : { selection }),
         query,
         limit,
       }))
-      // A local failure for a call that is already failing on the metadata side is
-      // *consumed* here: that rejection may be thrown past without ever being
-      // awaited, and an unhandled one would crash instead of returning the error
-      // the caller used to get.
+      // A local failure is captured rather than thrown here: it may be consumed by the
+      // metadata outcome below, and an unhandled rejection would crash instead of
+      // returning the error the caller used to get.
       .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
 
-    // The cloud pass is bounded by default (see KB_SEARCH_LIVE_BUDGET_MS): a local
-    // search must not block on an HTTP walk that measured ~30 s. `live: true` keeps the
-    // old unbounded behaviour for callers that genuinely need the live corpus.
-    let liveState = 'waited';
+    /** @type {{hits: object[], roots?: string[], coverage?: object}} */
     let metadata;
+    let liveState;
+    let bodySettled;
     if (live === true) {
+      // Explicit live corpus: both passes run, the provider result is awaited, and
+      // its hits merge with the mirror exactly as they always have.
+      liveState = 'waited';
+      const metadataPass = searchKnowledge({
+        query,
+        rootIds: scopedRoots,
+        ...(selection === undefined ? {} : { selection }),
+        limit,
+        ...scanControls,
+      });
+      bodySettled = readLocal();
       metadata = await metadataPass;
     } else {
-      // How long the cloud pass may hold the answer. When the local mirror already
-      // answered, the walk is a *bonus* (its hits still merge in), so it gets a short
-      // grace window instead of the full budget: 18 searches at 2 s each were 36 s of
-      // a 2.9-minute turn for a corpus the mirror already covered 1799/1799. A search
-      // the mirror cannot answer keeps the full budget, because then the walk is the
-      // only source there is.
-      const localOnly = await bodySettled;
-      const localAnswered = localOnly.ok === true
-        && Array.isArray(localOnly.value) && localOnly.value.length > 0;
-      const budgetMs = localAnswered ? KB_SEARCH_LIVE_GRACE_MS : KB_SEARCH_LIVE_BUDGET_MS;
-      let timer;
-      const budget = new Promise((resolve) => {
-        timer = setTimeout(() => resolve(KB_SEARCH_BUDGET_EXPIRED), budgetMs);
-        if (typeof timer?.unref === 'function') timer.unref();
-      });
-      try {
-        metadata = await Promise.race([metadataPass, budget]);
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-      }
-      if (metadata === KB_SEARCH_BUDGET_EXPIRED) {
-        // The walk keeps running; its result is not needed and must not surface as an
-        // unhandled rejection later.
-        Promise.resolve(metadataPass).catch(() => {});
+      const local = await readLocal();
+      bodySettled = Promise.resolve(local);
+      const localAnswered = local.ok === true
+        && Array.isArray(local.value) && local.value.length > 0;
+      if (localAnswered) {
+        // The mirror answered: the provider is not asked at all. Its hits could only
+        // add citations to an answer that is already citable, and that is not worth a
+        // 1.2~1.5 s walk per call. The honest way to say "the corpus was not
+        // re-consulted" is `live: false` with `complete: 'unknown'` (coverageOf).
+        liveState = 'skipped';
         metadata = { hits: [] };
-        liveState = 'timed-out';
+      } else {
+        liveState = 'waited';
+        const metadataPass = searchKnowledge({
+          query,
+          rootIds: scopedRoots,
+          ...(selection === undefined ? {} : { selection }),
+          limit,
+          ...scanControls,
+        });
+        // The cloud pass is bounded (see KB_SEARCH_LIVE_BUDGET_MS): without a local
+        // answer it is the only source, but a call must still return. A walk that
+        // outlives the budget is reported as `timed-out` (live:false).
+        let timer;
+        const budget = new Promise((resolve) => {
+          timer = setTimeout(() => resolve(KB_SEARCH_BUDGET_EXPIRED), KB_SEARCH_LIVE_BUDGET_MS);
+          if (typeof timer?.unref === 'function') timer.unref();
+        });
+        try {
+          metadata = await Promise.race([metadataPass, budget]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+        if (metadata === KB_SEARCH_BUDGET_EXPIRED) {
+          // The walk keeps running; its result is not needed and must not surface as
+          // an unhandled rejection later.
+          Promise.resolve(metadataPass).catch(() => {});
+          metadata = { hits: [] };
+          liveState = 'timed-out';
+        }
       }
     }
     if (!isObjectLike(metadata) || !Array.isArray(metadata.hits)) {
@@ -1640,17 +1673,25 @@ function finishRead({
   const text = typeof body.text === 'string' ? body.text : '';
   if (text.length === 0) throw new KbToolImplError(KB_READ_EMPTY, 'body-without-text');
 
-  const truncated = text.length > maxChars;
+  // `totalChars` is the document's own length when the reader knows it (the local
+  // index always does). Without it, `text.length` is the best a provider-only read can
+  // say — and when the reader already cut the text, that fallback under-reports, which
+  // is exactly why the local body reader now reports `totalChars` instead of slicing
+  // before this function sees it.
+  const totalChars = Number.isSafeInteger(body.totalChars) && body.totalChars >= text.length
+    ? body.totalChars
+    : text.length;
+  const truncated = totalChars > maxChars;
   const result = {
     ...(citationId === undefined ? {} : { citationId }),
     documentId,
     observedAt: now(),
     // The full length is reported so a truncated answer is legible as truncated
     // rather than as a short document (DESIGN §8).
-    textLength: text.length,
+    textLength: totalChars,
     maxChars,
     truncated,
-    text: truncated ? text.slice(0, maxChars) : text,
+    text: text.length > maxChars ? text.slice(0, maxChars) : text,
     ...stableLinkOf(body.url),
   };
   const title = textOf(body.title, TITLE_MAX_CHARS);

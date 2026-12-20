@@ -11,6 +11,7 @@ import {
   KB_INDEX_PATH_UNKNOWN,
   KB_INDEX_PATHS_MAX,
   KB_NO_EVIDENCE,
+  KB_READ_DEFAULT_MAX_CHARS,
   KB_READ_MAX_CHARS,
   KB_SEARCH_LIMIT_DEFAULT,
   KbToolImplError,
@@ -144,7 +145,9 @@ test('an unauthorized space is dropped before it becomes a hit: absent from the 
     roots: [`group-disk-${AUTHORIZED}`, `group-disk-${UNAUTHORIZED}`],
   });
 
-  const result = await kbSearch({ query: '规划' });
+  // live:true: this case is about the provider pass's scope filter, which only runs
+  // when the corpus is consulted (the default answers from the mirror when it can).
+  const result = await kbSearch({ query: '规划', live: true });
 
   assert.equal(result.hits.length, 1, 'exactly one authorized hit may be returned');
   assert.equal(result.hits[0].documentId, 'doc-allowed');
@@ -212,7 +215,7 @@ test('the same document from metadata and body appears once, keeping the higher 
     indexHits: [bodyHit({ documentId: 'doc-1', score: 4.25 })],
   });
 
-  const result = await kbSearch({ query: '规划', limit: 6 });
+  const result = await kbSearch({ query: '规划', limit: 6, live: true });
 
   assert.equal(result.hits.length, 1, 'one document is one hit, not one per source');
   const [hit] = result.hits;
@@ -236,7 +239,7 @@ test('the same document from metadata and body appears once, keeping the higher 
     metadataHits: [metadataHit({ documentId: 'doc-a', score: 9 })],
     indexHits: [bodyHit({ documentId: 'doc-b', score: 0.1 })],
   });
-  const both = await twoSources({ query: '规划' });
+  const both = await twoSources({ query: '规划', live: true });
   assert.deepEqual(both.hits.map((candidate) => candidate.documentId), ['doc-a', 'doc-b']);
 
   // `limit` cuts after filtering and de-duplication, so a dropped or merged hit
@@ -245,7 +248,7 @@ test('the same document from metadata and body appears once, keeping the higher 
     metadataHits: [metadataHit({ documentId: 'doc-1' }), metadataHit({ documentId: 'doc-2' })],
     indexHits: [bodyHit({ documentId: 'doc-1' }), bodyHit({ documentId: 'doc-3' })],
   });
-  const page = await limited({ query: '规划', limit: 2 });
+  const page = await limited({ query: '规划', limit: 2, live: true });
   assert.deepEqual(page.hits.map((candidate) => candidate.documentId), ['doc-1', 'doc-2']);
   assert.equal(page.truncated, true, 'a cut result must say so');
 });
@@ -318,7 +321,7 @@ test('coverage never gets upgraded: a group walk is unknown, only a cursor-backe
     metadataCoverage: { complete: 'unknown', scannedCount: 382 },
     roots: [`group-disk-${AUTHORIZED}`],
   });
-  const walked = await kbSearch({ query: '规划' });
+  const walked = await kbSearch({ query: '规划', live: true });
   assert.equal(triState(walked.coverage), 'unknown');
   assert.equal(walked.coverage.scannedCount, 382);
 
@@ -329,7 +332,7 @@ test('coverage never gets upgraded: a group walk is unknown, only a cursor-backe
     metadataCoverage: { complete: true, scannedCount: 382 },
     roots: [`group-disk-${AUTHORIZED}`],
   });
-  assert.equal(triState((await optimistic({ query: '规划' })).coverage), 'unknown');
+  assert.equal(triState((await optimistic({ query: '规划', live: true })).coverage), 'unknown');
 
   // And the other direction: a cursor-backed drive root keeps its `true`, so the
   // guard is precise instead of blanket pessimism.
@@ -339,7 +342,7 @@ test('coverage never gets upgraded: a group walk is unknown, only a cursor-backe
     roots: ['drive-12'],
     indexHits: [],
   });
-  const complete = await drive({ query: '预算' });
+  const complete = await drive({ query: '预算', live: true });
   assert.equal(triState(complete.coverage), true);
   assert.deepEqual([...complete.roots], ['drive-12']);
 
@@ -348,7 +351,7 @@ test('coverage never gets upgraded: a group walk is unknown, only a cursor-backe
     metadataHits: [metadataHit({ documentId: 'doc-1' })],
     metadataCoverage: { complete: false, scannedCount: 2_000 },
   });
-  assert.equal(triState((await truncated({ query: '规划' })).coverage), false);
+  assert.equal(triState((await truncated({ query: '规划', live: true })).coverage), false);
 
   // Losing the local index narrows recall, so completeness cannot be claimed even
   // when the metadata pass thinks it saw everything.
@@ -358,7 +361,7 @@ test('coverage never gets upgraded: a group walk is unknown, only a cursor-backe
     roots: ['drive-12'],
     indexError: new Error('index closed'),
   });
-  const degraded = await noIndex({ query: '规划' });
+  const degraded = await noIndex({ query: '规划', live: true });
   assert.equal(triState(degraded.coverage), 'unknown', 'a failed body pass cannot be "complete"');
   assert.equal(degraded.bodyIndex.ok, false);
   assert.equal(degraded.hits.length, 1, 'the metadata pass still answers — narrow, but reported');
@@ -373,13 +376,13 @@ test('coverage never gets upgraded: a group walk is unknown, only a cursor-backe
     ],
     indexHits: [bodyHit({ documentId: 'doc-mirror' })],
   });
-  const labelled = await freshness({ query: '规划' });
+  const labelled = await freshness({ query: '规划', live: true });
   assert.deepEqual(
     labelled.hits.map((candidate) => [candidate.documentId, candidate.evidenceState]),
     [['doc-fresh', 'fresh'], ['doc-stale', 'stale'], ['doc-mirror', undefined]],
     'by default a stale hit is returned and labelled, never silently dropped',
   );
-  const strict = await freshness({ query: '规划', strictFreshness: true });
+  const strict = await freshness({ query: '规划', strictFreshness: true, live: true });
   assert.deepEqual(strict.hits.map((candidate) => candidate.documentId), ['doc-fresh'],
     'strict means proven fresh: stale and unproven hits are dropped, not merely labelled');
   await assert.rejects(
@@ -389,30 +392,59 @@ test('coverage never gets upgraded: a group walk is unknown, only a cursor-backe
 });
 
 /* -------------------------------------------------------------------------- */
-/* 4b. the two passes run concurrently without changing the answer            */
+/* 4b. the local pass decides first, without changing the answer              */
 /* -------------------------------------------------------------------------- */
 
 /**
- * The concurrency is an ordering change, not a semantics change. These cases pin
- * the four things that could have moved with it: which pass starts first, which
- * hit is admitted first (that decides result order and the source label of a
- * duplicate), when the allowlist is read, and which failure decides the call.
+ * The local pass now runs *before* the cloud walk starts, because the walk cannot be
+ * cancelled and a local answer makes it pure cost (see `createKbSearch`). These cases
+ * pin what that must and must not change: the allowlist is still read first, a local
+ * hit produces **zero** provider requests, `live: true` still runs both passes and
+ * keeps the merge order, and the same failure still decides the call.
  */
 
-test('both passes start together: the local read does not wait for the cloud walk, and metadata is still admitted first', async () => {
+test('kb_read 默认 maxChars 不再溢出：默认结果低于实测落盘阈值，且 truncated 时仍报全文长度', async () => {
+  // 实测方法：对照三轮真实会话的 `kb_read` 结果与 C:\...\Temp\dsh-spill-*\*.txt 落盘文件——
+  // 13 618 字的工具结果**没有**落盘，49 931 字的结果落盘了（框架把完整结果存成文件，
+  // 模型只拿到首尾 + 路径，于是又多走一步二次读）。默认值必须明显低于这个上界。
+  const EMPIRICAL_SPILL_BOUND_CHARS = 13_618;
+  assert.equal(KB_READ_DEFAULT_MAX_CHARS, 6_000, '默认值必须钉死在被验证过的值上');
+  assert.ok(
+    KB_READ_DEFAULT_MAX_CHARS < EMPIRICAL_SPILL_BOUND_CHARS,
+    `默认 ${KB_READ_DEFAULT_MAX_CHARS} 必须低于实测落盘阈值 ${EMPIRICAL_SPILL_BOUND_CHARS}`,
+  );
+
+  const big = createKbRead({
+    decode: async () => ({ ok: true, payload: {} }),
+    verdict: async () => ({ ok: true }),
+    readKnowledge: async () => ({ text: '' }),
+    now: () => CLOCK,
+    // What the local body reader returns for the field workbook: 6 000 chars served,
+    // 110 255 chars known.
+    readLatest: async ({ maxChars }) => ({ text: '数'.repeat(maxChars), totalChars: 110_255 }),
+  });
+  const result = await big({ documentId: 'doc-big', mode: 'latest' });
+  const payloadLength = JSON.stringify(result).length;
+  assert.equal(result.maxChars, KB_READ_DEFAULT_MAX_CHARS);
+  assert.equal(result.text.length, KB_READ_DEFAULT_MAX_CHARS, '默认只服务 6 000 字');
+  assert.equal(result.truncated, true, '正文比默认值长时必须标 truncated');
+  assert.equal(result.textLength, 110_255, 'truncated 时仍报告全文长度');
+  assert.ok(
+    payloadLength < EMPIRICAL_SPILL_BOUND_CHARS,
+    `默认结果 ${payloadLength} 字必须低于实测落盘阈值 ${EMPIRICAL_SPILL_BOUND_CHARS}`,
+  );
+});
+
+test('本地命中不得发起云端请求：只读镜像、0 次云端调用、<100ms 返回、如实标注 live:false', async () => {
   const events = [];
-  let releaseCloud;
-  const cloudGate = new Promise((resolve) => { releaseCloud = resolve; });
+  let cloudCalls = 0;
   const search = createKbSearch({
     searchKnowledge: async () => {
+      cloudCalls += 1;
       events.push('cloud:start');
-      await cloudGate;
-      events.push('cloud:end');
-      return {
-        hits: [metadataHit({ documentId: 'doc-meta' })],
-        coverage: { complete: false, scannedCount: 9 },
-        roots: [`group-disk-${AUTHORIZED}`],
-      };
+      // If this ever runs, it must fail the test rather than hang: a local hit means
+      // the walk is never started at all.
+      throw new Error('the cloud pass must not start when the local mirror answered');
     },
     readIndex: async () => {
       events.push('body:start');
@@ -426,29 +458,22 @@ test('both passes start together: the local read does not wait for the cloud wal
     now: () => CLOCK,
   });
 
-  const pending = search({ query: '规划' });
-  // Flush microtasks and one immediate: a serial body would sit here waiting for
-  // the cloud and never reach `body:start` before `releaseCloud()`.
-  await new Promise((resolve) => { setImmediate(resolve); });
-  assert.deepEqual(
-    events,
-    ['allowlist', 'cloud:start', 'body:start', 'body:end'],
-    'the allowlist is read first, then both passes run; the local pass finishes while the cloud is still out',
-  );
+  const started = Date.now();
+  const result = await search({ query: '规划' });
+  const elapsed = Date.now() - started;
 
-  releaseCloud();
-  const result = await pending;
-  assert.deepEqual(
-    result.hits.map((hit) => hit.documentId),
-    ['doc-meta', 'doc-body'],
-    'result order is the admission order (metadata first), not the completion order',
-  );
-  assert.equal(result.hits[0].source, 'metadata');
-  assert.equal(result.hits[1].source, 'body');
+  assert.deepEqual(events, ['allowlist', 'body:start', 'body:end'],
+    'a local answer must not start the cloud walk (it cannot be cancelled once started)');
+  assert.equal(cloudCalls, 0, '本地命中不得发起云端请求');
+  assert.ok(elapsed < 100, `本地命中必须在 100ms 内返回，实际 ${elapsed}ms`);
+  assert.deepEqual(result.hits.map((hit) => hit.documentId), ['doc-body']);
+  assert.equal(result.hits[0].source, 'body');
+  assert.equal(result.coverage.live, false, '没有走云端时必须标注 live:false');
+  assert.equal(result.coverage.complete, 'unknown', '只查了镜像时 complete 不能声称完整');
   assert.deepEqual({ ...result.bodyIndex }, { ok: true, hits: 1 });
 });
 
-test('whichever pass settles first, the answer is identical: merge order, higher score and the scope filter do not follow completion', async () => {
+test('live:true 时两路都跑，合并结果与哪一路先完成无关', async () => {
   const sleep = (milliseconds) => new Promise((resolve) => { setTimeout(resolve, milliseconds); });
   const metadataHits = () => [
     metadataHit({ documentId: 'doc-1', score: 1.5 }),
@@ -476,10 +501,10 @@ test('whichever pass settles first, the answer is identical: merge order, higher
     now: () => CLOCK,
   });
 
-  // The local pass used to answer second because it was *called* second. It now
-  // answers first whenever it is faster; neither order may move a field.
-  const localFirst = await build({ cloudDelay: 20, localDelay: 0 })({ query: '规划' });
-  const cloudFirst = await build({ cloudDelay: 0, localDelay: 20 })({ query: '规划' });
+  // `live:true` is the explicit "consult the provider too" path, so it is the one
+  // whose merge order still has to be completion-independent.
+  const localFirst = await build({ cloudDelay: 20, localDelay: 0 })({ query: '规划', live: true });
+  const cloudFirst = await build({ cloudDelay: 0, localDelay: 20 })({ query: '规划', live: true });
   assert.deepEqual(localFirst, cloudFirst, 'the answer may not depend on which pass settles first');
   assert.deepEqual(
     localFirst.hits.map((hit) => hit.documentId),
@@ -493,6 +518,7 @@ test('whichever pass settles first, the answer is identical: merge order, higher
   assert.equal(merged.evidenceState, 'fresh');
   assert.equal(merged.source, 'metadata', 'a duplicate is labelled by the pass that was admitted first');
   assert.equal(JSON.stringify(localFirst).includes(UNAUTHORIZED), false);
+  assert.equal(localFirst.coverage.live, true, 'live:true 表示这次确实等到了云端');
 });
 
 test('concurrency does not change error precedence: a cloud failure still throws, a local failure still only degrades', async () => {
@@ -730,10 +756,28 @@ test('kb_read truncates to maxChars, reports the full length, and never returns 
   const whole = await short({ citationId: token });
   assert.equal(whole.truncated, false);
   assert.equal(whole.text, '短文');
-  assert.equal(whole.maxChars, 40_000, 'the default ceiling is DESIGN §8’s 40KB');
+  assert.equal(whole.maxChars, 6_000, '默认 maxChars 压在大结果落盘阈值（实测 13 618 字未落盘）以下');
   assert.equal(whole.url, '/plugins/ecpan-kb/open/abc', 'a stable link is a legitimate field');
   assert.deepEqual({ ...whole.revision }, { md5: 'a'.repeat(32), version: 3, parserVersion: 2 },
     'the citation revision is reported when the reader does not supply one');
+
+  // A body reader that already cut the text must still report the document's real
+  // length: `totalChars` is the fact the reader knows, and `textLength` has to be
+  // that, not the served slice. The field bug: a 110 255-character workbook answered
+  // `textLength: 60000, truncated: false` because the reader sliced before this layer
+  // could see the full document.
+  const preCut = createKbRead({
+    decode: ({ token: value, now, secret }) => decodeCitation({ token: value, secret, now }),
+    secret: SECRET,
+    now: () => CLOCK + 1_000,
+    verdict: async () => ({ ok: true }),
+    readKnowledge: async () => ({ text: '数'.repeat(6_000), totalChars: 110_255 }),
+  });
+  const cut = await preCut({ citationId: token });
+  assert.equal(cut.truncated, true, '正文比 maxChars 长时必须标 truncated');
+  assert.equal(cut.textLength, 110_255, 'truncated 时仍要报告全文长度');
+  assert.equal(cut.text.length, 6_000, '服务出去的是完整默认上限');
+  assert.equal(cut.maxChars, 6_000);
 
   // The hard top is a clamp, not an error; a non-positive or fractional bound is.
   const clamped = await short({ citationId: token, maxChars: 999_999 });
@@ -1309,31 +1353,36 @@ test('kb_index 同样按会话范围收窄，且越权 rootIds 被拒绝', async
   assert.equal(runCalls.length, 1, '被拒的调用不得触发一次爬取');
 });
 
-test('云端元数据检索默认有预算：超过预算就用本地结果，并如实标注 live:false / complete:"unknown"', async () => {
-  // 真机证据：一次提问里 kb_search 10 次共 302 秒（平均 30.2 秒），而本地 FTS 实测 1~13 ms。
-  // 22 分钟的一轮里 45% 是工具时间，主要就是这 10 次各自等了一遍云端 HTTP 走查。
-  const { kbSearch, calls } = createSearch({
-    // 云端永不返回：模拟慢走查
-    metadataHits: [],
-    indexHits: [bodyHit({ documentId: 'doc-local' })],
-  });
-  const searchKnowledge = () => new Promise(() => {});
+test('本地未命中 + 云端很慢 → 仍在 2s 预算内返回，live:false / complete:"unknown"', async () => {
+  // 本地命中时根本不发云端请求（下一个用例），所以 2s 预算分支只剩"本地没命中"这一条
+  // 路径。这条用例把那条路径钉住：没有它，预算就变成无测试保护的行为。
+  let cloudCalls = 0;
   const slow = createKbSearch({
-    searchKnowledge,
-    readIndex: async () => [bodyHit({ documentId: 'doc-local' })],
+    searchKnowledge: () => {
+      cloudCalls += 1;
+      return new Promise(() => {});
+    },
+    readIndex: async () => [],
     authorizedGroupIds: () => [AUTHORIZED],
     now: () => CLOCK,
   });
 
   const started = Date.now();
-  const result = await slow({ query: '风险防控' }, {});
+  let error;
+  try {
+    await slow({ query: '库里没有的词' }, {});
+  } catch (thrown) {
+    error = thrown;
+  }
   const elapsed = Date.now() - started;
 
+  assert.equal(cloudCalls, 1, '本地没命中时云端必须被问一次');
+  assert.ok(elapsed >= 1_900, `必须真的等过预算，实际 ${elapsed}ms`);
   assert.ok(elapsed < 4_000, `默认必须在预算内返回，实际 ${elapsed}ms`);
-  assert.equal(result.hits.length, 1, '超时不是空结果：本地命中照常返回');
-  assert.equal(result.coverage.live, false, '超时必须如实标注 live:false');
-  assert.equal(result.coverage.complete, 'unknown', '没有重新走过语料时 complete 不能是 true');
-  assert.ok(kbSearch && calls, 'fixture sanity');
+  // 预算到点、云端没有答案：这是"本次未命中"，不是"知识库里不存在"。
+  assert.equal(error?.code, 'NO_EVIDENCE');
+  assert.equal(error?.details?.coverage?.live, false, '超时必须如实标注 live:false');
+  assert.equal(error?.details?.coverage?.complete, 'unknown', '没有重新走过语料时 complete 不能是 true');
 });
 
 test('live:true 时仍然等云端跑完（需要实时语料时不受预算限制）', async () => {
@@ -1352,13 +1401,19 @@ test('live:true 时仍然等云端跑完（需要实时语料时不受预算限�
   assert.equal(result.coverage.live, true);
 });
 
-test('本地已命中时，云端那一路只给很短宽限：慢云端不能把答案拖到秒级', async () => {
-  // 真机证据：一轮 2.9 分钟的会话里 18 次 kb_search 各花 2 秒 = 36 秒（工具的 95%），
-  // 而本地索引当时已覆盖 1799/1799。云端命中仍然合并，但不该独占预算。
+test('本地已命中时云端请求计数为 0：改写自"只给很短宽限"的旧断言', async () => {
+  // 旧断言（本文件历史版本）：本地命中时云端只等 300ms，「慢云端不能把答案拖到秒级」。
+  // 真机实测否掉了那个设计——300ms 宽限下本地命中的调用仍是 352/355/358/416ms
+  // （首次冷开索引 1 278ms），因为 HTTP 一旦发出就不可取消。所以契约改成更严格的一句：
+  // 本地命中时**一次请求都不发**。旧的"短宽限"不再存在，这条断言因此不是被删掉，而是
+  // 被"计数为 0"替代。
+  let cloudCalls = 0;
   let localCalled = 0;
   const search = createKbSearch({
-    // 云端永不返回（模拟慢走查）
-    searchKnowledge: () => new Promise(() => {}),
+    searchKnowledge: async () => {
+      cloudCalls += 1;
+      return { hits: [metadataHit({ documentId: 'doc-cloud' })] };
+    },
     readIndex: async () => {
       localCalled += 1;
       return [bodyHit({ documentId: 'doc-local' })];
@@ -1370,7 +1425,8 @@ test('本地已命中时，云端那一路只给很短宽限：慢云端不能�
   const result = await search({ query: '风险防控' }, {});
   const elapsed = Date.now() - started;
   assert.equal(localCalled, 1);
-  assert.ok(elapsed < 1_200, `本地已命中时必须在宽限内返回，实际 ${elapsed}ms`);
-  assert.equal(result.hits.length, 1, '本地命中照常返回');
-  assert.equal(result.coverage.live, false, '宽限内没等到云端时必须如实标注 live:false');
+  assert.equal(cloudCalls, 0, '本地命中不得发起云端请求');
+  assert.ok(elapsed < 100, `本地命中必须在 100ms 内返回，实际 ${elapsed}ms`);
+  assert.deepEqual(result.hits.map((hit) => hit.documentId), ['doc-local'], '只返回本地命中');
+  assert.equal(result.coverage.live, false, '没有走云端时必须如实标注 live:false');
 });

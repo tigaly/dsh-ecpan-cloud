@@ -953,6 +953,12 @@ export async function openKnowledgeIndexForRoot({
       if (target.kind !== undefined) hit.kind = target.kind;
       if (target.groupId !== undefined) hit.groupId = target.groupId;
       if (typeof row.dirId === 'string' && row.dirId !== '') hit.dirId = row.dirId;
+      // The revision the index stored is what lets the Host mint a citation for a
+      // body-only hit. Without it, a local answer carries no `citationId`, so the
+      // Client card has no open route and `kb_read(citationId)` cannot name it — the
+      // exact regression the "local answer, no cloud walk" change would otherwise
+      // introduce.
+      if (row.revision !== undefined) hit.revision = row.revision;
       const excerpt = excerptFor(row.documentId, query);
       if (excerpt !== undefined) hit.excerpt = excerpt;
       const snippet = snippetFor(active, row.documentId, query);

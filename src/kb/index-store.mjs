@@ -1107,13 +1107,23 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
     const limit = Number.isSafeInteger(maxChars) && maxChars > 0 ? maxChars : 20_000;
     const row = statements.getBody.get(id);
     if (row && typeof row.text === 'string' && row.text !== '') {
-      const truncated = row.text.length > limit;
-      return Object.freeze({ text: truncated ? row.text.slice(0, limit) : row.text, truncated, degraded: false });
+      // The full length is reported even when the text is cut: `kb_read` has to be
+      // able to say "this is 110 255 characters, you got the first 6 000" instead of
+      // reporting the served slice as if it were the document (the field bug where a
+      // 60 000-character read claimed `textLength: 60000, truncated: false` for a
+      // 110 255-character workbook).
+      const totalChars = row.text.length;
+      const truncated = totalChars > limit;
+      return Object.freeze({
+        text: truncated ? row.text.slice(0, limit) : row.text, truncated, degraded: false, totalChars,
+      });
     }
     const tokens = statements.chunksOf.all(id).map((entry) => entry.body).join('\n\n');
     if (tokens === '') return undefined;
     const truncated = tokens.length > limit;
-    return Object.freeze({ text: truncated ? tokens.slice(0, limit) : tokens, truncated, degraded: true });
+    return Object.freeze({
+      text: truncated ? tokens.slice(0, limit) : tokens, truncated, degraded: true, totalChars: tokens.length,
+    });
   }
 
   /**

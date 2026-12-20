@@ -306,7 +306,8 @@ test('readIndex 接进 createKbSearch 后能返回正文命中，含 documentId 
   });
 
   const value = await kbSearch({ query: '隧穿补偿' });
-  assert.equal(calls.searchKnowledge, 1);
+  // 契约变更：本地命中时不再发起云端走查（0 次），live:true 才是显式问云端的那条路。
+  assert.equal(calls.searchKnowledge, 0, '本地命中不得发起云端请求');
   assert.equal(calls.readIndex.length, 1);
   assert.equal(value.bodyIndex.ok, true, '本地索引这一趟真的跑了');
   assert.equal(value.bodyIndex.hits, 1);
@@ -474,10 +475,9 @@ test('Host：installKbTools 的 readIndex 接到本服务后，kb_search 返回�
   assert.equal(value.hits[0].documentId, '7001');
   assert.equal(value.hits[0].source, 'body');
   assert.match(value.hits[0].excerpt, /隧穿补偿/u);
-  // The metadata pass ran too (it is the other half of the answer), and no crawl
-  // was triggered by the search: the walk is only reachable through an explicit
-  // `ingestKnowledgeRootOnce`.
-  assert.equal(service.calls.search.length, 1);
+  // 契约变更（同上）：默认路径的本地命中不发云端搜索；缓存检索仍由本地索引回答。
+  // 旧断言是「metadata pass 也跑了一次」——那正是被实测证伪的 1.2~1.5s 来源。
+  assert.equal(service.calls.search.length, 0, '本地命中不得发起云端请求');
   assert.equal(service.calls.account, 1);
 });
 

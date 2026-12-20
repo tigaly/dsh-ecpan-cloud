@@ -5,6 +5,15 @@ import { readKbEnabled } from './kb/state.mjs';
 
 const REMOTE_METHOD_DESCRIPTOR = '@deepseek-ai/dsh-typert-protocol/remote-methods';
 
+/**
+ * The knowledge-base crawl's stable codes (`KB_INDEX_*`, `KB_INGEST_*`).
+ *
+ * `src/kb/tools-impl.mjs` and `src/index.mjs` already refuse with codes of exactly this
+ * shape; naming the shape once is what lets `translateError` forward them without a
+ * second, hand-maintained list that would rot the first time a new refusal is added.
+ */
+const KB_CRAWL_CODE = /^KB_[A-Z0-9_]{1,60}$/u;
+
 /** Browser-callable methods. All other cloud methods stay Host-only. */
 export const ECPAN_CLOUD_REMOTE_METHODS = Object.freeze([
   'status',
@@ -29,6 +38,10 @@ export const ECPAN_CLOUD_REMOTE_METHODS = Object.freeze([
   'sourcesList',
   'sourcesAdd',
   'sourcesRemove',
+  // 面板上的「手工全量」按钮：一次 `mode:'full'` 的抓取（强制重读、跳过 unchanged
+  // 探针），与每周自动全量共用**同一个** single-flight runner。它不绕过任何授权：
+  // 抓取仍走 `ingestGrantedRoots`，根必须落在 Grant 覆盖范围内。
+  'kbIndexFull',
 ]);
 
 function marker() {
@@ -265,6 +278,15 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
   if (typeof TypertRemoteService !== 'function') return null;
 
   const kb = options.kb && typeof options.kb === 'object' ? options.kb : {};
+  /**
+   * The manual full sync is a **management** method (`src/cloud/management.mjs`
+   * `kbIndexFull`), like every other browser-callable operation: this prototype method
+   * is only the Remote marker plus the error projection. The runner is handed to the
+   * management boundary here because the install built it
+   * (`createKbFullSync({ index: rootIndexer })`) so the button and the weekly timer
+   * share one single-flight crawl.
+   */
+  const fullIndex = typeof kb.runFullIndex === 'function' ? kb.runFullIndex : undefined;
   // `ctx.agents.get(sessionId)` is the kernel registry that owns live Agents. It
   // is read lazily, by name and without `inject`, so a Host that never loads that
   // service still answers every other Remote method; a host that cannot answer is
@@ -303,7 +325,9 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
     constructor(host, facade) {
       super(host, 'ecpanCloud');
       this.facade = facade;
-      this.management = createEcpanCloudManagement(facade);
+      this.management = createEcpanCloudManagement(facade, {
+        ...(fullIndex === undefined ? {} : { fullIndex }),
+      });
       // Preserve every existing Host consumer. Only the listed prototype methods
       // carry Remote markers; the facades below are not browser-callable merely
       // because they are properties of this service.
@@ -326,7 +350,20 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
     close() { return this.facade.close(); }
 
     translateError(error, remote) {
-      if (!remote || error?.isDSHRemoteError === true || !ERROR_CODE_VALUES.includes(error?.code)) return error;
+      if (!remote || error?.isDSHRemoteError === true) return error;
+      // The knowledge base's crawl codes (`KB_INDEX_UNAVAILABLE`, `KB_INGEST_*`,
+      // `KB_INDEX_ROOT_UNAVAILABLE`) are stable **by name** but are not contract codes:
+      // `ERROR_CODE_VALUES` lists what a generic cloud consumer understands. Folding
+      // them into `gateway/internal` would cost the panel the only thing it can act on
+      // ("the index is unavailable" vs "another run is going"), so they are forwarded
+      // as Remote errors. The message is rebuilt here from the code and never taken from
+      // the error, because a provider message can carry a path or a signed address.
+      if (typeof error?.code === 'string' && KB_CRAWL_CODE.test(error.code)) {
+        return new RemoteError(error.code, `knowledge base full sync failed: ${error.code}`, {
+          ...(typeof error.reason === 'string' ? { reason: error.reason } : {}),
+        }, { cause: error });
+      }
+      if (!ERROR_CODE_VALUES.includes(error?.code)) return error;
       // Connection preserves RemoteError but folds an ordinary CloudError into
       // gateway/internal. Convert only in the Gateway-derived invocation so the
       // original Host API keeps throwing its original CloudError class.
@@ -392,6 +429,18 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
     sourcesList(providerId) { return this.invoke(() => this.management.sourcesList(providerId)); }
     sourcesAdd(providerId, source) { return this.invoke(() => this.management.sourcesAdd(providerId, source)); }
     sourcesRemove(providerId, sourceId) { return this.invoke(() => this.management.sourcesRemove(providerId, sourceId)); }
+
+    /**
+     * The manual full sync, for the panel's button. `options` is the one wire parameter
+     * (`kbIndexFull({})`, or `{ rootIds }` to narrow).
+     *
+     * Answers `{ documents, failures, continues }` for the run it made, or
+     * `{ busy: true }` when a full sync — this method's own previous call or the weekly
+     * pass — is already running. It never stacks a second crawl and never waits for the
+     * running one: the caller asked for *a* run, and "one is already going" is the
+     * honest answer to that question.
+     */
+    kbIndexFull(options) { return this.invoke(() => this.management.kbIndexFull(options)); }
   }
 
   Object.defineProperty(EcpanCloudController.prototype, REMOTE_METHOD_DESCRIPTOR, {

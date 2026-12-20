@@ -204,6 +204,13 @@ test('真实 Typert/Gateway：全部端点可调，管理读写到达 Host store
   assert.equal(removedSource.spaceUnlisted, true);
   assert.equal(host.ecpanCloud.grants.get(addedSource.grantId).enabled, false);
   assert.deepEqual(host.ecpanCloud.settings.get('bot-1').groupDisks.authorizedSpaceIds, ['750780']);
+
+  // 面板的「手工全量」按钮：这是一个**真的会被点**的入口，所以它的失败必须是可读的码，
+  // 而不是 `gateway/internal`。这个 Host 没有任何云盘群组空间的 Grant，抓取在发起网络
+  // 请求之前就按名拒绝——正好用来证明 `KB_*` 码穿过 Gateway 仍然是码。
+  const fullSync = await remote.ecpanCloud.kbIndexFull({});
+  assert.equal(fullSync.ok, false, 'a full sync with nothing granted must not report success');
+  assert.equal(fullSync.error.code, 'KB_INDEX_ROOT_UNAVAILABLE');
 });
 
 test('真实 Gateway 保留 revision/provider/账号/兼容业务码，Host 本地仍抛 CloudError', async (t) => {

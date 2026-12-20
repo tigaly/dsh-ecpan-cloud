@@ -1,4 +1,5 @@
 import { CloudError } from '../contract/index.mjs';
+import { KB_FULL_SYNC_UNAVAILABLE, KbFullSyncError } from '../kb/full-sync.mjs';
 import {
   GRANT_PATCH_KEYS,
   NEEDS_ACCOUNT_CONFIRMATION,
@@ -12,6 +13,9 @@ import { validateScopeResources } from './scope-resources.mjs';
 export const GRANT_CREATE_KEYS = Object.freeze([
   'callerId', 'scopes', 'resources', 'expiresAt', 'expiry', 'notBefore', 'enabled',
 ]);
+
+/** The fields the browser may send to `kbIndexFull`. */
+export const KB_INDEX_FULL_KEYS = Object.freeze(['rootIds']);
 
 function plainObject(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -299,11 +303,42 @@ function compareGroupDiskSpaces(left, right) {
  * optimistic-revision checks here. In particular, a Remote call cannot turn patch
  * fields into identity fields, silently backfill a legacy Grant, or confirm a
  * bound Grant under another provider.
+ *
+ * @param {object} service the cloud facade
+ * @param {object} [options]
+ * @param {(input: {rootIds?: string[]}) => Promise<object>} [options.fullIndex] the
+ *   single-flight full crawl the install built (`createKbFullSync(...).runFullIndex`).
+ *   It is injected rather than implemented here because a crawl needs this Host's
+ *   Cordis context, data directory and the one `ingestGrantedRoots` entry point —
+ *   none of which this boundary owns. Omitted, `kbIndexFull` refuses by name.
  */
-export function createEcpanCloudManagement(service) {
+export function createEcpanCloudManagement(service, options = {}) {
   if (!service?.grants || !service?.settings || typeof service.account !== 'function') {
     throw new TypeError('createEcpanCloudManagement requires the complete ecpanCloud service.');
   }
+
+  /**
+   * The manual full sync behind the panel's button.
+   *
+   * Two things are decided **here** instead of by the caller: the whitelist (a request
+   * may narrow the crawl and may not carry anything else), and the refusal when this
+   * Host has no runner wired — a named `KB_INDEX_UNAVAILABLE`, never a silent zero,
+   * because "0 documents" from a method that did nothing is indistinguishable from a
+   * finished sync of an empty space.
+   *
+   * The run itself is `mode:'full'`: that decision belongs to the runner
+   * (`createKbFullSync`), so the button and the weekly timer cannot disagree about what
+   * "full" means.
+   */
+  const fullIndex = typeof options?.fullIndex === 'function' ? options.fullIndex : null;
+  const runFullIndex = async (value) => {
+    if (fullIndex === null) {
+      throw new KbFullSyncError(KB_FULL_SYNC_UNAVAILABLE, 'full-sync-not-wired');
+    }
+    const input = objectArgument(value ?? {}, 'options', 'INVALID_ARGUMENT');
+    assertKeys(input, KB_INDEX_FULL_KEYS, 'options', 'INVALID_ARGUMENT');
+    return fullIndex(input);
+  };
 
   const requireGrant = (grantId) => {
     const grant = service.grants.get(grantIdOf(grantId));
@@ -736,5 +771,7 @@ export function createEcpanCloudManagement(service) {
     sourcesList: listSources,
     sourcesAdd: addSource,
     sourcesRemove: removeSource,
+    // 面板的「手工全量」按钮：一次 `mode:'full'` 抓取，或者 `{ busy: true }`。
+    kbIndexFull: runFullIndex,
   });
 }

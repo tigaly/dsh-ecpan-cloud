@@ -172,6 +172,23 @@ const KB_STATUS = () => z.object({
   unavailableRoots: z.array(z.string().min(1).max(512)).optional(),
   unready: z.boolean().optional(),
 });
+// 「手工全量」的入参：`rootIds` 缺省 = 全部已授权根，与 `kb_index` 同名字段同义。
+// `.strict()` 是刻意的：这是浏览器的输入边界，多带的键必须在这一层被拒，而不是靠
+// Host 的 `grantedRootFor` 兜底——一个"顺手带上了 callerId"的请求不该走那么远。
+const KB_INDEX_FULL_INPUT = () => z.object({
+  rootIds: z.array(z.string().min(1).max(512)).max(64).optional(),
+}).strict();
+// 结果有两种形态，且它们不能混：一次运行给三个总量，正在进行时给 `busy`。
+// 如果用一个"三个字段都可选"的对象，浏览器读 `result.documents ?? 0` 就会把一次
+// **被跳过**的调用读成"这次同步完成了 0 个文档"——两种事实必须能在编解码层区分开。
+const KB_INDEX_FULL_RESULT = () => z.union([
+  z.object({ busy: z.literal(true) }),
+  z.object({
+    documents: z.number().int().nonnegative(),
+    failures: z.number().int().nonnegative(),
+    continues: z.boolean(),
+  }),
+]);
 
 function codec(create, { jsonSchema, jsonSchemaError, description } = {}) {
   return {
@@ -317,6 +334,16 @@ const methods = {
       parameter('sourceId', '来源标识（即后台 Grant 的 id）。', SOURCE_ID),
     ],
     result: SOURCE_REMOVE_RESULT,
+  },
+  kbIndexFull: {
+    description: '手工触发一次知识库全量同步（强制重读、跳过 unchanged 探针），'
+      + '返回本次运行的文档数 / 失败数 / 是否还有后续；已有一次全量在跑时直接返回 '
+      + '{ busy: true }，不叠加第二次抓取。',
+    // 参数名就是线格式：客户端必须传一个对象（`kbIndexFull({})` 或
+    // `kbIndexFull({ rootIds: [...] })`），Host 方法名与参数名要和 `src/remote.mjs`
+    // 里的签名一致，否则 Gateway 会把它当成多余参数拒掉。
+    parameters: [parameter('options', '可选对象：rootIds 限定本次全量的根（缺省=全部已授权根）。', KB_INDEX_FULL_INPUT)],
+    result: KB_INDEX_FULL_RESULT,
   },
 };
 

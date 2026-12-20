@@ -1,10 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { openKnowledgeIndexForRoot } from '../src/kb/index-service.mjs';
+import { extractText } from '../src/kb/extract.mjs';
+import {
+  PACKAGED_EXTRACTOR_EXTENSIONS,
+  createExternalExtractor,
+  resolvePythonPath,
+} from '../src/kb/extract-external.mjs';
 import { KB_SNIPPET_MAX_CHARS, needlesOf, snippetOf } from '../src/kb/snippet.mjs';
 import { KB_EXCERPT_MAX_CHARS, createKbSearch, kbModelView } from '../src/kb/tools-impl.mjs';
 
@@ -121,7 +129,7 @@ function diskItem({ id, name }) {
   };
 }
 
-async function openService(t, { dataDir, layout, files }) {
+async function openService(t, { dataDir, layout, files, readFile: injectedReadFile, extract, admit }) {
   const fetchGroupList = async (body) => {
     const items = Array.isArray(layout[body.parentId]) ? layout[body.parentId] : [];
     const page = Number(body.reqPage);
@@ -135,11 +143,11 @@ async function openService(t, { dataDir, layout, files }) {
       },
     };
   };
-  const readFile = async (input) => {
+  const readFile = injectedReadFile ?? (async (input) => {
     const entry = files[input.appFileId];
     assert.ok(entry !== undefined, `no fixture bytes for ${input.appFileId}`);
     return { bytes: Buffer.from(entry.text, 'utf8') };
-  };
+  });
   const service = await openKnowledgeIndexForRoot({
     root: ROOT_ID,
     dataDir,
@@ -147,6 +155,8 @@ async function openService(t, { dataDir, layout, files }) {
     fetchGroupList,
     createdByUsn: 10054994,
     readFile,
+    ...(extract === undefined ? {} : { extract }),
+    ...(admit === undefined ? {} : { admit }),
     now: () => CLOCK,
   });
   t.after(() => service.close());
@@ -191,6 +201,77 @@ test('真索引：命中深在第二个 sheet 时 snippet 带出答案，excerpt
   assert.equal(typeof hit.excerpt, 'string');
   assert.equal(hit.excerpt.length <= 200, true);
   assert.equal(/10\.153\.244\.14/u.test(hit.excerpt), false, 'excerpt 是头部预览，不该出现第二个 sheet 的内容');
+});
+
+test('真 xlsx（3 个 sheet）：命中词只在第 3 个 sheet 的中间行，snippet 必须包含它', async (t) => {
+  // 现场那一份就是 .xlsx：命中在第二个 sheet，头部预览到不了。这里用真正的工作簿走
+  // 真正的提取桥（openpyxl），把"命中的词只出现在第 3 个 sheet 的中间行"钉死。
+  const dataDir = await tempDataDir('xlsx-');
+  const workbookPath = join(dataDir, '资产盘点-现网.xlsx');
+  const script = [
+    'import sys',
+    'from openpyxl import Workbook',
+    'wb = Workbook()',
+    's1 = wb.active',
+    's1.title = "数智化能力平台"',
+    'for i in range(12):',
+    '    s1.append(["拓扑资源池", "专属云", "10.153.244.102", "数智化能力平台"])',
+    's2 = wb.create_sheet("移动云应用身份协作平台AICP")',
+    'for i in range(12):',
+    '    s2.append(["应用身份", "协作", "10.64.4.77", "AICP"])',
+    's3 = wb.create_sheet("风险防控智慧监督平台")',
+    's3.append(["业务拓扑", "池-拓扑资源池", "内网IP", "设备SN", "主机名称", "部署服务"])',
+    'for i in range(8):',
+    '    s3.append(["产品部署期", "专属云", f"10.153.244.{150 + i}", "N/A", f"其他主机-{i}", "其他服务"])',
+    's3.append(["产品部署期", "精简流程引擎", "风险防控智慧监督平台", "10.153.244.141", "thinkrisk-001", "智慧风控流程引擎 keepalived haproxy"])',
+    'for i in range(8):',
+    '    s3.append(["产品部署期", "专属云", f"10.153.244.{180 + i}", "N/A", f"后续主机-{i}", "其他服务"])',
+    'wb.save(sys.argv[1])',
+  ].join('\n');
+  const built = spawnSync('python', ['-c', script, workbookPath], { encoding: 'utf8' });
+  if (built.status !== 0) {
+    t.skip(`python/openpyxl unavailable: ${String(built.stderr).split('\n')[0]}`);
+    return;
+  }
+  const bytes = readFileSync(workbookPath);
+
+  // The production extractor for Office files is the Python bridge (`extract-external`);
+  // the in-process extractor refuses .xlsx by name, which is why the service is opened
+  // with the same composition `installKbTools` uses.
+  const external = createExternalExtractor({
+    pythonPath: resolvePythonPath({ env: process.env }),
+    extensions: PACKAGED_EXTRACTOR_EXTENSIONS,
+    tempRoot: join(dataDir, 'tmp'),
+  });
+  if (external === null) {
+    t.skip('external extractor unavailable');
+    return;
+  }
+  const extract = async (input) => (input?.name?.endsWith('.xlsx') ? external(input) : extractText(input));
+
+  const service = await openService(t, {
+    dataDir,
+    layout: { [GROUP]: [diskItem({ id: '2001', name: '资产盘点-现网.xlsx' })] },
+    files: {},
+    readFile: async () => ({ bytes }),
+    extract,
+    // `ingest.mjs` asks the caller which extensions this Host can extract; the
+    // production wiring answers from the same probed list the bridge was built with.
+    admit: (item) => PACKAGED_EXTRACTOR_EXTENSIONS.includes(
+      String(item?.name ?? '').slice(String(item?.name ?? '').lastIndexOf('.') + 1).toLowerCase(),
+    ),
+  });
+  const ingest = await service.ingest();
+  assert.equal(ingest.documents, 1, 'xlsx 必须真的被提取进索引');
+
+  const hits = await service.search({ query: '风险防控智慧监督平台' });
+  assert.equal(hits.length, 1);
+  const hit = hits[0];
+  // 命中在第 3 个 sheet 的中间行：头部预览必然看不到，snippet 必须定位到那里。
+  assert.equal(typeof hit.snippet, 'string');
+  assert.match(hit.snippet, /风险防控智慧监督平台/u, 'snippet 必须包含只在第 3 个 sheet 出现的命中词');
+  assert.match(hit.snippet, /10\.153\.244\.141/u, '同一行的 IP 必须在窗口里');
+  assert.equal(/10\.153\.244\.102/u.test(hit.snippet), false, '第一个 sheet 的内容不该出现在命中窗口里');
 });
 
 test('真索引：只有检索词汤、没有可读正文的旧行不带 snippet（不拿词汤冒充原文）', async (t) => {

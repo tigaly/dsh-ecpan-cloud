@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { KB_PROMPT_SECTION, KB_USAGE_LINES, createKbSectionText } from '../src/kb/prompt.mjs';
-import { KB_READ_SAFE_MAX_CHARS, toLosslessJson } from '../src/kb/tools-impl.mjs';
+import { KB_READ_ANCHOR_LEAD_CHARS, KB_READ_SAFE_MAX_CHARS, toLosslessJson } from '../src/kb/tools-impl.mjs';
 import {
   KB_DISABLED,
   KB_TOOL_NAMES,
@@ -313,6 +313,74 @@ test('kb_read 的 schema 不再诱导大值：描述写出安全上限，并把"
   assert.match(promptText, /offset/u);
   assert.match(promptText, new RegExp(String(KB_READ_SAFE_MAX_CHARS), 'u'),
     '提示词里的安全上限必须与实现同源');
+});
+
+test('kb_read 的 query 参数：schema 与提示词都指向"命中所在的那张 sheet"', () => {
+  // 0.7.33 的现场归因：带 offset 分页的 kb_read 实测里，官网 7 次、公司 8 次调用**全部**
+  // offset:0，其中 6~7 次拿到同一段 returned≈12 950 / hasMore:true，模型从不跟 nextOffset。
+  // 所以工具必须接受"你检索用的词"，一次把命中所在的那一块给出来——描述与提示词都要说这件事，
+  // 否则模型只会继续传 offset:0。
+  const definitions = createKbToolDefinitions({
+    search: async () => ({}),
+    read: async () => ({}),
+    index: async () => ({}),
+    isEnabledForSession: () => true,
+  });
+  const read = definitions.find((definition) => definition.name === 'kb_read');
+  const query = read.parameters.properties.query;
+  assert.ok(query, 'kb_read 必须接受 query');
+  assert.equal(String(query.type), 'string');
+  assert.match(query.description, /=== Sheet: /u, '描述要写出正文里真实存在的 sheet 标记');
+  assert.match(query.description, /anchoredAt/u, '要说明结果里的定位事实');
+  assert.match(query.description, /hasMore 为 false/u, '要说明整块给全时 hasMore 为 false');
+  assert.match(query.description, /不要再读/u, '必须明确"整块给全就别再读"');
+  assert.match(query.description, /块内/u, 'offset 在带 query 时是块内偏移，这一点必须写清楚');
+  assert.match(query.description, new RegExp(String(KB_READ_ANCHOR_LEAD_CHARS), 'u'),
+    '窗口的前后字数必须与实现同源');
+  assert.match(read.description, /query/u, '工具描述本身也要指向 query');
+
+  const promptText = KB_USAGE_LINES.join('\n');
+  assert.match(promptText, /带上你检索用的词（query）/u, '提示词必须要求 kb_read 带 query');
+  assert.match(promptText, /=== Sheet: /u, '提示词要说明 xlsx 正文按 sheet 标记分块');
+  assert.match(promptText, /hasMore:false 就说明这一块已经给全，不要再读/u,
+    '提示词必须给出"拿到 false 就停"的明确动作');
+  assert.match(promptText, new RegExp(String(KB_READ_ANCHOR_LEAD_CHARS), 'u'),
+    '提示词里的窗口字数必须与实现同源');
+});
+
+test('kb_read 的 query 走完整定义链：参数原样到手，模型看到的渲染里有 anchoredAt / block', async () => {
+  const calls = [];
+  const definitions = createKbToolDefinitions({
+    search: async () => ({}),
+    read: async (args) => {
+      calls.push(args);
+      return {
+        documentId: 'doc-1',
+        textLength: 110_255,
+        maxChars: KB_READ_SAFE_MAX_CHARS,
+        offset: 0,
+        returnedChars: 5,
+        truncated: false,
+        hasMore: false,
+        anchoredAt: 102_004,
+        block: '风险防控智慧监督平台',
+        text: '整张表的原文',
+      };
+    },
+    index: async () => ({}),
+    isEnabledForSession: () => true,
+  });
+  const read = definitions.find((definition) => definition.name === 'kb_read');
+  const args = { documentId: 'doc-1', mode: 'latest', query: '风险防控智慧监督平台' };
+  const { agent } = createFakeAgent();
+  const value = await read.execute(args, { name: 'kb_read', agent, signal: new AbortController().signal });
+  assert.deepEqual(calls, [args], 'query 必须原样交到业务层，不能被 schema 层吞掉');
+
+  const [block] = read.output.render(args, value);
+  const rendered = JSON.parse(block.text);
+  assert.equal(rendered.anchoredAt, 102_004, '模型必须看得到命中位置');
+  assert.equal(rendered.block, '风险防控智慧监督平台', '模型必须看得到命中的 sheet 名');
+  assert.equal(rendered.hasMore, false);
 });
 
 test('toLosslessJson：上游畸形字段不得让整个工具结果无法 JSON 往返', () => {

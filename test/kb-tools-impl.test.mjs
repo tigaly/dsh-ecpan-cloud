@@ -11,6 +11,7 @@ import {
   KB_INDEX_PATH_UNKNOWN,
   KB_INDEX_PATHS_MAX,
   KB_NO_EVIDENCE,
+  KB_READ_ANCHOR_LEAD_CHARS,
   KB_READ_DEFAULT_MAX_CHARS,
   KB_READ_MAX_CHARS,
   KB_READ_SPILL_SAFE_CHARS,
@@ -1068,6 +1069,325 @@ test('kb_read 引号密集的正文可以用 offset 翻页读完：每段都在�
   assert.ok(whole.startsWith(head), '覆盖首段特征词');
   assert.ok(whole.endsWith(tail), '覆盖末段特征词');
   assert.ok(whole.includes(tail));
+});
+
+/* -------------------------------------------------------------------------- */
+/* 6c. kb_read({ query })：一次就拿到答案所在的那一块                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 一个 worksheet 块，按生产者 `scripts/extract/sheet.py:71` 的原样写：
+ * `"\n=== Sheet: %s ===\n"` + 每行以 `\n` 结束、行内单元格用 ` | ` 连接。
+ *
+ * 真数据（0.7.32/0.7.33 两轮实测的同一份 110 255 字正文）就是这种形状，
+ * 所以这里的 fixture 不是"类似"而是"同一种"：解析方式只在真形状上才值得信任。
+ */
+function sheetBlockOf(name, lines) {
+  return `\n=== Sheet: ${name} ===\n${lines.map((line) => `${line}\n`).join('')}`;
+}
+
+/** 表格行：一行五列，够长（≈55 字）以便把 sheet 堆到需要的大小。 */
+function assetRows(prefix, count) {
+  return Array.from({ length: count }, (_, i) => `${prefix}-${i} | 专属云 | 华东-1 | 10.153.244.${100 + (i % 100)} | SZIDC-node-${i}`);
+}
+
+test('kb_read 带 query：命中在第 3 个 sheet 中部时只返回那一张，整张给完 hasMore:false', async () => {
+  const SHEET_ONE = sheetBlockOf('数智化能力平台', [
+    '业务拓扑 | 池-拓扑资源池 | 所属可用区名称 | 内网IP',
+    ...assetRows('数智化能力平台', 130),
+  ]);
+  const SHEET_TWO = sheetBlockOf('项目管理平台', [
+    '业务拓扑 | 池-拓扑资源池 | 所属可用区名称 | 内网IP',
+    ...assetRows('项目管理平台', 130),
+  ]);
+  // 命中词只在第三张表的中部出现一次：上一行就是部署服务，下一行是 IP 与主机名。
+  const SHEET_THREE = sheetBlockOf('风险防控智慧监督平台', [
+    '部署服务 | 内网IP | 主机名称 | 系统类型 | 负责人',
+    ...assetRows('风控网关', 20),
+    '智慧风控流程引擎',
+    '10.153.244.141 | SZIDC-thinkrisk-001 | Linux | 张三',
+    ...assetRows('风控采集', 20),
+  ]);
+  const text = `${SHEET_ONE}${SHEET_TWO}${SHEET_THREE}`;
+  // 头部预览（默认 6 000 字）到不了第三张表：这正是 0.7.32/0.7.33 上模型反复 kb_read 的原因。
+  assert.ok(text.indexOf('智慧风控流程引擎') > KB_READ_DEFAULT_MAX_CHARS,
+    '正文要够长，默认那一段头部读到不了命中的位置');
+
+  const read = pagedReadOf(text);
+  const result = await read({ documentId: 'doc-assets', mode: 'latest', query: '智慧风控流程引擎' });
+
+  assert.equal(result.block, '风险防控智慧监督平台', 'block 必须是命中所在的那张 sheet 名');
+  assert.ok(result.text.includes('智慧风控流程引擎'), '命中的词本身必须在返回的正文里');
+  assert.ok(result.text.includes('10.153.244.141'), '命中下一行的内容也必须在（那张表整张给回）');
+  assert.equal(result.text.includes('=== Sheet: 数智化能力平台 ==='), false,
+    '不能把第 1 个 sheet 的标志串带回来');
+  assert.equal(result.text.includes('=== Sheet: 项目管理平台 ==='), false,
+    '也不能带别的 sheet：只要命中所在的那一张');
+  assert.ok(result.text.startsWith('=== Sheet: 风险防控智慧监督平台 ==='),
+    '返回的是那张 sheet 的原文，从它自己的标题行开始');
+  assert.equal(result.text, text.slice(text.indexOf('=== Sheet: 风险防控智慧监督平台 ===')),
+    '整张 sheet = 从它的标记行到全文末尾（它是最后一张）');
+
+  const markerAt = text.indexOf('=== Sheet: 风险防控智慧监督平台 ===');
+  assert.equal(result.anchoredAt, text.indexOf('智慧风控流程引擎'), 'anchoredAt 是命中在全文里的字符偏移');
+  assert.ok(result.anchoredAt > markerAt, '命中确实在这张表的中部，而不是被标题行"碰巧"定位到');
+
+  assert.equal(result.hasMore, false, '整张 sheet 都给了，hasMore 必须是 false（这是模型停下来的信号）');
+  assert.equal(result.truncated, false);
+  assert.equal('nextOffset' in result, false, '没有下一页时不报 nextOffset');
+  assert.equal(result.returnedChars, result.text.length);
+  assert.equal(result.textLength, text.length, 'textLength 仍是全文长度');
+  assert.equal(result.maxChars, KB_READ_SAFE_MAX_CHARS,
+    '带 query 的默认页长是安全上限，不是 6 000——否则 8 000 字的表也会被切掉尾巴');
+
+  // 模型真的看得到这两个字段：白名单不出现在这里，定位事实就等于没给。
+  const view = kbModelView(result);
+  assert.equal(view.anchoredAt, result.anchoredAt);
+  assert.equal(view.block, '风险防控智慧监督平台');
+});
+
+test('kb_read 带 query：query 就是那张 sheet 的名字时同样锚定到它自己', async () => {
+  // 真机上模型问的就是「风险防控智慧监督平台部署在哪些 ip 上」，正文里这个词的第一次出现
+  // 正是那张表的标记行——命中在块首，返回的仍然是整张表，不是"从标记行开始的一段"。
+  const ONE = sheetBlockOf('封面', assetRows('封面', 40));
+  const TWO = sheetBlockOf('风险防控智慧监督平台', [
+    '部署服务 | 内网IP | 主机名称',
+    ...assetRows('智慧风控流程引擎', 30),
+  ]);
+  const text = `${ONE}${TWO}`;
+  const result = await pagedReadOf(text)({
+    documentId: 'doc-assets', mode: 'latest', query: '风险防控智慧监督平台 部署 IP',
+  });
+
+  assert.equal(result.block, '风险防控智慧监督平台');
+  assert.equal(result.anchoredAt, text.indexOf('风险防控智慧监督平台'),
+    '最长锚点优先：整句不存在，退到 sheet 名，命中就在标题行首');
+  assert.ok(result.text.includes('SZIDC-node-7'), '整张表都在');
+  assert.equal(result.hasMore, false);
+});
+
+test('kb_read 带 query：正文没有 sheet 标记时返回命中前后各 3000 字的窗口，两端有 …', async () => {
+  const HIT = '目标命中词';
+  const text = `${'甲'.repeat(15_000)}${HIT}${'乙'.repeat(4_997)}`;
+  assert.equal(text.length, 20_002);
+  assert.equal(text.indexOf(HIT), 15_000, 'fixture：命中正好在 15 000 处');
+
+  const result = await pagedReadOf(text)({ documentId: 'doc-notes', mode: 'latest', query: HIT });
+
+  assert.equal(result.anchoredAt, 15_000, 'anchoredAt 必须是命中在全文里的字符偏移');
+  assert.equal('block' in result, false, '没有 sheet 标记就没有 block');
+  assert.equal(result.text.startsWith('…'), true, '窗口前面还有正文，必须用省略号如实标注');
+  assert.equal(result.text.endsWith('…'), true, '窗口后面还有正文，同样标注');
+  assert.ok(result.text.includes(HIT), '窗口必须包含命中');
+  const body = result.text.slice(1, -1);
+  assert.equal(body, text.slice(15_000 - KB_READ_ANCHOR_LEAD_CHARS, 15_000 + KB_READ_ANCHOR_LEAD_CHARS),
+    '窗口就是命中前后各 3 000 字的原文，一个字不改');
+  assert.equal(body.length, 2 * KB_READ_ANCHOR_LEAD_CHARS);
+  assert.equal(result.hasMore, false, '锚定窗口整段给完了，不要再把模型送回翻页循环');
+  assert.equal(result.truncated, false);
+  assert.equal(result.textLength, text.length);
+});
+
+test('kb_read 带 query：命中 sheet 有 30 000 字时安全上限仍然生效，truncated:true 且 hasMore:true', async () => {
+  // 一张 30 000 字的表：上限必须继续是"与"关系（字符上限 + JSON 转义上限），
+  // 而且没全给就必须说 hasMore:true——否则模型会拿着半张表当作全部。
+  const lines = ['部署服务 | 内网IP | 主机名称'];
+  lines.push(`智慧风控流程引擎 | ${'表'.repeat(14_900)}`);
+  lines.push(`尾部行 | ${'格'.repeat(16_000)}`);
+  const text = sheetBlockOf('超长资产表', lines);
+  assert.ok(text.length > 30_000, `fixture 要超过 30 000 字，实际 ${text.length}`);
+
+  const read = pagedReadOf(text);
+  const first = await read({ documentId: 'doc-huge', mode: 'latest', query: '智慧风控流程引擎' });
+  assert.equal(first.block, '超长资产表');
+  assert.ok(first.returnedChars <= KB_READ_SAFE_MAX_CHARS, '字符上限仍然生效');
+  assert.ok(JSON.stringify(first.text).length - 2 <= KB_READ_SPILL_SAFE_CHARS,
+    '转义安全线也仍然生效');
+  // 这一页里每个换行在 JSON 里占两个字符，所以转义安全线会再压掉两三个字——
+  // 真实的返回长度以 returnedChars 为准（描述里也是这么写的）。
+  assert.ok(first.returnedChars > KB_READ_DEFAULT_MAX_CHARS,
+    `一张 30 000 字的表必须给到接近字符上限，而不是停在 6 000（实际 ${first.returnedChars}）`);
+  assert.equal(first.text, text.slice(text.indexOf('=== Sheet: 超长资产表 ===')).slice(0, first.returnedChars),
+    '返回的是这张表从标题行开始的一段原文');
+  assert.equal(first.truncated, true, '没全给就必须如实说 truncated');
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextOffset, first.returnedChars, 'nextOffset 是块内偏移');
+  assert.equal(first.textLength, text.length);
+  assert.ok(JSON.stringify(kbModelView(first)).length < 13_618,
+    `整段 payload ${JSON.stringify(kbModelView(first)).length} 仍低于实测落盘线`);
+
+  // 显式传更大的 maxChars 也只是被压到安全上限（既有契约不变）。
+  const clamped = await read({
+    documentId: 'doc-huge', mode: 'latest', query: '智慧风控流程引擎', maxChars: 120_000,
+  });
+  assert.equal(clamped.maxChars, KB_READ_SAFE_MAX_CHARS);
+  assert.equal(clamped.text, first.text);
+
+  // 带同一张表的 query + 块内偏移，一路翻到 hasMore:false 就拼回整张表。
+  const blockText = text.slice(text.indexOf('=== Sheet: 超长资产表 ==='));
+  let cursor = 0;
+  let whole = '';
+  let pages = 0;
+  for (;;) {
+    const page = await read({
+      documentId: 'doc-huge', mode: 'latest', query: '智慧风控流程引擎', offset: cursor,
+    });
+    pages += 1;
+    assert.equal(page.block, '超长资产表', '每页都还在同一张表里');
+    assert.equal(page.anchoredAt, first.anchoredAt, 'anchoredAt 不随 cursor 变化');
+    assert.ok(JSON.stringify(page.text).length - 2 <= KB_READ_SPILL_SAFE_CHARS);
+    whole += page.text;
+    if (!page.hasMore) break;
+    assert.equal(page.truncated, true);
+    assert.equal(page.nextOffset, cursor + page.returnedChars);
+    cursor = page.nextOffset;
+    assert.ok(pages < 10, '分页必须终止');
+  }
+  assert.ok(pages > 1, '30 000 字的表确实需要多段');
+  assert.equal(whole, blockText, '各段拼起来就是整张表');
+});
+
+test('kb_read 带 query + offset：offset 是块内偏移，越界不抛错且仍报 anchoredAt', async () => {
+  const text = sheetBlockOf('资产表', [
+    '部署服务 | 内网IP',
+    '智慧风控流程引擎 | 10.153.244.141',
+    ...assetRows('填充', 400),
+  ]);
+  const blockText = text.slice(text.indexOf('=== Sheet: 资产表 ==='));
+  assert.ok(blockText.length > 16_000);
+
+  const read = pagedReadOf(text);
+  const skipped = await read({
+    documentId: 'doc-a', mode: 'latest', query: '智慧风控流程引擎', offset: 5_000,
+  });
+  assert.equal(skipped.offset, 5_000);
+  assert.equal(skipped.text, blockText.slice(5_000, 5_000 + skipped.returnedChars),
+    'offset 从块的第一个字符（=== Sheet）算起，不是全文偏移');
+  assert.equal(skipped.hasMore, true);
+  assert.equal(skipped.nextOffset, 5_000 + skipped.returnedChars);
+  assert.ok(skipped.text.length > KB_READ_DEFAULT_MAX_CHARS,
+    '块内偏移之后仍有整页可用（不是缩成一小段）');
+
+  // 越界：空正文 + hasMore:false（否则循环停不下来），但定位事实照旧如实报告。
+  const over = await read({
+    documentId: 'doc-a', mode: 'latest', query: '智慧风控流程引擎', offset: blockText.length + 10,
+  });
+  assert.equal(over.text, '');
+  assert.equal(over.returnedChars, 0);
+  assert.equal(over.hasMore, false);
+  assert.equal(over.truncated, false);
+  assert.equal(over.anchoredAt, text.indexOf('智慧风控流程引擎'));
+  assert.equal(over.block, '资产表');
+  assert.match(over.notice, /offset 超出/u, '越界原因必须写出来');
+  assert.equal('nextOffset' in over, false);
+});
+
+test('kb_read 带 query：在本次可读正文里定位不到时退回普通分段读，并用 notice 说明', async () => {
+  const text = `没有关键词的一篇长文：${'丙'.repeat(20_000)}`;
+  // 读者的取回窗口只到前 2 000 字，命中在窗口之外 —— 这就是真实里"定位不到"的两种来源之一。
+  const read = createKbRead({
+    decode: async () => ({ ok: true, payload: {} }),
+    verdict: async () => ({ ok: true }),
+    readKnowledge: async () => ({ text: text.slice(0, 2_000), totalChars: text.length }),
+    readLatest: async () => ({ text: text.slice(0, 2_000), totalChars: text.length }),
+    now: () => CLOCK,
+  });
+  const missed = await read({ documentId: 'doc-x', mode: 'latest', query: '量子隧穿' });
+  assert.equal('anchoredAt' in missed, false, '定位不到就不能假装锚定成功');
+  assert.equal('block' in missed, false);
+  assert.match(missed.notice, /没有命中/u);
+  assert.match(missed.notice, /普通分段读/u);
+  assert.equal(missed.textLength, text.length, 'textLength 仍是全文长度');
+  assert.equal(missed.text, text.slice(0, 2_000), '退回的仍是可读正文的头部');
+  // 读者只交回前 2 000 字、但知道全文 20 000 字：hasMore 照既有契约说 true，
+  // notice 已经说明"本次只读到前 N 字"。
+  assert.equal(missed.hasMore, true);
+});
+
+test('kb_read 带 query：query 的校验与 kb_search 同一套，单字拒绝而不是"随便挑一个位置"', async () => {
+  const read = pagedReadOf('一段普通正文，用来测参数校验。');
+  for (const query of ['甲', '', '   ', 42]) {
+    await assert.rejects(
+      read({ documentId: 'doc-v', mode: 'latest', query }),
+      rejection((error) => error.code === 'KB_INVALID_ARGUMENT'),
+      `query=${JSON.stringify(query)} 必须是具名拒绝`,
+    );
+  }
+  await assert.rejects(
+    read({ documentId: 'doc-v', mode: 'latest', query: '命中\t词' }),
+    rejection((error) => error.code === 'KB_INVALID_ARGUMENT'),
+    '控制字符与 kb_search 的 query 一样拒绝',
+  );
+  // 两字即可（"IP" 这种是真实会用的词）。
+  const ok = await read({ documentId: 'doc-v', mode: 'latest', query: '普通' });
+  assert.equal(ok.anchoredAt, '一段普通正文，用来测参数校验。'.indexOf('普通'));
+});
+
+test('kb_read 带 query：取回窗口是内部真上限（锚点可能在 12 万字之后），而不是 offset+页长', async () => {
+  const reads = [];
+  const text = sheetBlockOf('资产表', ['命中词 | 1', ...assetRows('填充', 400)]);
+  const read = pagedReadOf(text, reads);
+  await read({ documentId: 'doc-fetch', mode: 'latest', query: '命中词' });
+  assert.deepEqual(reads, [{ documentId: 'doc-fetch', maxChars: KB_READ_MAX_CHARS }],
+    '带 query 时读者必须被要求取回整个内部上限，否则 11 万字文档的锚点永远定位不到');
+
+  // 不给 query 时取回窗口仍是 offset + 页长（既有契约不变）。
+  const plainReads = [];
+  const plain = pagedReadOf(text, plainReads);
+  await plain({ documentId: 'doc-fetch', mode: 'latest' });
+  assert.deepEqual(plainReads, [{ documentId: 'doc-fetch', maxChars: KB_READ_DEFAULT_MAX_CHARS }]);
+});
+
+test('kb_read 带 query：sheet 名里含 === 或正文是 CRLF 时仍按行首切块', async () => {
+  // Excel 的 sheet 名允许含 '='；非贪婪的全文匹配会把 '=== Sheet: A === B ===' 切成 'A'。
+  // 行首 + 贪婪 + \r? 对这两种形状都正确。
+  const text = '\n=== Sheet: 封面 ===\r\n甲\r\n\r\n=== Sheet: A === B ===\r\n命中词X | 1\r\n尾部 | 2\r\n';
+  const result = await pagedReadOf(text)({ documentId: 'doc-crlf', mode: 'latest', query: '命中词X' });
+  assert.equal(result.block, 'A === B', 'sheet 名里的 === 不能被切掉');
+  assert.equal(result.text.includes('命中词X'), true);
+  assert.equal(result.text.includes('尾部 | 2'), true);
+  assert.equal(result.text.includes('=== Sheet: 封面 ==='), false);
+  assert.equal(result.hasMore, false);
+});
+
+test('kb_read 带 query：转义安全线也管命中窗口，切短时 nextOffset 与 returnedChars 仍然自洽', async () => {
+  // 无 sheet 标记的正文里，窗口是 6 000 字上下；只有"每个字符在 JSON 里都很贵"时才可能顶到
+  // 13 000 的转义安全线（孤立的代理项一个要占 6 个字符）。这条路径平时走不到，但它一旦
+  // 走错，模型就会拿到一段被悄悄截短、却还写着 hasMore:false 的正文。
+  const LONE = '\ud800';
+  const HIT = '命中词';
+  const text = `${LONE.repeat(12_000)}${HIT}${LONE.repeat(12_000)}`;
+  const regionStart = 12_000 - KB_READ_ANCHOR_LEAD_CHARS;
+  const regionEnd = 12_000 + KB_READ_ANCHOR_LEAD_CHARS;
+  const region = text.slice(regionStart, regionEnd);
+  assert.ok(JSON.stringify(region).length - 2 > KB_READ_SPILL_SAFE_CHARS, 'fixture：整个窗口转义后超线');
+
+  const read = pagedReadOf(text);
+  const stripped = (page) => page.replace(/^…/u, '').replace(/…$/u, '');
+  let cursor = 0;
+  let joined = '';
+  let pages = 0;
+  for (;;) {
+    const page = await read({
+      documentId: 'doc-lone', mode: 'latest', query: HIT, offset: cursor,
+    });
+    pages += 1;
+    assert.equal(page.anchoredAt, 12_000);
+    assert.ok(JSON.stringify(page.text).length - 2 <= KB_READ_SPILL_SAFE_CHARS,
+      `第 ${pages} 页转义后必须仍在安全线内（实际 ${JSON.stringify(page.text).length - 2}）`);
+    assert.ok(page.text.startsWith('…'), '窗口前面还有正文');
+    assert.equal(page.offset, cursor);
+    joined += stripped(page.text);
+    if (!page.hasMore) break;
+    assert.equal(page.truncated, true);
+    assert.equal(page.nextOffset, cursor + stripped(page.text).length,
+      'nextOffset 必须是真正交出去的字数，不能跳过一个没返回的片段');
+    cursor = page.nextOffset;
+    assert.ok(pages < 20, '分页必须终止');
+  }
+  assert.ok(pages > 1, '6 000 字的窗口转义后超线，确实要多段');
+  assert.equal(joined, region, '各段拼起来正好是命中窗口的原文');
+  assert.ok(joined.includes(HIT));
 });
 
 /* -------------------------------------------------------------------------- */

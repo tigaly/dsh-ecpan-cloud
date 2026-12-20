@@ -24,10 +24,9 @@
  * read the same Session projection. One truth, two faces.
  */
 
-// The one number this text is allowed to state is owned by the read body, not copied
-// here: the 0.7.32 field bug started with a description that promised a larger cap than
-// the body enforced, and a prompt reciting its own copy would recreate exactly that.
-import { KB_READ_DEFAULT_MAX_CHARS, KB_READ_SAFE_MAX_CHARS } from './tools-impl.mjs';
+// 这两个数字都归读取实现所有，不在这里抄第二份：0.7.32 的现场 bug 就是从一份比实现
+// 更宽松的"上限"描述开始的；锚定窗口的前后字数同理，写死在提示词里会随实现漂移。
+import { KB_READ_ANCHOR_LEAD_CHARS, KB_READ_DEFAULT_MAX_CHARS, KB_READ_SAFE_MAX_CHARS } from './tools-impl.mjs';
 
 /**
  * Name and placement of the section, ready to spread into
@@ -66,7 +65,8 @@ export const KB_USAGE_LINES = Object.freeze([
   // 真机证据（0.7.32）：模型显式传 maxChars:60000/120000 拿到 49 931 字，超过框架落盘阈值，
   // 结果被存成临时文件，于是它改用 grep 落盘文件 + 用 Python 开原始 xlsx，一轮 147 秒。
   // 正文有安全上限，所以"读全文"只能靠 offset 分段；这条说明必须和工具描述说同一件事。
-  `- kb_read 一次只返回一段正文（默认 ${KB_READ_DEFAULT_MAX_CHARS} 字，安全上限 ${KB_READ_SAFE_MAX_CHARS}，传更大的 maxChars 也只会被压到这个上限；引号/反斜杠/换行多时会更短，以 returnedChars 为准）。要读长文档就分段：先用 offset:0，把结果里的 nextOffset 原样当成下一次的 offset，直到 hasMore 为 false；不要为了绕过上限去加大 maxChars，也不要改用终端读原始文件。`,
+  `- kb_read 时要带上你检索用的词（query）：它会直接给你命中所在的那一块——xlsx 正文按 \`=== Sheet: 名称 ===\` 分块，命中在某张 sheet 里就给整张表（结果里的 block 是表名，anchoredAt 是这个词在全文中的位置）；没有 sheet 标记的文档给命中前后各 ${KB_READ_ANCHOR_LEAD_CHARS} 字的窗口。拿到 hasMore:false 就说明这一块已经给全，不要再读第二次。`,
+  `- kb_read 一次只返回一段正文（默认 ${KB_READ_DEFAULT_MAX_CHARS} 字，安全上限 ${KB_READ_SAFE_MAX_CHARS}，传更大的 maxChars 也只会被压到这个上限；引号/反斜杠/换行多时会更短，以 returnedChars 为准）。不带 query、或带了 query 仍是 hasMore:true 时要读更多就分段：先用 offset:0，把结果里的 nextOffset 原样当成下一次的 offset，直到 hasMore 为 false；不要为了绕过上限去加大 maxChars，也不要改用终端读原始文件。`,
   '- 内部资料问题不要开终端或写脚本去验证：索引就是权威来源。只有用户明确要求操作文件、跑命令时才用终端。',
 ]);
 

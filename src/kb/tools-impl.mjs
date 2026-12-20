@@ -192,6 +192,30 @@ export const KB_READ_SPILL_SAFE_CHARS = 13_000;
  */
 export const KB_READ_MAX_CHARS = 120_000;
 
+/**
+ * `kb_read({ query })` 在没有 sheet 标记的正文里，命中位置**前后各**留多少字。
+ *
+ * 为什么是 3 000：真机案例《资产盘点-现网.xlsx》（110 255 字）的答案不是一个点，
+ * 而是「风险防控智慧监督平台」那张表的若干行虚拟机记录（每行约 350 字，三行 ~1 200 字）。
+ * 前后各 3 000 合起来 6 000 字，比一行表宽一个量级，既有整张表也有它上面一行的表头；
+ * 同时仍远低于一次读取的安全上限（{@link KB_READ_SAFE_MAX_CHARS} 13 000），
+ * 两端加 `…` 也不会把结果推到落盘线上。
+ */
+export const KB_READ_ANCHOR_LEAD_CHARS = 3_000;
+
+/**
+ * 用几个查询词锚点定位（与 `./snippet.mjs` 的 `KB_SNIPPET_NEEDLE_MAX` 同值）。
+ *
+ * 定位规则与 snippet 一致：整句优先，然后是按空白切开的词；单字词丢弃；
+ * **最长锚点优先**。最后一条是关键：模型很可能把整句问题当 query 传进来
+ * （"风险防控智慧监督平台 部署 IP"），整句在正文里必然不存在，只能靠词；
+ * 而"部署"这类短词在长文档里往往先在无关段落出现，用最早出现的短词定位会把答案挡在块外。
+ */
+export const KB_READ_ANCHOR_NEEDLE_MAX = 8;
+
+/** 用作锚点最短的词：单字中文太泛，单独出现几乎必然命中无关段落。 */
+const ANCHOR_NEEDLE_MIN_LENGTH = 2;
+
 /** Same bound `index-store.mjs` uses, so a query accepted here is indexable. */
 const KB_QUERY_MAX_CHARS = 1_024;
 
@@ -936,6 +960,10 @@ export const MODEL_VISIBLE_FIELDS = Object.freeze([
   // `offset` past the end). Leaving any of them off this list would hide exactly the
   // facts this contract exists to publish.
   'text', 'textLength', 'maxChars', 'offset', 'returnedChars', 'hasMore', 'nextOffset', 'notice',
+  // `kb_read({ query })` 的定位事实：命中在全文里的字符偏移（`anchoredAt`）与它所在的
+  // sheet 名（`block`）。不带这两个字段，模型就分不清"这是全文开头"和"这是我要的那张表"，
+  // 而 0.7.33 的真机失败正是它在同一段 12 950 字上反复重读。
+  'anchoredAt', 'block',
   // `kb_index`'s answer: the chunk it honoured, the per-root crawl receipts
   // (`documents`/`filesSeen`/`bytesRead`/`skipped`/`stopReason`) and whether another
   // call continues the same corpus. Every one of these numbers is the pipeline's.
@@ -1841,6 +1869,223 @@ function readWindowOf({
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/* kb_read({ query }): 一次就拿到答案所在的那一块                              */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 查询 → 定位锚点：整句在前，然后是按空白切开的词；去重，丢弃单字，长词优先。
+ *
+ * 语义与 `./snippet.mjs` 的 `needlesOf` 相同（同一批真机问题孵化的同一条规则），
+ * 但这里不能 import 它：本文件"每个协作者都注入、不引同级模块"的性质是为了让
+ * 调用点和测试互不牵连，一条纯函数也不值得破坏它。
+ *
+ * @param {string} query 已经过 `queryOf` 校验的查询串
+ * @returns {readonly string[]} 可用的锚点，长度为 0 表示无法定位
+ */
+function anchorNeedlesOf(query) {
+  const whole = typeof query === 'string' ? query.trim() : '';
+  if (whole === '') return Object.freeze([]);
+  const needles = [];
+  const add = (candidate) => {
+    if (typeof candidate !== 'string') return;
+    const text = candidate.trim();
+    if (text.length < ANCHOR_NEEDLE_MIN_LENGTH) return;
+    if (needles.some((seen) => seen.toLowerCase() === text.toLowerCase())) return;
+    needles.push(text);
+  };
+  add(whole);
+  for (const word of whole.split(/\s+/u)) add(word);
+  // 最长锚点优先：越长的词越具体，短词先出现也不许把答案挡在块外。
+  return Object.freeze(needles.slice(0, KB_READ_ANCHOR_NEEDLE_MAX)
+    .sort((left, right) => right.length - left.length));
+}
+
+/** `/[.*+?^${}()|[\]\\]/`：把锚点变成一个"只按字面量匹配"的正则。 */
+const REGEXP_SPECIAL = /[.*+?^${}()|[\]\\]/gu;
+
+/**
+ * 大小写不敏感的首次出现位置，返回值是**原文**里的下标。
+ *
+ * 不能写成 `text.toLowerCase().indexOf(needle.toLowerCase())`：Unicode 大小写折叠
+ * 会改变长度（`İ` 折成两个码元），那样算出的偏移在长文档里会把锚点挪到别的 sheet。
+ * 用带 `iu` 标志的正则直接在原文上匹配，偏移天然是原文偏移（中文正文下与 `indexOf`
+ * 完全等价，只是多了 ASCII 大小写不敏感）。
+ *
+ * @returns {number} 下标，-1 表示没有出现
+ */
+function caseInsensitiveIndexOf(text, needle) {
+  const pattern = new RegExp(needle.replace(REGEXP_SPECIAL, '\\$&'), 'iu');
+  const match = pattern.exec(text);
+  return match === null ? -1 : match.index;
+}
+
+/** 最长锚点优先的第一个命中：`{ at, needle }`，定位不到就是 `undefined`。 */
+function firstHitOf(text, needles) {
+  for (const needle of needles) {
+    const at = caseInsensitiveIndexOf(text, needle);
+    if (at !== -1) return { at, needle };
+  }
+  return undefined;
+}
+
+/**
+ * 正文里的 sheet 分隔标记，解析成"块"的区间。
+ *
+ * 生产者在 `scripts/extract/sheet.py:71`：`_SHEET_HEADER = "\n=== Sheet: %s ===\n"`，
+ * 每个 worksheet 一行标题、随后是 ` | ` 连接的表格行、行间 `\n`；名称经过 `_squash`
+ * （折叠空白），所以标题永远只占一行。真数据（0.7.32/0.7.33 两轮实测的同一份
+ * 110 255 字正文）长这样：
+ *
+ * ```text
+ *
+ * === Sheet: 数智化能力平台 ===
+ * 业务拓扑 | 池-拓扑资源池 | 所属可用区名称 | ... | 内网IP
+ * ...
+ *
+ * === Sheet: 风险防控智慧监督平台 ===
+ * 部署服务 | 内网IP | 主机名称 | ...
+ * 智慧风控流程引擎 | 10.153.244.141 | SZIDC-thinkrisk-001 | ...
+ * ```
+ *
+ * 按**行首**匹配而不是全文找 `=== Sheet:`：Excel 的 sheet 名允许含 `=`，
+ * 名字里出现 `===` 时非贪婪的全文匹配会切错位置；行首 + 贪婪 `(.+)` 取到行内最后一个
+ * ` ===`，对这种名字也正确。`\r?` 兼容 CRLF 正文。
+ *
+ * @param {string} text 正文
+ * @returns {readonly {start: number, end: number, name: string}[]} 按出现顺序的块区间
+ *   （`start` 是标题行首，`end` 是下一个标题行首或文本末尾）
+ */
+function sheetBlocksOf(text) {
+  const marker = /^=== Sheet: (.+) ===\r?$/gmu;
+  const blocks = [];
+  let previous;
+  for (;;) {
+    const match = marker.exec(text);
+    if (match === null) break;
+    if (previous !== undefined) {
+      previous.end = match.index;
+      blocks.push(previous);
+    }
+    previous = { start: match.index, end: text.length, name: match[1].trim() };
+  }
+  if (previous !== undefined) blocks.push(previous);
+  return blocks;
+}
+
+/** 命中落在哪个 sheet 块里；落在第一个标记之前（前言）就是 `undefined`。 */
+function blockOf(blocks, at) {
+  for (const block of blocks) {
+    if (block.start <= at && at < block.end) return block;
+  }
+  return undefined;
+}
+
+/**
+ * `kb_read({ query })` 的正文：定位命中，然后返回**包含它的结构块**。
+ *
+ * 为什么要有它（两轮真机实测，0.7.32/0.7.33）：让模型自己跟 `nextOffset` 翻页这条路
+ * 不成立——同一份 110k 字的 xlsx，官网跑 18 步、公司跑 9 步，其中 6~7 次 `kb_read`
+ * 都是 `offset:0`，每次都拿到同一段 `hasMore:true`，模型从不跟游标。所以正确的做法是
+ * 一次就把它要的那块给它，并且在**整块给完**时明确说 `hasMore:false`：那是它停下来的
+ * 唯一信号。
+ *
+ * 三种路径：
+ *
+ * 1. **命中在 sheet 块内**（正文来自 `scripts/extract/sheet.py`）→ 返回整张 sheet
+ *    （含它自己的 `=== Sheet: 名称 ===` 标题行，不含任何别的 sheet）。块内还有没给完的
+ *    正文（超过字符上限或转义安全线）时 `hasMore:true` 且 `nextOffset` 是**块内**偏移，
+ *    继续读时把同一个 `query` 和这个偏移一起传回来。
+ * 2. **正文没有 sheet 标记**（docx/pdf/纯文本）→ 返回命中**前后各**
+ *    {@link KB_READ_ANCHOR_LEAD_CHARS} 字的窗口，两端被截断处加 `…`。
+ * 3. **本次可读正文里定位不到该词**（读者的取回窗口只有前 12 万字，或词写错了）→
+ *    退回普通分段读，并用 `notice` 说明"query 未命中"，绝不假装锚定成功。
+ *
+ * `offset` 在这里的语义是**锚定块内偏移**（不是全文偏移）：sheet 块从它的标题行算起，
+ * 窗口从窗口起点算起。`anchoredAt` 才是这个词在**全文**里的字符偏移，两者都如实报告。
+ *
+ * 越界的 `offset` 不是错误（既有契约）：返回空正文、`hasMore:false`、正确的
+ * `textLength`，并在 `notice` 里说明越的是哪个块的界——分页循环因此必然终止。
+ *
+ * @returns {{text: string, hasMore: boolean, nextOffset?: number, notice?: string,
+ *   anchoredAt?: number, block?: string}}
+ */
+function anchoredReadOf({
+  text, totalChars, query, maxChars, offset,
+}) {
+  const needles = anchorNeedlesOf(query);
+  if (needles.length === 0) {
+    // 单字词是唯一走得到的入口（调用方已经挡掉了空串与控制字符）：单字定位太泛，
+    // 宁可具名拒绝，也不拿"第一个出现的那个字"当答案所在。
+    throw new KbToolImplError(KB_INVALID_ARGUMENT, 'query-anchor-too-short');
+  }
+  const hit = firstHitOf(text, needles);
+  if (hit === undefined) {
+    const page = readWindowOf({
+      text, totalChars, maxChars, offset,
+    });
+    const notice = `query「${query}」在本次可读正文（前 ${text.length} 字）里没有命中，`
+      + `全文 ${totalChars} 字：本次按普通分段读返回。可以换一个更短、更具体的词，或用 offset 继续。`;
+    return { ...page, notice: page.notice === undefined ? notice : `${notice} ${page.notice}` };
+  }
+
+  const block = blockOf(sheetBlocksOf(text), hit.at);
+  const lead = Math.min(KB_READ_ANCHOR_LEAD_CHARS, Math.max(0, Math.floor(maxChars / 2)));
+  const regionStart = block === undefined ? Math.max(0, hit.at - lead) : block.start;
+  const regionEnd = block === undefined ? Math.min(text.length, hit.at + lead) : block.end;
+  const region = text.slice(regionStart, regionEnd);
+  const anchored = { anchoredAt: hit.at, ...(block === undefined ? {} : { block: block.name }) };
+  const where = block === undefined ? '命中窗口' : `sheet「${block.name}」`;
+
+  if (offset >= region.length) {
+    return {
+      text: '',
+      hasMore: false,
+      ...anchored,
+      notice: `offset 超出${where}的长度：offset=${offset}，该块 ${region.length} 字`
+        + `（全文 ${totalChars} 字），本次没有可返回的正文。`,
+    };
+  }
+
+  const requested = region.slice(offset, offset + maxChars);
+  if (block !== undefined) {
+    // sheet 块返回原文本身：不加省略号，模型拿到的就是可以直接引用的那张表。
+    const page = escapedPrefixOf(requested, KB_READ_SPILL_SAFE_CHARS);
+    const consumed = offset + page.length;
+    const hasMore = consumed < region.length;
+    return {
+      text: page,
+      hasMore,
+      ...anchored,
+      ...(hasMore ? { nextOffset: consumed } : {}),
+    };
+  }
+
+  // 窗口两端用 `…` 标明"这里被截断了"，但省略号本身也要住在转义安全线里：先从预算里
+  // 扣掉两个字符，正文就一定能落在安全线内；再按需要切一次，并据实重算块内游标。
+  const head = regionStart + offset > 0 ? '…' : '';
+  const body = escapedPrefixOf(requested, KB_READ_SPILL_SAFE_CHARS - head.length - 1);
+  const tail = regionStart + offset + body.length < text.length ? '…' : '';
+  const framed = head + body + tail;
+  const page = escapedLengthOf(framed) <= KB_READ_SPILL_SAFE_CHARS
+    ? framed
+    : escapedPrefixOf(framed, KB_READ_SPILL_SAFE_CHARS);
+  // 真正交出去的正文可能比 `body` 短（上面的上限把尾巴切掉了）：游标以交出去的长度为准，
+  // 否则 `nextOffset` 会跳过一个从未返回的片段。
+  const keepTail = tail !== '' && page.endsWith(tail);
+  const delivered = page.slice(head.length, keepTail ? page.length - tail.length : page.length);
+  const consumed = offset + delivered.length;
+  // `hasMore` 只说"这个锚定区域还没给完"，不是"全文后面还有字"：窗口后面当然还有正文，
+  // 但那不是模型要的那一块，说 true 会把它再次送进翻页循环。
+  const hasMore = consumed < region.length || page.length < framed.length;
+  return {
+    text: page,
+    hasMore,
+    ...anchored,
+    ...(hasMore ? { nextOffset: consumed } : {}),
+  };
+}
+
 /**
  * The one result shape both read inputs produce.
  *
@@ -1856,9 +2101,14 @@ function readWindowOf({
  * the old contract (`totalChars > maxChars`), and on a later page it answers the only
  * question left — "is there more?" — instead of the misleading "is the document longer
  * than one page?" (always true, even on the last page).
+ *
+ * 带 `query` 的那条路（{@link anchoredReadOf}）里，同一组字段回答的是**锚定块**的问题：
+ * `offset` / `nextOffset` 是块内偏移，`hasMore` 是"这一块还没给完"（整张 sheet 给全时它
+ * 必须是 false，这是模型停下来的信号），另加 `anchoredAt`（命中在全文中的偏移）与
+ * `block`（命中的 sheet 名）。`textLength` 仍然是**全文**长度，不受块大小影响。
  */
 function finishRead({
-  body, maxChars, offset, now, citationId, documentId, payloadRevision,
+  body, maxChars, offset, now, citationId, documentId, payloadRevision, query,
 }) {
   const text = typeof body.text === 'string' ? body.text : '';
   if (text.length === 0) throw new KbToolImplError(KB_READ_EMPTY, 'body-without-text');
@@ -1871,9 +2121,15 @@ function finishRead({
   const totalChars = Number.isSafeInteger(body.totalChars) && body.totalChars >= text.length
     ? body.totalChars
     : text.length;
-  const page = readWindowOf({
-    text, totalChars, maxChars, offset,
-  });
+  // 两个入口，一条分水岭：给了 `query` 就按命中定位（{@link anchoredReadOf}），
+  // 没给就是原来那套 offset 分段（{@link readWindowOf}）——后者是既有契约，一个字都不动。
+  const page = query === undefined
+    ? readWindowOf({
+      text, totalChars, maxChars, offset,
+    })
+    : anchoredReadOf({
+      text, totalChars, query, maxChars, offset,
+    });
   const result = {
     ...(citationId === undefined ? {} : { citationId }),
     documentId,
@@ -1891,6 +2147,11 @@ function finishRead({
   };
   if (page.nextOffset !== undefined) result.nextOffset = page.nextOffset;
   if (page.notice !== undefined) result.notice = page.notice;
+  // 定位过就必须说出定位在哪：`anchoredAt` 是命中在**全文**里的字符偏移，`block` 是
+  // 命中所在 sheet 的名称（只在命中真的落在某张 sheet 里时才有）。没有这两个字段，
+  // 模型无法判断拿到的是"全文开头"还是"我要的那块"，而这正是两轮真机里它反复重读的原因。
+  if (page.anchoredAt !== undefined) result.anchoredAt = page.anchoredAt;
+  if (page.block !== undefined) result.block = page.block;
   const title = textOf(body.title, TITLE_MAX_CHARS);
   if (title !== undefined) result.title = title;
   const path = textOf(body.path, PATH_MAX_CHARS);
@@ -1926,6 +2187,10 @@ function finishRead({
  * document itself, and a missing resolver is a named refusal
  * (`KB_READ_LATEST_UNAVAILABLE`), never a best-effort read.
  *
+ * `query` is orthogonal to both inputs: it does not change *which* document or revision
+ * is read, only *which part of it* comes back (see `anchoredReadOf`). It is therefore
+ * validated here, before either path, so a malformed anchor never costs a fetch.
+ *
  * @param {object} options
  * @param {(input: {citationId: string, payload: object, documentId: string, revision: object}) => Promise<object>} options.readKnowledge
  *   the body fetch; resolves to `{ text, title, path, revision, url }`.
@@ -1942,9 +2207,10 @@ function finishRead({
  *   Omitted until the Host wires it, and then `documentId` reads fail closed.
  *   `maxChars` is a **fetch** bound, not the page size: it is
  *   `offset + page` (capped by `KB_READ_MAX_CHARS`), so an `offset` page is inside
- *   the returned text. The body it resolves must still be a prefix of the document
- *   starting at character 0, with `totalChars` when the reader knows the real length —
- *   this layer slices the page and reports the paging facts.
+ *   the returned text; with `query` it is `KB_READ_MAX_CHARS` outright, because the
+ *   anchor may sit anywhere in the document. The body it resolves must still be a prefix
+ *   of the document starting at character 0, with `totalChars` when the reader knows the
+ *   real length — this layer slices the page and reports the paging facts.
  * @param {() => number} [options.now]
  * @param {string} [options.secret] the citation secret, forwarded to `decode` when
  *   `decode` is the raw `decodeCitation`; omit when `decode` is already bound.
@@ -1968,6 +2234,16 @@ export function createKbRead({
     if (!isObjectLike(args)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'arguments-not-an-object');
     const maxChars = maxCharsOf(args.maxChars);
     const offset = offsetOf(args.offset);
+    // `query` 是可选的第三种输入：给了它，本页不再"从 offset 开始的那一段"，而是
+    // "命中所在的那一块"（见 `anchoredReadOf`）。空串/非字符串/控制字符是具名拒绝，
+    // 与 `kb_search` 的 query 用同一套校验，免得两个工具的"合法查询"定义分家。
+    const query = args.query === undefined || args.query === null ? undefined : queryOf(args.query);
+    // 带 `query` 时的默认页长是**安全上限**而不是 6 000：锚定的目的是一次就给全，
+    // 一张 8 000 字的 sheet 若按默认 6 000 切掉尾巴，`hasMore:true` 就把模型送回了
+    // 它接不住的翻页循环。调用方显式给了 `maxChars` 就仍按显式值（上限照样压得住）。
+    const pageMaxChars = query !== undefined && (args.maxChars === undefined || args.maxChars === null)
+      ? KB_READ_SAFE_MAX_CHARS
+      : maxChars;
 
     // Exactly one input. Both would be ambiguous ("which revision did you mean?"),
     // and silence about both would be a guess; neither is a valid read.
@@ -1993,14 +2269,17 @@ export function createKbRead({
       }
       // The reader is asked for the *fetch* window, not the page: with `offset` this
       // has to reach `offset + maxChars` or the page would be sliced out of thin air.
+      // With `query` the anchor can be anywhere in the document, so the fetch window is
+      // the whole internal ceiling ({@link KB_READ_MAX_CHARS}) — a 110k-character
+      // workbook whose answer sits at ~102 000 is exactly the field case this serves.
       const body = await readLatest({
         documentId,
-        maxChars: fetchCharsOf({ offset, maxChars }),
+        maxChars: query === undefined ? fetchCharsOf({ offset, maxChars }) : KB_READ_MAX_CHARS,
         now,
       });
       if (!isObjectLike(body)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'read-latest-return');
       return deepFreeze(finishRead({
-        body, maxChars, offset, now, documentId,
+        body, maxChars: pageMaxChars, offset, now, documentId, query,
       }));
     }
 
@@ -2047,12 +2326,13 @@ export function createKbRead({
     // and a UI head (title, path, revision, open-route href) must not become part of it.
     return deepFreeze(finishRead({
       body,
-      maxChars,
+      maxChars: pageMaxChars,
       offset,
       now,
       citationId,
       documentId: payload.documentId,
       payloadRevision: payload.revision,
+      query,
     }));
   };
 }

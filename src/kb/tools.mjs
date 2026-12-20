@@ -38,6 +38,7 @@
 // body module owns that shape (`./tools-impl.mjs`), so the output hook delegates to
 // it instead of carrying a second copy that could drift.
 import {
+  KB_READ_ANCHOR_LEAD_CHARS,
   KB_READ_DEFAULT_MAX_CHARS,
   KB_READ_SAFE_MAX_CHARS,
   kbModelView,
@@ -204,7 +205,22 @@ const KB_READ_PARAMETERS = deepFreeze({
       description: '从正文第 offset 个字符（0 起算）开始返回，默认 0。'
         + '长文档分段读：第一段用 offset:0，之后把上一次结果里的 nextOffset（= offset + returnedChars）'
         + '原样传回来，直到 hasMore 为 false。'
+        + '带 query 时 offset 是**命中块内**的偏移（不是全文偏移）：只有 hasMore 为 true 才需要它。'
         + 'offset 超过全文长度不报错：返回空正文、hasMore:false、正确的 textLength，并在 notice 里说明。',
+    },
+    query: {
+      // 这个参数就是"快"的来源：0.7.32/0.7.33 两轮真机都证明模型接不住 offset 翻页
+      // （6~7 次 kb_read 全是 offset:0，反复拿同一段 12 950 字）。所以定位交给工具，
+      // 模型只需要把"它检索时用的词"带进来。
+      type: 'string',
+      description: '可选：你检索这个文档用的词（例如"风险防控智慧监督平台"）。'
+        + '给了它就一次返回**命中所在的那一块**，而不是从正文开头的一段：'
+        + 'xlsx 正文按 `=== Sheet: 名称 ===` 分块，命中在某张 sheet 里就返回该表全文，'
+        + `没有 sheet 标记的文档返回命中前后各 ${KB_READ_ANCHOR_LEAD_CHARS} 字的窗口（两端用 … 标明截断）。`
+        + '结果里的 anchoredAt 是命中在全文中的字符偏移，block 是命中所在的 sheet 名。'
+        + '整块已经给全时 hasMore 为 false，**不要再读**；只有 hasMore 为 true 时才用 offset 继续，'
+        + '此时 offset 与 nextOffset 都是块内偏移（把同一个 query 一起传回来）。'
+        + 'query 至少 2 个字符；整句问题先拆成词（单字词不作锚点）。定位不到时照常分段读，并在 notice 里说明。',
     },
   },
   required: [],
@@ -451,6 +467,9 @@ export function createKbToolDefinitions({
       description: '用 kb_search 命中里的 documentId + mode:"latest" 取回该文档的最新正文；'
         + '若宿主提供了引用句柄，也可用 citationId 精确取回那一版（模型通常拿不到它）。'
         + '调用前会重新校验授权、祖先链与 revision。'
+        + '读长文档时把**你检索用的词**放在 query 里：工具会直接返回命中所在的那一块'
+        + '（xlsx 按 `=== Sheet: 名称 ===` 分块，命中在哪张 sheet 就给整张表；否则给命中前后各 '
+        + `${KB_READ_ANCHOR_LEAD_CHARS} 字的窗口），整块给全时 hasMore 为 false，不必再翻页。`
         + `单次只返回一段正文（≤ ${KB_READ_SAFE_MAX_CHARS} 字，整段结果不进落盘）：`
         + '更长文档用 offset 接着读，结果里的 offset / returnedChars / hasMore / nextOffset 说明这一段在哪、下一段从哪开始。',
       parameters: KB_READ_PARAMETERS,

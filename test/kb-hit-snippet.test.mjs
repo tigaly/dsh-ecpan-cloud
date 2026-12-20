@@ -13,6 +13,11 @@ import {
   createExternalExtractor,
   resolvePythonPath,
 } from '../src/kb/extract-external.mjs';
+import {
+  describeExtractDeps,
+  extractDepsRequired,
+  probeExtractDeps,
+} from '../src/kb/extract-deps.mjs';
 import { KB_SNIPPET_MAX_CHARS, needlesOf, snippetOf } from '../src/kb/snippet.mjs';
 import { KB_EXCERPT_MAX_CHARS, createKbSearch, kbModelView } from '../src/kb/tools-impl.mjs';
 
@@ -228,25 +233,37 @@ test('真 xlsx（3 个 sheet）：命中词只在第 3 个 sheet 的中间行，
     '    s3.append(["产品部署期", "专属云", f"10.153.244.{180 + i}", "N/A", f"后续主机-{i}", "其他服务"])',
     'wb.save(sys.argv[1])',
   ].join('\n');
-  const built = spawnSync('python', ['-c', script, workbookPath], { encoding: 'utf8' });
-  if (built.status !== 0) {
-    t.skip(`python/openpyxl unavailable: ${String(built.stderr).split('\n')[0]}`);
-    return;
+  // 这里**不许** `t.skip`。缺 python/openpyxl 时静默跳过，会让这条用例"看起来在保护
+  // 真索引、其实从没跑过"——用户装完插件遇到的却是"某些文件永远搜不到内容"。缺依赖就
+  // 红，并把可粘贴的安装命令写在失败信息里。唯一的逃生口是显式
+  // `DSH_KB_REQUIRE_EXTRACT_DEPS=0`（默认必须是失败）。
+  const pythonPath = resolvePythonPath({ env: process.env });
+  const deps = await probeExtractDeps({ pythonPath, env: process.env });
+  if (!deps.ok) {
+    const message = describeExtractDeps(deps);
+    if (!extractDepsRequired(process.env)) {
+      t.diagnostic(`DSH_KB_REQUIRE_EXTRACT_DEPS=0 → ${message}`);
+      t.skip(message);
+      return;
+    }
+    assert.fail(message);
   }
+  const built = spawnSync(pythonPath, ['-c', script, workbookPath], { encoding: 'utf8' });
+  assert.equal(built.status, 0,
+    `依赖齐全但 xlsx 夹具没能生成（这是别的问题，不是缺依赖）：${String(built.stderr ?? '').trim().split('\n').pop()}`);
   const bytes = readFileSync(workbookPath);
 
   // The production extractor for Office files is the Python bridge (`extract-external`);
   // the in-process extractor refuses .xlsx by name, which is why the service is opened
   // with the same composition `installKbTools` uses.
   const external = createExternalExtractor({
-    pythonPath: resolvePythonPath({ env: process.env }),
+    pythonPath,
     extensions: PACKAGED_EXTRACTOR_EXTENSIONS,
     tempRoot: join(dataDir, 'tmp'),
   });
-  if (external === null) {
-    t.skip('external extractor unavailable');
-    return;
-  }
+  // 解释器已解析成功（上面那条依赖探测就是这个前提），`createExternalExtractor` 只会在
+  // pythonPath 为空时返回 null，所以这里不是跳过点，而是一条不变式。
+  assert.ok(external !== null, '解释器已解析成功时，外部提取器不该是 null');
   const extract = async (input) => (input?.name?.endsWith('.xlsx') ? external(input) : extractText(input));
 
   const service = await openService(t, {

@@ -81,6 +81,49 @@ function isObjectLike(value) {
 }
 
 /**
+ * Wrap whatever the Host handed over as "the document-extraction dependency reading".
+ *
+ * Two shapes are accepted because two callers exist: the probe object from
+ * `kb/extract-deps.mjs` (`{ status(), ensure() }`, the production wiring) and a bare
+ * getter (a composed Host or a test that owns the reading). `null` means *not wired*
+ * and is deliberately different from "wired but not measured yet": the field is
+ * omitted only in the first case.
+ */
+function extractDepsStatusProvider(value) {
+  if (typeof value === 'function') return () => value();
+  if (isObjectLike(value) && typeof value.status === 'function') return () => value.status();
+  return null;
+}
+
+/**
+ * The `kbStatus.extractDeps` projection: `{ ok, missing, installHint }`.
+ *
+ * `ok: null` is the honest third value, not a defect: a probe that has not finished
+ * inside its wait budget must never be rendered as "the parsers are all installed".
+ * `missing` carries **import** names (what the scripts import); `installHint` is the
+ * pasteable pip command (distribution names), because those two are different facts
+ * and a panel that reconstructed the command would be a second, drifting mapping.
+ */
+function extractDepsReadingOf(provider) {
+  if (typeof provider !== 'function') return null;
+  let raw;
+  try {
+    raw = provider();
+  } catch {
+    raw = null;
+  }
+  const source = isObjectLike(raw) ? raw : {};
+  const missing = Array.isArray(source.missing)
+    ? Object.freeze(source.missing.filter((module) => typeof module === 'string' && module !== ''))
+    : Object.freeze([]);
+  return Object.freeze({
+    ok: source.ok === true ? true : source.ok === false ? false : null,
+    missing,
+    installHint: typeof source.installHint === 'string' ? source.installHint : '',
+  });
+}
+
+/**
  * Resolve the projection handle from its configured source.
  *
  * `options.kb.projectionHandle` is either the handle returned by
@@ -211,10 +254,14 @@ function authorizedRootsOf(grants, spaceTitles) {
  *   titled `云盘群组空间 <id>` — never left blank.
  * @param {(agentId: string) => object|undefined} [options.agentResolver]
  *   optional id → Agent lookup for an in-process caller.
+ * @param {object|(() => object)|undefined} [options.extractDeps]
+ *   the document-extraction dependency reading: `{ status(): {ok, missing, installHint} }`
+ *   (the probe from `./kb/extract-deps.mjs`) or a bare getter. Absent, the field is
+ *   omitted entirely; wired but not measured, `ok` is `null` — never `true`.
  * @returns {(agent: object|string) => Readonly<object>} the total read: it never
  *   throws, and answers {@link KB_STATUS_UNREADY} when the switch is unreadable.
  */
-export function createKbStatusReader({ projectionHandle, grants, agentResolver, spaceTitles } = {}) {
+export function createKbStatusReader({ projectionHandle, grants, agentResolver, spaceTitles, extractDeps } = {}) {
   return function readKbStatus(agent) {
     // Warm the space-name cache for the *next* read.
     //
@@ -251,6 +298,9 @@ export function createKbStatusReader({ projectionHandle, grants, agentResolver, 
     // the picker look like it forgot a choice the session log still records.
     const selectedRoots = Array.isArray(status.spaces) ? Object.freeze([...status.spaces]) : Object.freeze([]);
     const unavailableRoots = Object.freeze(selectedRoots.filter((rootId) => !authorizedIds.has(rootId)));
+    // Read once per call: the probe's own cache (`kb/extract-deps.mjs`) is what keeps
+    // repeated `kbStatus` reads local; a probe that throws must not fail the read.
+    const deps = extractDepsReadingOf(extractDeps);
     return Object.freeze({
       enabled: status.enabled === true,
       durability: status.durability === 'confirmed' ? 'confirmed' : 'unconfirmed',
@@ -264,6 +314,9 @@ export function createKbStatusReader({ projectionHandle, grants, agentResolver, 
       selectedRoots,
       authorizedRoots,
       unavailableRoots,
+      // 「解析能力」是读取面的一部分：缺 openpyxl 时 xlsx 永远不会进索引，而在此之前
+      // 用户能看到的只有"某些文件搜不到内容"。字段为 null 表示这台 Host 没有接线。
+      ...(deps === null ? {} : { extractDeps: deps }),
     });
   };
 }
@@ -303,6 +356,9 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
     grants: service?.grants,
     agentResolver: resolveAgentById,
     spaceTitles: kb.spaceTitles,
+    // `kb.extractDeps` is the probe from `./kb/extract-deps.mjs`, or a getter a composed
+    // Host owns. Not wiring it leaves the field out (that is the pre-existing shape).
+    extractDeps: extractDepsStatusProvider(kb.extractDeps) ?? undefined,
   });
   /**
    * The published read, warmed by the name cache.
@@ -311,12 +367,22 @@ export async function provideEcpanCloudRemote(ctx, service, options = {}) {
    * is caught here and never re-thrown; the reader then answers with whatever titles it
    * can derive locally. The wait is bounded inside the cache (`space-titles.mjs`), which
    * is also what keeps a slow provider from stalling the pill's mount.
+   *
+   * The dependency probe is awaited the same way and for the same reason: one bounded
+   * cold call per process (`kb/extract-deps.mjs`), after which every read is local. Its
+   * `ensure()` never rejects, so a broken interpreter still yields a reading
+   * (`ok: false` + `reason`) instead of an RPC failure.
    */
   const readKbStatus = async (agent) => {
     try {
       await kb.spaceTitles?.ensure?.();
     } catch {
       // A cache that cannot refresh answers with fallback titles, not an error.
+    }
+    try {
+      await kb.extractDeps?.ensure?.();
+    } catch {
+      // A probe that cannot finish answers `ok: null`, not an error.
     }
     return readKbStatusNow(agent);
   };

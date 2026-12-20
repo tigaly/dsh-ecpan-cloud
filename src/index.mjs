@@ -68,6 +68,7 @@ import {
 import { createKbSectionText } from './kb/prompt.mjs';
 import { createSpaceTitleCache } from './kb/space-titles.mjs';
 import { registerKbOpenRoute } from './kb/open-route.mjs';
+import { createExtractDepsProbe } from './kb/extract-deps.mjs';
 import {
   KbToolImplError,
   KB_READ_LATEST_UNAVAILABLE,
@@ -2361,7 +2362,10 @@ export function createKbIndexCommand({
  * @param {object} [options.env] environment fallback (`ECPAN_KB_WEEKLY_SYNC`, …)
  * @param {object} [options.timers] the host timing facility (`setInterval` /
  *   `clearInterval`) the weekly full sync is scheduled on; defaults to the globals
- * @param {object} [options.kb] knowledge settings (`projectionHandle`, `spaceTitles`)
+ * @param {object} [options.kb] knowledge settings (`projectionHandle`, `spaceTitles`,
+ *   `extractDeps` — the latter is a probe-like `{ ensure, status }`; one supplied here
+ *   wins over the built-in `kb/extract-deps.mjs` probe, so a composed Host or a test
+ *   keeps its own unit)
  * @param {boolean} [options.remote] `false` skips the Remote mount (the plain Host
  *   facade is published instead)
  */
@@ -2539,6 +2543,27 @@ export async function installEcpanCloud(ctx, options = {}) {
     },
   });
 
+  // --------------------- the document-extraction dependencies (install-time probe)
+  // 用户的意见是「装插件的时候检查依赖全不全，不全就提示去装」。这里就是那一处检查：
+  // 依赖清单来自 `scripts/extract/*.py` 的 import（`kb/extract-deps.mjs` 推导），一次
+  // `python -c` 批量问完，结果既落日志（稳定码 `kb-extract-deps-missing`）也进
+  // `kbStatus.extractDeps`（面板据以显示「解析能力缺失」）。
+  //
+  // 三个"不做"：不发网络请求、不跑 pip、不在 install 的路径上起进程。实测 Windows 上
+  // 一次 `execFile` 的 spawn 同步开销约 30 ms，放在 install 里就是实打实的启动变慢，所以
+  // 探测在 install **返回后的第一个 tick** 才启动（见下面的 `extractDepsKick`）。
+  // `ensure()` 是单飞缓存：面板读数最多等 `EXTRACT_DEPS_WAIT_MS`，等到了就用，没等到就
+  // 如实回答 `ok: null`（不拿"没问题"冒充未测量）。
+  const kbOptions = isObjectLike(options.kb) ? options.kb : {};
+  const extractDeps = isObjectLike(kbOptions.extractDeps) && typeof kbOptions.extractDeps.ensure === 'function'
+    ? kbOptions.extractDeps
+    : createExtractDepsProbe({
+      // 复用已有的解释器定位顺序（DSH_PYTHON > DSH_HOME 下的运行时），不另写一份。
+      pythonPath: () => resolvePythonPath({ env }),
+      env,
+      logger,
+    });
+
   // ------------------------------------------------ the `/kb` command (R1)
   // `installKbCommand` had **no production caller** until this line: the projection
   // was registered (so `kbStatus` and the gate read a real fold) but nothing ever
@@ -2661,7 +2686,6 @@ export async function installEcpanCloud(ctx, options = {}) {
     ctx, service, config, env, dataDir, now,
   });
   try {
-    const kbOptions = isObjectLike(options.kb) ? options.kb : {};
     kbTools = installKbTools({
       ctx,
       service,
@@ -2717,9 +2741,19 @@ export async function installEcpanCloud(ctx, options = {}) {
   }
 
   let closed = false;
+  /**
+   * 解析依赖探测的启动定时器。
+   *
+   * 为什么不在 install 里直接 `ensure()`：`execFile` 的 spawn 是同步开销（Windows 实测
+   * 约 30 ms），而 install 是插件启动路径，用户的观感就是"插件变慢"。放到
+   * `setTimeout(…, 0)` 里，install 返回后才真正起进程；`unref()` 保证一个正在退出的宿主
+   * 不会被这次探测拖住。
+   */
+  let extractDepsKick = null;
   const close = async () => {
     if (closed) return;
     closed = true;
+    if (extractDepsKick !== null) clearTimeout(extractDepsKick);
     // One ordered list of independent teardowns instead of a `finally` pyramid: every
     // release must run even when an earlier one throws, and the first failure is still
     // reported to the caller (a closed Host that swallowed a teardown error would look
@@ -2765,13 +2799,14 @@ export async function installEcpanCloud(ctx, options = {}) {
       // reading instead of `unready`. An explicit `options.kb.projectionHandle`
       // still wins, so a caller that owns the projection (a test, a composed Host)
       // keeps its own unit.
-      const kbOptions = isObjectLike(options.kb) ? options.kb : {};
       const controller = await provideEcpanCloudRemote(ctx, service, {
         kb: {
           ...kbOptions,
           projectionHandle: kbOptions.projectionHandle ?? kbProjection ?? undefined,
           // The picker's titles: a cache, never a hard dependency (`kb/space-titles.mjs`).
           spaceTitles: kbOptions.spaceTitles ?? spaceTitles,
+          // 解析能力：`kbStatus.extractDeps` 的读数（缺依赖时面板要能说"为什么搜不到"）。
+          extractDeps,
           // The panel's "full sync" button: the same single-flight runner the weekly
           // timer uses, so a click and the timer can never crawl at the same time.
           runFullIndex: (input) => fullSync.runFullIndex(input),
@@ -2788,6 +2823,15 @@ export async function installEcpanCloud(ctx, options = {}) {
     }
   }
   if (!remoteMounted) ctx.provide('ecpanCloud', service);
+
+  // 安装时探测解析依赖——但在 install **返回之后**才真正起那个子进程（见
+  // `extractDepsKick` 的注释）。装好插件、面板打开时读数通常已经就位；就算没有，
+  // `kbStatus` 那次读会 join 同一个单飞探测并最多等 `EXTRACT_DEPS_WAIT_MS`。
+  extractDepsKick = setTimeout(() => {
+    extractDepsKick = null;
+    extractDeps.ensure().catch(() => undefined);
+  }, 0);
+  if (typeof extractDepsKick?.unref === 'function') extractDepsKick.unref();
 
   return Object.freeze({
     service,
@@ -2817,6 +2861,11 @@ export async function installEcpanCloud(ctx, options = {}) {
     // be an inspectable reading, not a silence.
     fullSync,
     weeklySync,
+    // The document-extraction dependency reading behind `kbStatus.extractDeps`,
+    // exposed so a Host or a test can ask "can this machine turn docx/xlsx/pdf into
+    // text?" without re-running a probe. `snapshot()` reports `null` before the first
+    // measurement — never "everything is installed".
+    extractDeps,
   });
 }
 

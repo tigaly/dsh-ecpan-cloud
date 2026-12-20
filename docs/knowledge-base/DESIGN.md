@@ -420,6 +420,14 @@ kbIndexMaintain(agent, rootId, op) → { state, ... }
 ```
 会话开关**不**走 Remote 写（唯一写入口是 `/kb`）；Remote 只读状态 + 维护配置/索引。
 
+**解析能力（`extractDeps`，本轮新增）**：`kbStatus.extractDeps = { ok: boolean|null, missing: string[], installHint: string }`。
+Host 在安装时从 `scripts/extract/*.py` 的 `import` 推导需要的模块（不手写平行清单），
+再用**一次** `python -c` 批量探测（不联网、不装包、不在 install 路径上起进程）；
+结果落日志（稳定码 `kb-extract-deps-missing` / `kb-extract-deps-ok`）。`ok: null` 表示"还没测完"，
+**不等于齐全**；缺依赖时 `missing` 是 import 名（`docx`、`PIL`），`installHint` 是可直接粘贴的
+`pip install` 命令（发行名）。同一份读数也是 xlsx 用例的失败依据：缺依赖必须红，
+只有 `DSH_KB_REQUIRE_EXTRACT_DEPS=0` 这个显式逃生口才允许跳过。
+
 ---
 
 ## 8. 索引与解析

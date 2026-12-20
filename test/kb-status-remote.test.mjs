@@ -205,7 +205,14 @@ test('开启态：投影 stateOf 返回 { enabled: true } 时 kbStatus 返回 en
   assert.equal(installed.remoteMounted, true);
   assert.equal(typeof ctx.ecpanCloud.kbStatus, 'function');
   // `roots` here comes from the real (empty) Grant store, not the fake facade.
-  assert.deepEqual(await ctx.ecpanCloud.kbStatus(toggled.agent), {
+  //
+  // `extractDeps` 是这一轮新增的读取面字段（缺 openpyxl 等解析依赖时，xlsx/docx 永远
+  // 不会进索引，面板必须能显示"解析能力缺失"）。这里按**契约**断言：其余字段与本条
+  // 用例原本钉住的完全一致，新字段单独校验形状——它的 `ok` 取决于本机装没装那些包，
+  // 把它写进 deepEqual 会让这条用例变成"机器相关"的。
+  const published = await ctx.ecpanCloud.kbStatus(toggled.agent);
+  const { extractDeps, ...reading } = published;
+  assert.deepEqual(reading, {
     enabled: true,
     durability: 'confirmed',
     pending: false,
@@ -214,6 +221,11 @@ test('开启态：投影 stateOf 返回 { enabled: true } 时 kbStatus 返回 en
     authorizedRoots: [],
     unavailableRoots: [],
   });
+  assert.ok(extractDeps, 'kbStatus 必须带上解析依赖读数（extractDeps）');
+  assert.equal(extractDeps.ok === true || extractDeps.ok === false || extractDeps.ok === null, true,
+    'extractDeps.ok 只能是 true/false/null（null = 还没测完，不能冒充"齐全"）');
+  assert.ok(Array.isArray(extractDeps.missing), 'extractDeps.missing 必须是数组');
+  assert.equal(typeof extractDeps.installHint, 'string', 'extractDeps.installHint 必须是可粘贴的命令或空串');
 });
 
 test('关闭态：{ enabled: false } 时 kbStatus 返回 enabled:false', async () => {

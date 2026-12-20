@@ -79,6 +79,20 @@ export const KB_SELECTION_UNAVAILABLE = 'KB_SELECTION_UNAVAILABLE';
  */
 export const KB_READ_LATEST_UNAVAILABLE = 'KB_READ_LATEST_UNAVAILABLE';
 
+/**
+ * A `kb_index({ paths })` path the local index does not know.
+ *
+ * `paths` is the one argument whose value a *model* composes from what it was
+ * shown (a hit's `path`), so it can legitimately be stale, hand-edited or wrong.
+ * The refusal is therefore named rather than silent: indexing the whole space
+ * instead would spend hundreds of requests on a request to repair one file, and a
+ * quietly empty result would read as "that file is already fine". The message
+ * carries a count and at most three samples — never a resolved cloud id, because
+ * the whole point of the resolution is that the id is the Host's knowledge, not
+ * the model's.
+ */
+export const KB_INDEX_PATH_UNKNOWN = 'KB_INDEX_PATH_UNKNOWN';
+
 /** The codes this file raises itself. Passthrough codes are listed below. */
 export const KB_IMPL_ERROR_CODES = Object.freeze([
   KB_NO_EVIDENCE,
@@ -89,6 +103,7 @@ export const KB_IMPL_ERROR_CODES = Object.freeze([
   KB_UPSTREAM_INVALID,
   KB_READ_EMPTY,
   KB_READ_LATEST_UNAVAILABLE,
+  KB_INDEX_PATH_UNKNOWN,
 ]);
 
 /** DESIGN §7.3/§9: three states, and `true` is never the default. */
@@ -175,6 +190,8 @@ const ERROR_MESSAGES = Object.freeze({
   [KB_UPSTREAM_INVALID]: '检索/读取依赖返回了不可用的结果形状。',
   [KB_READ_EMPTY]: '该引用没有可返回的正文。',
   [KB_READ_LATEST_UNAVAILABLE]: 'Host 未提供按 documentId 读取最新版本的能力（该能力必须由 Host 注入，用于重验授权）。',
+  [KB_INDEX_PATH_UNKNOWN]:
+    'paths 里有本地索引不认识的路径：只有 kb_search 命中过的 path 才能定向重建。先用增量模式把索引建起来，再挑命中里的 path。',
 });
 
 /* -------------------------------------------------------------------------- */
@@ -185,10 +202,17 @@ const ERROR_MESSAGES = Object.freeze({
  * A refusal raised by a tool body.
  *
  * `code` is stable and safe to log, and `details` carries only values this module
- * produced (a coverage object, a count) — never a file name, a signed address or a
- * token, so an error that is rendered, logged or audited cannot disclose a
- * document. `reason` is a short fixed diagnostic for the Host, the same
- * convention `decodeCitation` uses.
+ * produced (a coverage object, a count) — never a signed address or a token, so an
+ * error that is rendered, logged or audited cannot disclose a document. `reason` is
+ * a short fixed diagnostic for the Host, the same convention `decodeCitation` uses.
+ *
+ * `message` is normally omitted, and the fixed text per code then applies. The one
+ * exception is a refusal whose *diagnostic* has to be countable — a
+ * `KB_INDEX_PATH_UNKNOWN` answer must say how many paths failed and show a few, or
+ * the caller cannot fix its own input. The rule for that override is narrow and
+ * enforced by its only producer ({@link kbIndexPathsUnknown}): numbers plus strings
+ * the caller itself passed in (`paths`), never provider text, a resolved id, a title
+ * or a byte of the corpus.
  *
  * The constructor checks the **shape** of a code, not membership in
  * {@link KB_IMPL_ERROR_CODES}: decode failures (`CITATION_MALFORMED`,
@@ -204,11 +228,11 @@ export class KbToolImplError extends Error {
 
   #details;
 
-  constructor(code, reason, details) {
+  constructor(code, reason, details, message) {
     if (typeof code !== 'string' || !STABLE_CODE.test(code)) {
       throw new TypeError(`Unknown kb tool impl error code: ${String(code)}`);
     }
-    super(ERROR_MESSAGES[code] ?? code);
+    super(typeof message === 'string' && message ? message : (ERROR_MESSAGES[code] ?? code));
     this.name = 'KbToolImplError';
     this.#code = code;
     this.#reason = typeof reason === 'string' && reason ? reason : undefined;
@@ -227,7 +251,9 @@ export class KbToolImplError extends Error {
       code: this.#code,
       ...(this.#reason === undefined ? {} : { reason: this.#reason }),
       ...(this.#details === undefined ? {} : { details: this.#details }),
-      message: ERROR_MESSAGES[this.#code] ?? this.#code,
+      // `this.message`, not the table: a refusal built with an explicit diagnostic
+      // (`KB_INDEX_PATH_UNKNOWN` carries a count) must survive serialization intact.
+      message: this.message,
     };
   }
 }
@@ -1125,6 +1151,104 @@ function chunkOf(value) {
 }
 
 /**
+ * The two modes `kb_index` accepts, and the reason `mode` is a mode at all.
+ *
+ * `'incremental'` (default) is today's behaviour: the resume probe skips documents
+ * whose `(documentId, revision)` the index already holds. `'full'` skips that probe
+ * and forces the write through, which is the only way to repair a document whose
+ * provider revision did not change while its *stored* copy is wrong — a body saved
+ * as search-token soup before the `bodies` table existed, or a cut made by an older
+ * parser. The names are the argument's, and an unknown one is refused rather than
+ * read as "incremental": a caller that asked to force a re-read must not get a run
+ * that silently does not.
+ */
+export const KB_INDEX_MODES = Object.freeze(['incremental', 'full']);
+
+function modeOf(value) {
+  if (value === undefined || value === null) return 'incremental';
+  if (!KB_INDEX_MODES.includes(value)) {
+    throw new KbToolImplError(KB_INVALID_ARGUMENT, 'mode-not-incremental-or-full');
+  }
+  return value;
+}
+
+/**
+ * The ceiling on `paths`, for the same reason `chunk` has one.
+ *
+ * Each path resolves to a directory crawl, so an unbounded list is an unbounded
+ * number of provider walks hidden behind one tool call. 200 is far above the real
+ * use ("repair these documents I just saw"), and a caller that needs more should
+ * narrow with `rootIds` and call again — refusing is clearer than a silent prefix.
+ */
+export const KB_INDEX_PATHS_MAX = 200;
+
+/**
+ * Validate `paths`, or `undefined` when the caller named none.
+ *
+ * An empty list means "no narrowing", exactly as an empty `rootIds` does: the one
+ * reading a caller cannot have meant is "re-index nothing and report success".
+ * Values are trimmed and de-duplicated (a path is a lookup key, not a list entry),
+ * and a control character is refused because a path is printed into an error
+ * message.
+ */
+function pathsOf(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    throw new KbToolImplError(KB_INVALID_ARGUMENT, 'paths-not-an-array');
+  }
+  if (value.length > KB_INDEX_PATHS_MAX) {
+    throw new KbToolImplError(KB_INVALID_ARGUMENT, 'paths-too-many');
+  }
+  const paths = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string') {
+      throw new KbToolImplError(KB_INVALID_ARGUMENT, 'paths-entry-not-a-string');
+    }
+    const path = entry.trim();
+    if (path === '' || path.length > PATH_MAX_CHARS) {
+      throw new KbToolImplError(KB_INVALID_ARGUMENT, 'paths-entry-not-a-usable-path');
+    }
+    if (CONTROL_CHARACTER.test(path)) {
+      throw new KbToolImplError(KB_INVALID_ARGUMENT, 'paths-entry-control-character');
+    }
+    if (!paths.includes(path)) paths.push(path);
+  }
+  return paths.length > 0 ? Object.freeze(paths) : undefined;
+}
+
+/**
+ * The named refusal of paths the local index does not know.
+ *
+ * Produced by this module (the owner of the code) and called by the Host, which is
+ * the only layer that can resolve a path against an index. `count` and up to three
+ * samples are all the message says: a caller needs to recognise its own input, and
+ * an id it did not type must never appear, because the resolution that failed is
+ * precisely the step that would have produced one.
+ *
+ * @param {string[]} unknown the paths that could not be resolved
+ * @returns {KbToolImplError}
+ */
+export function kbIndexPathsUnknown(unknown) {
+  const list = [];
+  for (const entry of Array.isArray(unknown) ? unknown : []) {
+    const path = typeof entry === 'string' ? entry.trim() : '';
+    if (path === '' || list.includes(path)) continue;
+    list.push(path);
+  }
+  const samples = Object.freeze(list.slice(0, 3));
+  const count = list.length;
+  const detail = samples.length === 0
+    ? ''
+    : `（前 ${samples.length} 个：${samples.join('；')}）`;
+  return new KbToolImplError(
+    KB_INDEX_PATH_UNKNOWN,
+    'paths-unknown-to-local-index',
+    { count, samples },
+    `${ERROR_MESSAGES[KB_INDEX_PATH_UNKNOWN]}本次无法解析 ${count} 个 path${detail}`,
+  );
+}
+
+/**
  * One counter the pipeline reported, or a named refusal.
  *
  * Deliberately not `?? 0`: a count this file invented would read to a model as
@@ -1266,7 +1390,8 @@ function indexedRootOf(entry) {
  * pipeline's own counts, and `totals` is their exact sum.
  *
  * @param {object} options
- * @param {(input: {rootIds?: string[], chunk: number}) => Promise<object>} options.runIndex
+ * @param {(input: {rootIds?: string[], selection?: string[], chunk: number,
+ *   paths?: string[], mode?: 'full', force?: true}) => Promise<object>} options.runIndex
  *   the injected crawl entry point (the Host owns grants, transport and the index).
  * @param {(context: object) => string[] | undefined} [options.rootsFor]
  *   the session scope (`/kb spaces`), the same host-side input `kb_search` takes: a
@@ -1274,14 +1399,29 @@ function indexedRootOf(entry) {
  *   every authorized space".
  * @param {() => number} [options.now]
  * @returns {(args: object, context?: object) => Promise<object>}
- *   Accepts `{ rootIds?, chunk? }` — exactly the parameters `./tools.mjs` publishes
- *   for `kb_index` — and resolves to
+ *   Accepts `{ rootIds?, chunk?, paths?, mode? }` — exactly the parameters
+ *   `./tools.mjs` publishes for `kb_index` — and resolves to
  *   `{ observedAt, chunk, roots, totals, continues }`:
  *   - `roots`: one `{ rootId, documents, filesSeen, bytesRead, skipped, truncated,
  *     stopReason, failures }` per crawled root (`failures` = stable codes);
  *   - `totals`: `{ documents, filesSeen, bytesRead, failures }`, exact sums;
  *   - `continues`: `true` when any root reported `truncated` — calling again with a
  *     fresh `chunk` keeps advancing the same corpus.
+ *
+ * ## `paths` and `mode`
+ * `paths` names the documents to re-index, so `runIndex` receives it **and**
+ * `rootIds` when both are given: the paths decide *which files*, `rootIds` still
+ * constrains *which spaces* may be walked, and neither is silently dropped (the
+ * session selection narrows both). This body cannot resolve a path — only the Host
+ * holds the index — so an unresolvable one comes back as the Host's
+ * `KB_INDEX_PATH_UNKNOWN` and is re-raised as-is (see the catch below).
+ *
+ * `mode:'full'` is forwarded as `mode:'full'` **and** `force:true`: the boolean is
+ * what every layer below actually branches on (`ingest.mjs` skips its resume probe,
+ * `index-store.mjs` skips its no-op write), while the name is carried so a Host can
+ * report what the run was. The default mode writes neither field: sending
+ * `mode:'incremental'` on every call would make a default look like a caller's
+ * decision.
  */
 export function createKbIndex({ runIndex, rootsFor, now = Date.now } = {}) {
   assertFunction(runIndex, 'runIndex');
@@ -1294,6 +1434,8 @@ export function createKbIndex({ runIndex, rootsFor, now = Date.now } = {}) {
     if (!isObjectLike(args)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'arguments-not-an-object');
     const rootIds = rootIdsOf(args.rootIds);
     const chunk = chunkOf(args.chunk);
+    const paths = pathsOf(args.paths);
+    const mode = modeOf(args.mode);
     const selection = selectionOf(rootsFor, context);
     const scopedRoots = narrowRoots(rootIds, selection);
     if (Array.isArray(scopedRoots) && scopedRoots.length === 0) {
@@ -1306,6 +1448,8 @@ export function createKbIndex({ runIndex, rootsFor, now = Date.now } = {}) {
         rootIds: scopedRoots,
         ...(selection === undefined ? {} : { selection }),
         chunk,
+        ...(paths === undefined ? {} : { paths }),
+        ...(mode === 'full' ? { mode, force: true } : {}),
       });
     } catch (error) {
       // The pipeline's stable code is kept (`KB_INGEST_CRAWLER_UNAVAILABLE`,
@@ -1316,6 +1460,14 @@ export function createKbIndex({ runIndex, rootsFor, now = Date.now } = {}) {
       // 写死的枚举（`missing-fetch-group-list` / `missing-group-id` / …）。把它丢掉等于
       // 让人只看到 `KB_INGEST_CRAWLER_UNAVAILABLE` 却无法知道哪根线没接——这条错误码
       // 存在的全部意义就是排障。所以：自己人留 reason，别人的错误仍然只留 code。
+      //
+      // 本模块自己的 `KbToolImplError` 更近一层：它的码、reason、details 和消息**全部**
+      // 由本模块产生（`kbIndexPathsUnknown` 的样本是调用方自己传进来的 path），所以原样
+      // 抛出即可——重新包一遍只会把"3 个 path 解析不了"降级成"抓取失败"。
+      if (error?.name === 'KbToolImplError'
+        && typeof error?.code === 'string' && STABLE_CODE.test(error.code)) {
+        throw error;
+      }
       throw new KbToolImplError(
         codeOf(error),
         error?.name === 'KbIndexServiceError'

@@ -37,6 +37,19 @@
  * budget would freeze on the first chunk and every later run would report a clean
  * `truncated` result over a corpus that can never finish.
  *
+ * ## Two narrower runs: a few files, or a forced re-read
+ * `ingest({ onlyFileNames })` reads a named subset of one directory, and
+ * `ingest({ force: true })` re-reads documents the resume probe would call
+ * unchanged. Both exist for the same field problem: the index grows for months, then
+ * one document has to be repaired (a body that was stored as search tokens because
+ * the `bodies` table did not exist yet, or a cut from an older parser). A whole-space
+ * re-walk to fix one file spends the user's account and time on documents that are
+ * already correct, so the caller names the files (`kb_index({ paths })`) and this
+ * service turns each name back into an address it can walk from. The address comes
+ * from the index itself ({@link documentsAtPaths}), never from the caller: a model
+ * can only name a document by what a hit showed it, and the hit's `path` is display
+ * text until this module resolves it to `(rootId, dirId, title)`.
+ *
  * ## Bytes: the reader's shapes, and the one it may not answer
  * `readFile({ appFileId, dirId, ... })` is injected by the Host (it is the thing
  * that holds a Grant and can fetch a lease). It may answer the bytes directly, or
@@ -209,6 +222,39 @@ function chunkOf(chunk) {
  */
 function limitsWithChunk(limits, chunk, documents) {
   return { ...limits, maxFiles: documents + chunk };
+}
+
+/**
+ * Validate `ingest({ onlyFileNames })`, or `undefined` when the caller gave none.
+ *
+ * Refused rather than coerced: a `Set` is the shape the run needs (a membership test
+ * per walk entry), and an array or a bare string would silently match nothing — a
+ * crawl that reads no file while reporting a clean run is the failure mode this
+ * option exists to remove.
+ */
+function onlyFileNamesOf(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!(value instanceof Set)) {
+    throw invalidArgument('invalid-only-file-names', 'onlyFileNames must be a Set of file names.');
+  }
+  const names = new Set();
+  for (const entry of value) {
+    const name = typeof entry === 'string' ? entry.trim() : '';
+    if (name === '') {
+      throw invalidArgument('invalid-only-file-names', 'onlyFileNames entries must be non-empty file names.');
+    }
+    names.add(name);
+  }
+  return names;
+}
+
+/** Validate `ingest({ force })`: absent is `false`, anything non-boolean is refused. */
+function forceOf(value) {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== 'boolean') {
+    throw invalidArgument('invalid-force', 'force must be a boolean.');
+  }
+  return value;
 }
 
 /** `group-disk-<groupId>[-<dirId>]`, the root id `cloud/knowledge.mjs` mints. */
@@ -422,6 +468,94 @@ function excerptPathOf(indexFilePath) {
 }
 
 /**
+ * Turn the paths a caller named into the crawls that repair them.
+ *
+ * The input is one result set per granted space: the rows
+ * {@link documentsAtPaths} answered, each carrying its `rootId` (added by the
+ * caller, because a service only knows its own root). The output is the **minimum
+ * work** that covers those documents:
+ *
+ * - one plan per `(rootId, dirId)`, because `startParentId` / `dirId` is the only
+ *   handle a crawl has for "do not walk the whole space". Grouping is what turns
+ *   "re-index 3 files in one folder" into one page request instead of a full walk;
+ * - `onlyFileNames` is the file names inside that directory, so the walk skips every
+ *   other file in it without downloading it (`ingest.mjs` filters on the name);
+ * - a row whose `dirId` is empty (an index written before addresses were stored)
+ *   yields a plan with no `dirId`: the caller then walks from the root with the same
+ *   name filter. That is slower but stays correct, while guessing a directory would
+ *   read the wrong file.
+ *
+ * `unknown` is the honest half of the answer: a path no row matches cannot be
+ * re-read, and the caller must refuse by name (`KB_INDEX_PATH_UNKNOWN`) rather than
+ * quietly index something else. A row without a `title` is treated the same way — a
+ * file the index cannot name cannot be selected by name, and a crawl that ignores the
+ * filter would re-read the entire folder the caller did not ask about.
+ *
+ * Deliberately pure and total: no clock, no I/O, no throwing, so the grouping rule is
+ * testable on its own and the caller decides what a refusal looks like.
+ *
+ * @param {object} input
+ * @param {string[]} [input.paths] the paths the caller named (duplicates collapse)
+ * @param {{rootId?: string, path?: string, dirId?: string, title?: string}[]} [input.resolved]
+ *   the rows the index answered, from every granted space
+ * @returns {{plans: readonly {rootId?: string, dirId?: string,
+ *   onlyFileNames: readonly string[]}[], unknown: readonly string[],
+ *   matched: number}}
+ */
+export function planPathIngest({ paths, resolved } = {}) {
+  const requested = [];
+  for (const entry of Array.isArray(paths) ? paths : []) {
+    const path = typeof entry === 'string' ? entry : '';
+    if (path === '' || requested.includes(path)) continue;
+    requested.push(path);
+  }
+
+  const byPath = new Map();
+  for (const row of Array.isArray(resolved) ? resolved : []) {
+    if (row === null || typeof row !== 'object') continue;
+    const path = typeof row.path === 'string' ? row.path : '';
+    if (path === '') continue;
+    const bucket = byPath.get(path);
+    if (bucket === undefined) byPath.set(path, [row]);
+    else bucket.push(row);
+  }
+
+  /** @type {Map<string, {rootId?: string, dirId?: string, names: string[]}>} */
+  const grouped = new Map();
+  const unknown = [];
+  for (const path of requested) {
+    const usable = (byPath.get(path) ?? []).filter((row) => typeof row.title === 'string' && row.title !== '');
+    if (usable.length === 0) {
+      unknown.push(path);
+      continue;
+    }
+    for (const row of usable) {
+      const rootId = typeof row.rootId === 'string' && row.rootId !== '' ? row.rootId : undefined;
+      const dirId = typeof row.dirId === 'string' && row.dirId !== '' ? row.dirId : undefined;
+      // `\u0000` cannot occur in a provider id (it is a control character), so this
+      // key is injective: two different (root, dir) pairs never merge.
+      const key = `${rootId ?? ''}\u0000${dirId ?? ''}`;
+      let plan = grouped.get(key);
+      if (plan === undefined) {
+        plan = { rootId, dirId, names: [] };
+        grouped.set(key, plan);
+      }
+      if (!plan.names.includes(row.title)) plan.names.push(row.title);
+    }
+  }
+
+  return Object.freeze({
+    plans: Object.freeze([...grouped.values()].map((plan) => Object.freeze({
+      ...(plan.rootId === undefined ? {} : { rootId: plan.rootId }),
+      ...(plan.dirId === undefined ? {} : { dirId: plan.dirId }),
+      onlyFileNames: Object.freeze([...plan.names]),
+    }))),
+    unknown: Object.freeze(unknown),
+    matched: requested.length - unknown.length,
+  });
+}
+
+/**
  * Open (or create) one group space's index service.
  *
  * Nothing is opened or crawled here: construction only validates the address
@@ -446,7 +580,7 @@ function excerptPathOf(indexFilePath) {
  * @param {AbortSignal} [options.signal]
  * @param {() => number} [options.now] injected clock (epoch ms)
  * @returns {Promise<object>} `{ spaceKey, rootId, filePath, index, ingest, search,
- *   progress, close }`
+ *   documentsAtPaths, bodyFor, progress, close }`
  */
 export async function openKnowledgeIndexForRoot({
   root,
@@ -613,13 +747,23 @@ export async function openKnowledgeIndexForRoot({
    * through a corpus larger than one run instead of re-reading the same prefix.
    * Omitted, the limits are used exactly as given — today's behaviour.
    *
-   * @param {{chunk?: number, signal?: AbortSignal}} [options]
+   * `options.onlyFileNames` narrows the run to those file display names (the address
+   * is still the walk's: this service is already bound to one root), and
+   * `options.force` re-reads documents the resume probe would call unchanged. Both
+   * are validated **before** the index is opened, on the same rule as `chunk`: a
+   * refused argument must not leave a file behind that a later search reads as
+   * "built but empty".
+   *
+   * @param {{chunk?: number, onlyFileNames?: Set<string>, force?: boolean,
+   *   signal?: AbortSignal}} [options]
    */
   async function ingest(options = {}) {
     assertOpen();
     // Validated before the index is opened: a bad argument must not leave a file
     // behind that a later search would then read as "built but empty".
     const chunk = chunkOf(options?.chunk);
+    const onlyFileNames = onlyFileNamesOf(options?.onlyFileNames);
+    const force = forceOf(options?.force);
     if (target.kind !== undefined && target.kind !== 'group-disk') {
       throw new KbIndexServiceError('KB_INGEST_CRAWLER_UNAVAILABLE', 'unsupported-root-kind');
     }
@@ -688,6 +832,8 @@ export async function openKnowledgeIndexForRoot({
       extract,
       ...(admit === null ? {} : { admit }),
       ...(readLimitOf === null ? {} : { readLimitOf }),
+      ...(onlyFileNames === undefined ? {} : { onlyFileNames }),
+      ...(force ? { force: true } : {}),
       limits: runLimits,
       ...(runSignal === undefined || runSignal === null ? {} : { signal: runSignal }),
       now,
@@ -752,6 +898,55 @@ export async function openKnowledgeIndexForRoot({
   }
 
   /**
+   * The documents of this space whose stored `path` is one of `paths`.
+   *
+   * This is the only way a *path* (display text a hit showed a model) becomes an
+   * address a crawl can start from: `(documentId, dirId, title)`. The caller groups
+   * the answers by `(rootId, dirId)` and walks each directory once — see
+   * {@link planPathIngest}.
+   *
+   * Three deliberate properties:
+   *
+   * - It **never creates** the index (`KB_INDEX_UNAVAILABLE` when this space was
+   *   never crawled). "Nothing here knows that path" is a fact the caller reports as
+   *   `KB_INDEX_PATH_UNKNOWN`; an empty SQLite file would erase it.
+   * - `dirId` is republished even when it is `''`, so the caller can tell "the row
+   *   never learned its directory" from "the directory is the space root" and fall
+   *   back to a name-filtered walk instead of aiming at the wrong folder.
+   * - A path may match more than one row (paths are not keys); every row is returned
+   *   so the caller can re-read each of them rather than pick one.
+   *
+   * @param {string[]} paths stored display paths, matched exactly
+   * @returns {readonly {documentId: string, path: string, dirId: string, title: string}[]}
+   */
+  function documentsAtPaths(paths) {
+    assertOpen();
+    if (!Array.isArray(paths)) {
+      throw invalidArgument('invalid-paths', 'paths must be an array of strings.');
+    }
+    const active = openIndex({ create: false });
+    const documents = [];
+    const seen = new Set();
+    for (const entry of paths) {
+      const path = typeof entry === 'string' ? entry : '';
+      if (path === '') continue;
+      for (const row of active.documentsAtPath(path)) {
+        // `documentId` is the identity: the same document is reachable from exactly
+        // one stored row, and a path that repeats must not duplicate the crawl.
+        if (seen.has(row.documentId)) continue;
+        seen.add(row.documentId);
+        documents.push(Object.freeze({
+          documentId: row.documentId,
+          path: row.path,
+          dirId: row.dirId,
+          title: row.title,
+        }));
+      }
+    }
+    return Object.freeze(documents);
+  }
+
+  /**
    * The stored body of one indexed document, up to `maxChars`.
    *
    * This is what makes `kb_read` work on a file the cloud read cannot hand back: the
@@ -813,6 +1008,7 @@ export async function openKnowledgeIndexForRoot({
     ingest,
     search,
     bodyFor,
+    documentsAtPaths,
     progress,
     close,
   });

@@ -692,3 +692,88 @@ test('索引把「可读正文」和「检索词」分开存：chunk 里是 bigr
   assert.ok(!/\S \S \S \S/u.test(body.text.slice(0, 40)), '不能是两字窗拼起来的词汤');
   assert.ok(index.search({ query: '能力平台' }).length > 0, '检索仍然命中');
 });
+
+test('documentsAtPath 按 path 反查（path 不是键）；rewrite:true 绕过 (revision, parserVersion) 的 no-op 快路径', async (t) => {
+  // 这两条是 `kb_index({ paths, mode:'full' })` 在存储层的两个前提：能按命中里的
+  // path 找回地址，且"强制重读"真的会重写 bodies/chunks，而不是被快路径吞掉。
+  const { open } = await fixture(t, 'path-lookup-');
+  const index = open({ spaceKey: spaceKey() });
+  const path = '群组空间\\研发\\甲.txt';
+
+  index.upsertDocument({
+    documentId: 'doc-a',
+    revision: { md5: 'md5-a' },
+    title: '甲.txt',
+    path,
+    dirId: 'dir-a',
+    text: '第一版正文：退火温度 420 摄氏度。',
+  });
+  index.upsertDocument({
+    documentId: 'doc-b',
+    revision: { md5: 'md5-b' },
+    title: '乙.txt',
+    path: '群组空间\\研发\\乙.txt',
+    dirId: 'dir-a',
+    text: '乙正文：值班排班。',
+  });
+
+  const rows = index.documentsAtPath(path);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].documentId, 'doc-a');
+  assert.equal(rows[0].dirId, 'dir-a', 'dirId 是重走时要用的起点');
+  assert.equal(rows[0].title, '甲.txt');
+  assert.equal(rows[0].path, path);
+
+  // 同一个 path 可以有多行（历史行、搬迁过的文件）：返回列表，由调用方逐条重读，
+  // 而不是赌一行、把另一个文件悄悄改错。
+  index.upsertDocument({
+    documentId: 'doc-c',
+    revision: { md5: 'md5-c' },
+    title: '甲.txt',
+    path,
+    dirId: 'dir-old',
+    text: '旧路径上的同名文档。',
+  });
+  const shared = index.documentsAtPath(path);
+  assert.equal(shared.length, 2);
+  assert.deepEqual(shared.map((row) => row.documentId).sort(), ['doc-a', 'doc-c']);
+
+  // 认不出的 path 是空列表，不是错误：这一层没有"拒绝"的语义，报告由调用方负责。
+  assert.deepEqual(index.documentsAtPath('群组空间\\研发\\不存在.txt'), []);
+
+  for (const bad of [null, 42, '', 'x'.repeat(5_000), 'a\nb']) {
+    assert.throws(
+      () => index.documentsAtPath(bad),
+      (error) => error instanceof KbIndexError && error.code === 'KB_INDEX_QUERY_INVALID',
+      `documentsAtPath(${JSON.stringify(bad)}) 必须具名拒绝`,
+    );
+  }
+
+  // 同一个 revision 的第二次写入走快路径：不重写任何 chunk/body。这正是
+  // `mode:'full'` 必须能绕开的东西——否则重新下载的正文会被丢掉，bodies 永远补不上。
+  const skipped = index.upsertDocument({
+    documentId: 'doc-a',
+    revision: { md5: 'md5-a' },
+    title: '甲.txt',
+    path,
+    dirId: 'dir-a',
+    text: '第二版正文：液氮冷速标定。',
+  });
+  assert.equal(skipped.indexed, false, '同 revision 默认走 no-op 快路径');
+  assert.match(index.bodyFor('doc-a').text, /退火温度/u, '快路径不重写正文');
+
+  const rewritten = index.upsertDocument({
+    documentId: 'doc-a',
+    revision: { md5: 'md5-a' },
+    title: '甲.txt',
+    path,
+    dirId: 'dir-a',
+    text: '第二版正文：液氮冷速标定。',
+    rewrite: true,
+  });
+  assert.equal(rewritten.indexed, true, 'rewrite:true 必须真的重写');
+  assert.equal(rewritten.changed, true);
+  assert.match(index.bodyFor('doc-a').text, /液氮冷速/u, 'bodies 跟着换成新正文');
+  assert.deepEqual(index.search({ query: '退火温度' }), [], '旧正文必须从检索词里消失');
+  assert.equal(index.search({ query: '液氮冷速' }).length, 1);
+});

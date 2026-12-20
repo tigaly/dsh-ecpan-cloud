@@ -716,6 +716,7 @@ const SEARCH_SQL = `
  *   upsertDocument: (input: object) => {documentId: string, changed: boolean, indexed: boolean, chunks: number},
  *   search: (input: object) => {documentId: string, revision: any, title: string, path: string, dirId?: string, score: number}[],
  *   hasDocument: (input: object) => boolean,
+ *   documentsAtPath: (path: string) => object[],
  *   progress: () => {documents: number, chunks: number, updatedAt: number|null},
  *   close: () => void,
  * }}
@@ -758,9 +759,17 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
     throw error;
   }
 
+  const DOCUMENT_COLUMNS = 'documentId, revision, title, path, dirId, parserVersion, updatedAt';
+
   const statements = {
     getDocument: db.prepare(
-      'SELECT documentId, revision, title, path, dirId, parserVersion, updatedAt FROM documents WHERE documentId = ?',
+      `SELECT ${DOCUMENT_COLUMNS} FROM documents WHERE documentId = ?`,
+    ),
+    // 按 path 反查：path 是命中的显示路径（provider 的面包屑），也是 `kb_index paths`
+    // 唯一能从"命中里看到的值"反解出地址的字段。它不唯一（两份同名同路径的历史行可能
+    // 共存），所以这里返回**列表**，让调用方按目录分组而不是赌一行。
+    getDocumentsByPath: db.prepare(
+      `SELECT ${DOCUMENT_COLUMNS} FROM documents WHERE path = ? ORDER BY updatedAt DESC`,
     ),
     touchDocument: db.prepare(
       'UPDATE documents SET title = ?, path = ?, dirId = ?, updatedAt = ? WHERE documentId = ?',
@@ -832,9 +841,11 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
    *   omit it to keep whatever was stored, state it to move the row's address
    * @param {string} input.text the extracted plain text
    * @param {number} [input.parserVersion] defaults to {@link KB_PARSER_VERSION}
+   * @param {boolean} [input.rewrite] force the full write even when
+   *   `(revision, parserVersion)` is unchanged — see the note below
    * @returns {{documentId: string, changed: boolean, indexed: boolean, chunks: number}}
    */
-  function upsertDocument({ documentId, revision, title, path, dirId, text, parserVersion } = {}) {
+  function upsertDocument({ documentId, revision, title, path, dirId, text, parserVersion, rewrite } = {}) {
     assertOpen();
     const id = documentIdOf(documentId);
     const canonical = canonicalRevision(revision);
@@ -854,7 +865,15 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
 
     // The no-op fast path is checked *before* the text is cut, so a full re-scan
     // of an unchanged corpus does no string work at all.
-    if (existing && existing.revision === canonical && existing.parserVersion === version) {
+    //
+    // `rewrite: true` is the one exception, and it exists because the fast path is
+    // otherwise unfalsifiable: an index built before the `bodies` table existed holds
+    // rows whose `(revision, parserVersion)` is already current, so a forced re-read
+    // (`kb_index` `mode:'full'`) would re-download the document and then throw the
+    // fresh text away — the body would stay token soup forever. A caller that says
+    // "rewrite" is saying the *stored* copy is what is wrong, so nothing about the
+    // provider revision can be trusted to skip the write.
+    if (rewrite !== true && existing && existing.revision === canonical && existing.parserVersion === version) {
       // The address is refreshed here even though nothing else changed, and that is
       // deliberate: a document whose *content* did not move but whose directory did
       // (a file moved between folders, or the same bytes listed under another
@@ -1069,6 +1088,39 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
     return Object.freeze({ text: truncated ? tokens.slice(0, limit) : tokens, truncated, degraded: true });
   }
 
+  /**
+   * Every indexed document whose stored `path` is exactly `path`.
+   *
+   * This is the read side of `kb_index`'s `paths` argument: a model can only name a
+   * document by what a hit showed it, and the hit's `path` is this column. The
+   * answer is a **list** because `path` is display text, not a key — two rows may
+   * share it (a file moved between directories, an old row whose address was never
+   * learned), and picking one arbitrarily would silently re-index the wrong file.
+   *
+   * A path that is not here is simply absent from the result: "unknown to this
+   * index" is the caller's fact to report, not an error of this layer.
+   *
+   * @param {string} path the stored display path, matched exactly
+   * @returns {{documentId: string, revision: any, title: string, path: string,
+   *   dirId: string, parserVersion: number, updatedAt: number}[]}
+   */
+  function documentsAtPath(path) {
+    assertOpen();
+    if (typeof path !== 'string') {
+      throw new KbIndexError('KB_INDEX_QUERY_INVALID', 'path must be a string.');
+    }
+    if (path.length === 0) {
+      throw new KbIndexError('KB_INDEX_QUERY_INVALID', 'path must not be empty.');
+    }
+    if (path.length > PATH_MAX_LENGTH) {
+      throw new KbIndexError('KB_INDEX_QUERY_INVALID', 'The knowledge path is too long.');
+    }
+    if (CONTROL_CHARACTER_TEST.test(path)) {
+      throw new KbIndexError('KB_INDEX_QUERY_INVALID', 'path must be a single line.');
+    }
+    return statements.getDocumentsByPath.all(path).map((row) => Object.freeze({ ...row }));
+  }
+
   /** The stored chunk bodies of one document, in parser order. */
   function chunksOf(documentId) {
     assertOpen();
@@ -1083,6 +1135,7 @@ export function openKbIndex({ dataDir, spaceKey, now = Date.now } = {}) {
     search,
     hasDocument,
     documentFor,
+    documentsAtPath,
     bodyFor,
     chunksOf,
     progress,

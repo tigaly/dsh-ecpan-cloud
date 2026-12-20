@@ -474,3 +474,48 @@ test('seam：kb_index 工具真的把 paths / mode 送到抓取层（单文件�
   assert.deepEqual([...new Set(listings)], [DIR_ID],
     `定向抓取只应列举该文件所在目录，实际列举了 ${JSON.stringify([...new Set(listings)])}`);
 });
+test('seam：kb_index 的 paths 经工具层真的只抓目标目录（其余目录一次都不列举）', async (t) => {
+  // `installKbTools` 里那几行转发（`createKbIndex` → `runIndex` → `ingestGrantedRoots`）此前
+  // 没有任何端到端覆盖：两个模块各有测试，但转发里字段写错时两端都不会红。
+  // 这条只断言能可靠证明的部分——`paths` 生效时抓取从目标文件所在目录开始，而不是空间根。
+  // `mode:'full'` 的强制重读由 `test/kb-tools-impl.test.mjs` 与 `test/kb-ingest.test.mjs`
+  // 分别覆盖；这条不声明覆盖它（变异实验显示：只删 `mode` 转发，本文件不会红）。
+  const dataDir = await tempDir('e2e-seam-paths-');
+  const artifactPath = join(dataDir, 'leased-body.txt');
+  await writeFile(artifactPath, BODY_TEXT, 'utf8');
+
+  const listings = [];
+  const groupDisk = ({ body }) => {
+    listings.push(body?.parentId ?? null);
+    if (!body?.parentId) {
+      return {
+        code: 'S_OK',
+        var: {
+          resultList: [{ groupId: GROUP_ID, groupName: '研发空间', createdByUsn: 777 }],
+          recordCount: 1,
+          pageCount: 1,
+        },
+      };
+    }
+    return listingPage([fileItem()]);
+  };
+  const service = createFakeService({ metadataHits: [], artifactPath, groupDisk });
+  const { ctx, installed } = await mountTools({ service, dataDir });
+  t.after(async () => {
+    installed.dispose();
+    await removeDir(dataDir);
+  });
+
+  await callTool(ctx, 'kb_index', {});
+  const found = await callTool(ctx, 'kb_search', { query: BODY_WORD, limit: 5 });
+  assert.equal(found.hits.length, 1, '前置：索引里必须有一篇可命中');
+  const storedPath = found.hits[0].path;
+  assert.ok(typeof storedPath === 'string' && storedPath !== '', '命中必须带 path');
+
+  listings.length = 0;
+  const targeted = await callTool(ctx, 'kb_index', { paths: [storedPath], mode: 'full' });
+  assert.equal(targeted.totals.documents, 1, '指定单文件时只应处理这一个文档');
+  assert.deepEqual([...new Set(listings)], [DIR_ID],
+    `定向抓取只应列举该文件所在目录，实际列举了 ${JSON.stringify([...new Set(listings)])}`);
+});
+

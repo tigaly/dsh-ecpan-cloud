@@ -323,7 +323,7 @@ groupDisks:                   # B 型：云盘群组空间
 
 ```ts
 kb_search({ query, rootIds?, limit=6, maxDepth?, maxItemsPerRoot? })
-kb_read({ citationId, maxChars? })
+kb_read({ citationId, maxChars?, offset? })
 ```
 
 **registry 四源同步（v1.3 修正评审 #30-B3：`command/done` 没有 `name` 字段）**
@@ -444,7 +444,7 @@ key = (providerId, cloudSubject, accountEpoch, rootId, kind, spaceId, resourceId
 **解析硬预算**（沿用 v1.1，全部必做）
 - OOXML：条目 ≤ 2000、总解压 ≤ 200MiB、单条 ≤ 50MiB、压缩比 > 100:1 → `TOO_LARGE`
 - PDF：页数 ≤ 500、解析 ≤ 20s；无文本层 → `NO_TEXT_LAYER`
-- 输出：摘录 ≤ 4KB；`kb_read` ≤ `maxChars`（默认 40KB，硬顶 120KB）
+- 输出：摘录 ≤ 4KB；`kb_read` 单次正文 ≤ `maxChars`（默认 6 000，**安全上限 13 000**，调大只会被压到上限——超过它的单次结果会被框架落盘成临时文件，模型只能看到首尾；内部取回上限仍是 120 000）。长文档用 `offset` 分段读，结果里的 `offset` / `returnedChars` / `textLength` / `hasMore` / `nextOffset` 说明这一页在哪、下一页从哪读；`offset` 越界不报错，返回空正文 + `hasMore:false` + `notice`
 - 安全：禁宏、禁活动内容、纯文本化后再入库；临时件 `N:\`；全链路 `signal` 可取消
 - 性能门：不承诺固定秒数，用选定语料（≥200 文档）实测 p50/p95
 

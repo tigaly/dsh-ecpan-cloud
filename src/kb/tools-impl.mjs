@@ -145,7 +145,7 @@ export const KB_SEARCH_LIVE_GRACE_MS = 300;
 const KB_SEARCH_BUDGET_EXPIRED = Symbol('kb-search-budget-expired');
 export const KB_SEARCH_LIMIT_MAX = 50;
 
-/** DESIGN §8: 摘录 ≤ 4KB, `kb_read` ≤ `maxChars` (default 6KB, hard top 120KB). */
+/** DESIGN §8: 摘录 ≤ 4KB, `kb_read` 单次正文 ≤ `maxChars` (default 6KB, safe top 13KB). */
 export const KB_EXCERPT_MAX_CHARS = 4_096;
 /**
  * 默认一次 `kb_read` 取多少字。
@@ -153,9 +153,28 @@ export const KB_EXCERPT_MAX_CHARS = 4_096;
  * 现场测量（三轮真实会话的 `kb_read` 结果与落盘文件对照）：13 618 字的工具结果**没有**
  * 触发 spill，49 931 字的结果触发了——框架把完整结果落盘，模型只拿到首尾 + 文件路径，
  * 于是又多走一步去二次读。6 000 字远低于实测的 13 618 字上界，留足余量给 JSON 包装与
- * 中文 token 估算；需要更多正文时由调用方显式传 `maxChars`（硬顶 120 000）。
+ * 中文 token 估算。
  */
 export const KB_READ_DEFAULT_MAX_CHARS = 6_000;
+/**
+ * 一次 `kb_read` 正文的**安全上限**：无论 `maxChars` 传多大，模型拿到的正文都不超过它。
+ *
+ * 取值依据与默认值同源、同一台机器同一条路径的实测：13 618 字的工具结果**没有**落盘，
+ * 49 931 字的落盘了。取 13 000 = 低于实测安全线 13 618，并留约 600 字给结果外壳
+ * （documentId / textLength / title / revision 等字段）的 JSON 开销。
+ *
+ * 上限之所以必须是**硬的**：0.7.32 上两个会话的模型都自己显式传了大值
+ * （`maxChars: 60000` 与 `120000`），拿到 49 931 字，照样落盘——默认值拦不住一个
+ * "知道自己想要更多"的调用方，只有工具层拒绝给出更大的单次正文才拦得住。要读更多正文
+ * 不是加大这个数，而是用 `offset` 分段（每段 ≤ 本上限）。
+ */
+export const KB_READ_SAFE_MAX_CHARS = 13_000;
+/**
+ * 内部真上限：一次读取最多从存储/下载里取回多少字（分段读的取回窗口也受它约束）。
+ *
+ * 不是对外可达的正文上限——对外是 {@link KB_READ_SAFE_MAX_CHARS}。保留它是因为读取本身
+ * 需要一个上界（下载、SQLite 正文拷贝都不能无界），但那个上界与"给模型多少"是两件事。
+ */
 export const KB_READ_MAX_CHARS = 120_000;
 
 /** Same bound `index-store.mjs` uses, so a query accepted here is indexable. */
@@ -865,7 +884,8 @@ export function kbPresentationMeta(value) {
  * `path`, `evidenceState`, `excerpt`, `coverage`, `truncated`, `document` — are what
  * a caller acts on, and they cannot stand alone: the envelope that carries them
  * (`hits`, `query`, `roots`, …) and `kb_read`'s body (`text`, `textLength`,
- * `maxChars`) are the same answer. The two bodies already publish exactly the
+ * `maxChars`, and the paging fields `offset`/`returnedChars`/`hasMore`/`nextOffset`)
+ * are the same answer. The two bodies already publish exactly the
  * evidence a model may reason over — `normalizeHit` is itself an allowlist — so this
  * list is complete on purpose: it names every field the two tools are allowed to
  * publish, at every nesting depth, and nothing else.
@@ -894,8 +914,13 @@ export const MODEL_VISIBLE_FIELDS = Object.freeze([
   // 命中附近原文（`./snippet.mjs`）：定位到就带，定位不到就没有这个字段。
   // `snippetTruncated` 表示窗口之外还有内容（定位窗口被切，或回退成正文头部预览被截断）。
   'snippet', 'snippetTruncated',
-  // `kb_read`'s body: the text itself and its truncation accounting.
-  'text', 'textLength', 'maxChars',
+  // `kb_read`'s body: the text itself and its paging/truncation accounting.
+  // `offset`/`returnedChars`/`hasMore`/`nextOffset` are what make a multi-page read
+  // possible at all (the page size is capped, so "read more" means "read the next
+  // page"); `notice` is the honest answer when a page cannot be produced (e.g. an
+  // `offset` past the end). Leaving any of them off this list would hide exactly the
+  // facts this contract exists to publish.
+  'text', 'textLength', 'maxChars', 'offset', 'returnedChars', 'hasMore', 'nextOffset', 'notice',
   // `kb_index`'s answer: the chunk it honoured, the per-root crawl receipts
   // (`documents`/`filesSeen`/`bytesRead`/`skipped`/`stopReason`) and whether another
   // call continues the same corpus. Every one of these numbers is the pipeline's.
@@ -1638,8 +1663,38 @@ function maxCharsOf(value) {
     throw new KbToolImplError(KB_INVALID_ARGUMENT, 'maxChars-not-a-positive-integer');
   }
   // A hard top, not an error: DESIGN §8 fixes the ceiling, and a caller asking for
-  // more is asking for a bound this plugin will not break.
-  return Math.min(value, KB_READ_MAX_CHARS);
+  // more is asking for a bound this plugin will not break. `KB_READ_SAFE_MAX_CHARS`
+  // is that ceiling — a caller that legitimately wants more pages it with `offset`,
+  // because the framework spills one oversized result into a temp file and the model
+  // then reads *less* than it asked for, one extra step later.
+  return Math.min(value, KB_READ_SAFE_MAX_CHARS);
+}
+
+/**
+ * `offset`: where this page starts, counted in characters from the body's first one.
+ *
+ * Zero is the default and a legal value; only a negative or fractional cursor is
+ * refused (`KB_INVALID_ARGUMENT`), never silently clamped — a wrong cursor that reads
+ * as "the start" would make a paging loop spin on page one forever.
+ */
+function offsetOf(value) {
+  if (value === undefined || value === null) return 0;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new KbToolImplError(KB_INVALID_ARGUMENT, 'offset-not-a-non-negative-integer');
+  }
+  return value;
+}
+
+/**
+ * How many characters the reader is asked to fetch so the requested page is inside the
+ * returned text: `offset + maxChars`, capped by the internal ceiling
+ * ({@link KB_READ_MAX_CHARS}).
+ *
+ * Never below `maxChars`, so `offset: 0` asks for exactly the old bound and every
+ * existing reader keeps its behaviour.
+ */
+function fetchCharsOf({ offset, maxChars }) {
+  return Math.min(offset + maxChars, KB_READ_MAX_CHARS);
 }
 
 /** The citation's revision, allowlisted — the same three fields minter accepts. */
@@ -1661,14 +1716,79 @@ function revisionOf(payloadRevision, fresh) {
 }
 
 /**
+ * The page of `text` this call may return, and the facts that let a caller ask for the
+ * next one.
+ *
+ * `offset` is the cursor (0-based characters from the document's first one) and
+ * `maxChars` the page size, already clamped to {@link KB_READ_SAFE_MAX_CHARS}.
+ *
+ * `hasMore` — not a length — is the fact worth publishing: it says "there is text after
+ * this page", which is the only question a paging caller is asking. `nextOffset` is
+ * `offset + returnedChars`, so the caller does not have to recompute it (and cannot get
+ * it wrong when a reader returns a short page).
+ *
+ * A cursor the body cannot reach is **not** an error. Two different facts live behind
+ * that shape, and each gets its own `notice`:
+ *
+ * - `offset >= totalChars` — past the end of the document. `hasMore: false`, so a
+ *   paging loop terminates instead of retrying the same empty page forever.
+ * - `offset < totalChars` but past the prefix the reader handed back. A reader may
+ *   legally return fewer than `totalChars` characters (a provider download is bounded,
+ *   a local body is bounded by the fetch window), so this read cannot reach there. Also
+ *   `hasMore: false` for the same reason: there is no next page *this tool* can serve,
+ *   and a `true` here would be a promise the caller would immediately break.
+ *
+ * Throwing instead — the shape's first idea — is what pushes a model back to shelling
+ * out (`grep` the spill file, open the workbook with Python): refusing a request the
+ * tool *can* answer with data is a worse answer than an empty page that says why.
+ *
+ * @returns {{text: string, hasMore: boolean, nextOffset?: number, notice?: string}}
+ */
+function readWindowOf({
+  text, totalChars, maxChars, offset,
+}) {
+  if (offset >= totalChars) {
+    return {
+      text: '',
+      hasMore: false,
+      notice: `offset 超出全文长度：offset=${offset}，textLength=${totalChars}，本次没有可返回的正文。`,
+    };
+  }
+  const page = text.slice(offset, offset + maxChars);
+  if (page.length === 0) {
+    return {
+      text: '',
+      hasMore: false,
+      notice: `offset 超出本次可读正文：本次只读到前 ${text.length} 字（全文 ${totalChars} 字），`
+        + `offset=${offset} 落在可读窗口之外。`,
+    };
+  }
+  const hasMore = offset + page.length < totalChars;
+  return {
+    text: page,
+    hasMore,
+    ...(hasMore ? { nextOffset: offset + page.length } : {}),
+  };
+}
+
+/**
  * The one result shape both read inputs produce.
  *
  * `citationId` is present only when the call presented a token: a
  * `documentId` + `mode:'latest'` read has none, and synthesising one would hand the
  * model a handle it was explicitly kept from seeing.
+ *
+ * Paging accounting (all five fields, on every read): `offset` (where this page
+ * starts), `returnedChars` (how much it carries), `textLength` (the **document's** own
+ * length, so a cut stays legible as a cut), `hasMore` (whether text follows this page)
+ * and `nextOffset` (where to continue, present exactly when `hasMore` is true).
+ * `truncated` is kept as the same boolean as `hasMore`: with `offset: 0` that is exactly
+ * the old contract (`totalChars > maxChars`), and on a later page it answers the only
+ * question left — "is there more?" — instead of the misleading "is the document longer
+ * than one page?" (always true, even on the last page).
  */
 function finishRead({
-  body, maxChars, now, citationId, documentId, payloadRevision,
+  body, maxChars, offset, now, citationId, documentId, payloadRevision,
 }) {
   const text = typeof body.text === 'string' ? body.text : '';
   if (text.length === 0) throw new KbToolImplError(KB_READ_EMPTY, 'body-without-text');
@@ -1681,7 +1801,9 @@ function finishRead({
   const totalChars = Number.isSafeInteger(body.totalChars) && body.totalChars >= text.length
     ? body.totalChars
     : text.length;
-  const truncated = totalChars > maxChars;
+  const page = readWindowOf({
+    text, totalChars, maxChars, offset,
+  });
   const result = {
     ...(citationId === undefined ? {} : { citationId }),
     documentId,
@@ -1690,10 +1812,15 @@ function finishRead({
     // rather than as a short document (DESIGN §8).
     textLength: totalChars,
     maxChars,
-    truncated,
-    text: text.length > maxChars ? text.slice(0, maxChars) : text,
+    offset,
+    returnedChars: page.text.length,
+    truncated: page.hasMore,
+    hasMore: page.hasMore,
+    text: page.text,
     ...stableLinkOf(body.url),
   };
+  if (page.nextOffset !== undefined) result.nextOffset = page.nextOffset;
+  if (page.notice !== undefined) result.notice = page.notice;
   const title = textOf(body.title, TITLE_MAX_CHARS);
   if (title !== undefined) result.title = title;
   const path = textOf(body.path, PATH_MAX_CHARS);
@@ -1743,6 +1870,11 @@ function finishRead({
  *   the Host's `documentId` → current body resolver, including its own
  *   authorization re-check; resolves to the same body shape as `readKnowledge`.
  *   Omitted until the Host wires it, and then `documentId` reads fail closed.
+ *   `maxChars` is a **fetch** bound, not the page size: it is
+ *   `offset + page` (capped by `KB_READ_MAX_CHARS`), so an `offset` page is inside
+ *   the returned text. The body it resolves must still be a prefix of the document
+ *   starting at character 0, with `totalChars` when the reader knows the real length —
+ *   this layer slices the page and reports the paging facts.
  * @param {() => number} [options.now]
  * @param {string} [options.secret] the citation secret, forwarded to `decode` when
  *   `decode` is the raw `decodeCitation`; omit when `decode` is already bound.
@@ -1765,6 +1897,7 @@ export function createKbRead({
   return async function kbRead(args = {}) {
     if (!isObjectLike(args)) throw new KbToolImplError(KB_INVALID_ARGUMENT, 'arguments-not-an-object');
     const maxChars = maxCharsOf(args.maxChars);
+    const offset = offsetOf(args.offset);
 
     // Exactly one input. Both would be ambiguous ("which revision did you mean?"),
     // and silence about both would be a guess; neither is a valid read.
@@ -1788,9 +1921,17 @@ export function createKbRead({
       if (typeof readLatest !== 'function') {
         throw new KbToolImplError(KB_READ_LATEST_UNAVAILABLE, 'host-provided-read-latest-missing');
       }
-      const body = await readLatest({ documentId, maxChars, now });
+      // The reader is asked for the *fetch* window, not the page: with `offset` this
+      // has to reach `offset + maxChars` or the page would be sliced out of thin air.
+      const body = await readLatest({
+        documentId,
+        maxChars: fetchCharsOf({ offset, maxChars }),
+        now,
+      });
       if (!isObjectLike(body)) throw new KbToolImplError(KB_UPSTREAM_INVALID, 'read-latest-return');
-      return deepFreeze(finishRead({ body, maxChars, now, documentId }));
+      return deepFreeze(finishRead({
+        body, maxChars, offset, now, documentId,
+      }));
     }
 
     const citationId = citationIdOf(args.citationId);
@@ -1837,6 +1978,7 @@ export function createKbRead({
     return deepFreeze(finishRead({
       body,
       maxChars,
+      offset,
       now,
       citationId,
       documentId: payload.documentId,

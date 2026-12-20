@@ -24,6 +24,11 @@
  * read the same Session projection. One truth, two faces.
  */
 
+// The one number this text is allowed to state is owned by the read body, not copied
+// here: the 0.7.32 field bug started with a description that promised a larger cap than
+// the body enforced, and a prompt reciting its own copy would recreate exactly that.
+import { KB_READ_DEFAULT_MAX_CHARS, KB_READ_SAFE_MAX_CHARS } from './tools-impl.mjs';
+
 /**
  * Name and placement of the section, ready to spread into
  * `ctx.systemPrompt.section({ ...KB_PROMPT_SECTION, text })`.
@@ -57,7 +62,11 @@ export const KB_USAGE_LINES = Object.freeze([
   '- kb_search 默认先在本地索引里找：本地有命中就不发云端请求（毫秒级，coverage.live 为 false）；本地没有命中才会去云端走查，最多等约 2 秒。只有需要把云端最新内容也走一遍时才传 live:true，且一次提问里最多用一次。',
   // 真机证据（同一问题三轮）：35 步 / 16 步 / 26 步。工具已只占全轮 16%，剩下是搜索式摸索本身。
   '- 检索要收敛：先用一个宽词；命中里已经带 snippet（那是正文原文，不是摘要：查询词附近的原样文字，两端可能带 … 表示前后还有内容），snippet 足以回答就直接答，不要为了再确认而重复检索。同一个问题一般 1~3 次检索足够；检索到 5 次还没定位，就该换思路或说明查不到，而不是继续换词。',
-  '- 命中里的 snippet 来自本地索引的原文（索引覆盖全部已授权文档），可直接引用；excerpt 只是卡片用的头部预览（200 字），长文档的答案通常不在那里，别因为它没写答案就判定没命中。snippetTruncated 为 true 表示窗口两端之外还有内容：能回答就直接回答，但涉及"一共几台/几行"这类完整性判断时，要用 kb_read 取全文核对这一节，不要凭窗口里的行数推断总数。需要更长上下文时才用 kb_read 取全文，不要用终端打开原始文件来核对。',
+  '- 命中里的 snippet 来自本地索引的原文（索引覆盖全部已授权文档），可直接引用；excerpt 只是卡片用的头部预览（200 字），长文档的答案通常不在那里，别因为它没写答案就判定没命中。snippetTruncated 为 true 表示窗口两端之外还有内容：能回答就直接回答，但涉及"一共几台/几行"这类完整性判断时，要用 kb_read 取全文核对这一节，不要凭窗口里的行数推断总数。需要更长上下文时才用 kb_read，不要用终端打开原始文件来核对。',
+  // 真机证据（0.7.32）：模型显式传 maxChars:60000/120000 拿到 49 931 字，超过框架落盘阈值，
+  // 结果被存成临时文件，于是它改用 grep 落盘文件 + 用 Python 开原始 xlsx，一轮 147 秒。
+  // 正文有安全上限，所以"读全文"只能靠 offset 分段；这条说明必须和工具描述说同一件事。
+  `- kb_read 一次只返回一段正文（默认 ${KB_READ_DEFAULT_MAX_CHARS} 字，安全上限 ${KB_READ_SAFE_MAX_CHARS}，传更大的 maxChars 也只会被压到这个上限）。要读长文档就分段：先用 offset:0，把结果里的 nextOffset 原样当成下一次的 offset，直到 hasMore 为 false；不要为了绕过上限去加大 maxChars，也不要改用终端读原始文件。`,
   '- 内部资料问题不要开终端或写脚本去验证：索引就是权威来源。只有用户明确要求操作文件、跑命令时才用终端。',
 ]);
 

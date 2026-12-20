@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { KB_PROMPT_SECTION, KB_USAGE_LINES, createKbSectionText } from '../src/kb/prompt.mjs';
-import { toLosslessJson } from '../src/kb/tools-impl.mjs';
+import { KB_READ_SAFE_MAX_CHARS, toLosslessJson } from '../src/kb/tools-impl.mjs';
 import {
   KB_DISABLED,
   KB_TOOL_NAMES,
@@ -276,6 +276,41 @@ test('the tool body re-checks the switch before it delegates, so a closed switch
   assert.match(blocks[0].text, /doc-1/);
   assert.equal(openSearch.parameters.type, 'object');
   assert.deepEqual([...openSearch.parameters.required], ['query']);
+});
+
+test('kb_read 的 schema 不再诱导大值：描述写出安全上限，并把"要更多正文"指向 offset 分段', () => {
+  // 0.7.32 的现场归因：描述里写着"硬顶 120000，需要更多正文时显式传更大的值"，模型就照着
+  // 传了 60000 / 120000，拿到 49 931 字 → 超过框架落盘阈值 → 结果被存成临时文件 → 模型去
+  // grep 文件、开 xlsx，一轮 147 秒。描述是模型唯一的说明书，所以它必须和实现同源，并且
+  // 不能再把一个"更大的上限"写成解法。
+  const definitions = createKbToolDefinitions({
+    search: async () => ({}),
+    read: async () => ({}),
+    index: async () => ({}),
+    isEnabledForSession: () => true,
+  });
+  const read = definitions.find((definition) => definition.name === 'kb_read');
+  const properties = read.parameters.properties;
+
+  // 分段读的入口必须在 schema 里，否则安全上限之下长文档根本读不完。
+  assert.ok(properties.offset, 'kb_read 必须接受 offset');
+  assert.equal(String(properties.offset.type), 'integer');
+  assert.match(properties.offset.description, /默认 0/u);
+
+  const maxChars = properties.maxChars.description;
+  assert.match(maxChars, new RegExp(String(KB_READ_SAFE_MAX_CHARS), 'u'),
+    '描述里必须写明安全上限');
+  assert.match(maxChars, /offset/u, '"要更多正文"必须指向 offset 分段');
+  assert.doesNotMatch(maxChars, /硬顶\s*1[2]?\s?0{3,}|硬顶/u,
+    '描述里不能再用"硬顶"这种把大值写成方案的措辞');
+  assert.match(read.description, /offset/u, '工具描述本身也要说明分段读');
+
+  // 提示词是常驻说明书，它必须和 schema 说同一件事：读更多 = 换 offset，不是加大 maxChars。
+  const promptText = KB_USAGE_LINES.join('\n');
+  assert.match(promptText, /nextOffset/u, '提示词必须给出分页的走法');
+  assert.match(promptText, /offset/u);
+  assert.match(promptText, new RegExp(String(KB_READ_SAFE_MAX_CHARS), 'u'),
+    '提示词里的安全上限必须与实现同源');
 });
 
 test('toLosslessJson：上游畸形字段不得让整个工具结果无法 JSON 往返', () => {

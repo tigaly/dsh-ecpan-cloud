@@ -13,6 +13,7 @@ import {
   KB_NO_EVIDENCE,
   KB_READ_DEFAULT_MAX_CHARS,
   KB_READ_MAX_CHARS,
+  KB_READ_SAFE_MAX_CHARS,
   KB_SEARCH_LIMIT_DEFAULT,
   KbToolImplError,
   createKbIndex,
@@ -779,9 +780,15 @@ test('kb_read truncates to maxChars, reports the full length, and never returns 
   assert.equal(cut.text.length, 6_000, '服务出去的是完整默认上限');
   assert.equal(cut.maxChars, 6_000);
 
-  // The hard top is a clamp, not an error; a non-positive or fractional bound is.
+  // The ceiling is a clamp, not an error; a non-positive or fractional bound is.
+  // 999 999 is pulled down to the **safe** cap: 120 000 stays the internal fetch ceiling
+  // and is no longer reachable from a call. The field bug this pins: on 0.7.32 the model
+  // read "硬顶 120000" in this very description, passed 60 000/120 000 explicitly, got a
+  // 49 931-character result, the framework spilled it to a temp file, and the turn ended
+  // up grepping the file (147 s on one API, 37 s on the other).
   const clamped = await short({ citationId: token, maxChars: 999_999 });
-  assert.equal(clamped.maxChars, KB_READ_MAX_CHARS);
+  assert.ok(KB_READ_SAFE_MAX_CHARS < KB_READ_MAX_CHARS, '安全上限必须真的低于内部真上限');
+  assert.equal(clamped.maxChars, KB_READ_SAFE_MAX_CHARS);
   assert.equal(clamped.truncated, false);
   await assert.rejects(
     short({ citationId: token, maxChars: 0 }),
@@ -807,6 +814,191 @@ test('kb_read truncates to maxChars, reports the full length, and never returns 
 
   // Nothing reached readKnowledge for any of the refused calls above.
   assert.equal(reads.length, 1, 'exactly one body fetch: the truncated read');
+});
+
+/* -------------------------------------------------------------------------- */
+/* 6b. 正文安全上限 + offset 分段：显式大值也压得住，长文档靠游标读完        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A body long enough to need several pages, with unique head/tail markers.
+ *
+ * The markers matter: a length assertion cannot tell page one from page two, and "did
+ * the model get the *tail*" is the question paging exists to answer.
+ */
+function pagedBody(chars = 24_000) {
+  const head = '首段特征词-HEAD';
+  const tail = '末段特征词-TAIL';
+  return head + '数'.repeat(Math.max(0, chars - head.length - tail.length)) + tail;
+}
+
+/**
+ * A `kb_read` whose reader behaves like the real one.
+ *
+ * `readLatest` is handed a **fetch** bound (`offset + page`, see `fetchCharsOf`) and
+ * returns that many characters from the document's start, plus the document's real
+ * length — exactly what `localBodyOf` does with a stored body.
+ */
+function pagedReadOf(text, reads = []) {
+  return createKbRead({
+    decode: async () => ({ ok: true, payload: {} }),
+    verdict: async () => ({ ok: true }),
+    readKnowledge: async () => ({ text, totalChars: text.length }),
+    readLatest: async ({ documentId, maxChars }) => {
+      reads.push({ documentId, maxChars });
+      return { text: text.slice(0, maxChars), totalChars: text.length };
+    },
+    now: () => CLOCK,
+  });
+}
+
+test('kb_read 显式 maxChars:120000 也超不过安全上限：正文 ≤ 13000、truncated、hasMore、全文长度', async () => {
+  // 取值依据：同一台机器、同一条落盘路径下实测 13 618 字不落盘 / 49 931 字落盘，
+  // 安全上限取 13 000（低于安全线，留约 600 字给结果外壳的 JSON 开销）。
+  assert.equal(KB_READ_SAFE_MAX_CHARS, 13_000, '安全上限必须钉死在被验证过的值上');
+  assert.ok(KB_READ_SAFE_MAX_CHARS < 13_618, '安全上限必须低于实测落盘线 13 618');
+
+  const text = pagedBody(24_000);
+  const reads = [];
+  const read = pagedReadOf(text, reads);
+  const result = await read({ documentId: 'doc-long', mode: 'latest', maxChars: 120_000 });
+
+  assert.equal(result.maxChars, KB_READ_SAFE_MAX_CHARS, '显式大值被压到安全上限，而不是报错');
+  assert.equal(result.text.length, KB_READ_SAFE_MAX_CHARS, '返回的正文最多就这么长');
+  assert.equal(result.returnedChars, KB_READ_SAFE_MAX_CHARS);
+  assert.equal(result.offset, 0);
+  assert.equal(result.truncated, true, '还有没返回的正文');
+  assert.equal(result.hasMore, true);
+  assert.equal(result.textLength, text.length, 'textLength 是全文长度，不是这一段的长度');
+  assert.equal(result.nextOffset, KB_READ_SAFE_MAX_CHARS, '下一段从上一段结尾开始');
+  const payloadLength = JSON.stringify(kbModelView(result)).length;
+  assert.ok(payloadLength < 13_618,
+    `显式 120000 的请求实际给出 ${payloadLength} 字的 payload，必须仍低于落盘线`);
+
+  // 读取器被要求取回的正是 offset + 本页上限，所以分页时那一段真的在取回窗口里。
+  assert.deepEqual(reads, [{ documentId: 'doc-long', maxChars: KB_READ_SAFE_MAX_CHARS }]);
+
+  // maxChars 仍可调小（安全上限只是天花板，不是唯一的取值）。
+  const smaller = await read({ documentId: 'doc-long', mode: 'latest', maxChars: 2_000 });
+  assert.equal(smaller.maxChars, 2_000);
+  assert.equal(smaller.text.length, 2_000);
+  assert.equal(smaller.hasMore, true);
+
+  // 引用入口与 documentId 入口共用同一个上限：两条路都不能是绕过口。
+  const byCitation = createKbRead({
+    decode: async () => ({ ok: true, payload: { documentId: 'doc-long', revision: { parserVersion: 2 } } }),
+    verdict: async () => ({ ok: true }),
+    readKnowledge: async () => ({ text, totalChars: text.length }),
+    now: () => CLOCK,
+  });
+  const cited = await byCitation({ citationId: 'citation-1', maxChars: 120_000 });
+  assert.equal(cited.maxChars, KB_READ_SAFE_MAX_CHARS);
+  assert.equal(cited.text.length, KB_READ_SAFE_MAX_CHARS);
+  assert.equal(cited.hasMore, true);
+  assert.equal(cited.textLength, text.length);
+});
+
+test('kb_read offset 分段读：两段拼接含首尾特征词、第二段不同，从头翻到尾就是全文', async () => {
+  const text = pagedBody(24_000);
+  const read = pagedReadOf(text);
+
+  const first = await read({ documentId: 'doc-long', mode: 'latest', maxChars: 120_000 });
+  const second = await read({
+    documentId: 'doc-long', mode: 'latest', maxChars: 120_000, offset: first.returnedChars,
+  });
+  assert.equal(first.offset, 0);
+  assert.equal(second.offset, first.returnedChars);
+  assert.notEqual(second.text, first.text, '第二段必须是另一段正文，不能重复第一段');
+  assert.equal(second.text, text.slice(first.returnedChars, first.returnedChars * 2));
+
+  const joined = first.text + second.text;
+  assert.ok(joined.startsWith('首段特征词-HEAD'), '两段拼起来仍从原文第一段开始');
+  assert.equal(joined, text.slice(0, 2 * KB_READ_SAFE_MAX_CHARS), '两段是相邻的两段');
+
+  // 用默认页长从头翻到尾：nextOffset 一路接下去，最后一页给出尾部的特征词。
+  let cursor = 0;
+  let pages = 0;
+  let whole = '';
+  for (;;) {
+    const page = await read({ documentId: 'doc-long', mode: 'latest', offset: cursor });
+    pages += 1;
+    assert.equal(page.offset, cursor);
+    assert.equal(page.textLength, text.length, '每一页都报全文长度');
+    whole += page.text;
+    if (!page.hasMore) break;
+    assert.equal(page.truncated, true);
+    assert.equal(page.nextOffset, cursor + page.returnedChars, 'nextOffset = offset + returnedChars');
+    cursor = page.nextOffset;
+    assert.ok(pages < 50, '分页必须终止');
+  }
+  assert.equal(pages, Math.ceil(text.length / KB_READ_DEFAULT_MAX_CHARS), '按默认页长正好这么多页');
+  assert.equal(whole, text, '从 0 一路翻到尾拿到的就是全文');
+  assert.ok(whole.startsWith('首段特征词-HEAD'));
+  assert.ok(whole.endsWith('末段特征词-TAIL'), '最后一段读到了尾部特征词');
+});
+
+test('kb_read offset 越界不抛错：空正文 + hasMore:false + textLength 仍正确', async () => {
+  const text = pagedBody(3_000);
+  const read = pagedReadOf(text);
+
+  const over = await read({ documentId: 'doc-long', mode: 'latest', offset: text.length + 5_000 });
+  assert.equal(over.text, '', '越界时正文为空，但调用本身成功');
+  assert.equal(over.returnedChars, 0);
+  assert.equal(over.hasMore, false, '越界不能声称还有下一页，否则分页循环停不下来');
+  assert.equal(over.truncated, false);
+  assert.equal(over.offset, text.length + 5_000);
+  assert.equal(over.textLength, text.length, '越界时 textLength 仍是全文长度');
+  assert.match(over.notice, /offset 超出全文长度/u, '必须明确写出越界原因');
+  assert.equal('nextOffset' in over, false, '没有下一页时不报 nextOffset');
+
+  // offset 恰好等于全文长度也没有字符可返回：同样不抛错。
+  const edge = await read({ documentId: 'doc-long', mode: 'latest', offset: text.length });
+  assert.equal(edge.text, '');
+  assert.equal(edge.hasMore, false);
+  assert.equal(edge.textLength, text.length);
+
+  // 读取器只给回前 2 000 字、但知道全文 3 000 字：offset 落在可读窗口之后，
+  // 这是另一种"读不到"，原因不同（不是越界），照样不抛错、不循环。
+  const prefixOnly = createKbRead({
+    decode: async () => ({ ok: true, payload: {} }),
+    verdict: async () => ({ ok: true }),
+    readKnowledge: async () => ({ text: text.slice(0, 2_000), totalChars: text.length }),
+    readLatest: async () => ({ text: text.slice(0, 2_000), totalChars: text.length }),
+    now: () => CLOCK,
+  });
+  const unreachable = await prefixOnly({ documentId: 'doc-long', mode: 'latest', offset: 2_500 });
+  assert.equal(unreachable.text, '');
+  assert.equal(unreachable.hasMore, false);
+  assert.equal(unreachable.textLength, text.length);
+  assert.match(unreachable.notice, /offset 超出本次可读正文/u);
+
+  // 非法游标是具名拒绝，绝不静默归零：归零会让分页循环在第一页打转。
+  await assert.rejects(
+    read({ documentId: 'doc-long', mode: 'latest', offset: -1 }),
+    rejection((error) => error.code === 'KB_INVALID_ARGUMENT'),
+  );
+  await assert.rejects(
+    read({ documentId: 'doc-long', mode: 'latest', offset: 1.5 }),
+    rejection((error) => error.code === 'KB_INVALID_ARGUMENT'),
+  );
+});
+
+test('kb_read 默认参数下不落盘：模型看到的 payload 低于实测安全线，分页字段都在白名单里', async () => {
+  const text = pagedBody(24_000);
+  const read = pagedReadOf(text);
+  const result = await read({ documentId: 'doc-long', mode: 'latest' });
+
+  assert.equal(result.maxChars, KB_READ_DEFAULT_MAX_CHARS);
+  assert.equal(result.text.length, KB_READ_DEFAULT_MAX_CHARS);
+  assert.equal(result.hasMore, true);
+
+  const view = kbModelView(result);
+  for (const field of ['offset', 'returnedChars', 'hasMore', 'nextOffset', 'textLength', 'maxChars']) {
+    assert.ok(field in view, `模型必须看得到 ${field}，否则分段读无从下手`);
+  }
+  const payloadLength = JSON.stringify(view).length;
+  assert.ok(payloadLength < 13_000,
+    `默认结果 ${payloadLength} 字必须低于安全线 13 000（实测落盘线 13 618）`);
 });
 
 /* -------------------------------------------------------------------------- */

@@ -17,6 +17,13 @@ import {
   chunkDocumentText,
   flattenDocumentText,
 } from '../src/kb/index-store.mjs';
+import {
+  KB_READ_DEFAULT_MAX_CHARS,
+  KB_READ_MAX_CHARS,
+  KB_READ_SAFE_MAX_CHARS,
+  createKbRead,
+  kbModelView,
+} from '../src/kb/tools-impl.mjs';
 
 /**
  * The local knowledge index, asserted against the five gates that matter.
@@ -776,4 +783,105 @@ test('documentsAtPath 按 path 反查（path 不是键）；rewrite:true 绕过 
   assert.match(index.bodyFor('doc-a').text, /液氮冷速/u, 'bodies 跟着换成新正文');
   assert.deepEqual(index.search({ query: '退火温度' }), [], '旧正文必须从检索词里消失');
   assert.equal(index.search({ query: '液氮冷速' }).length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Case 8: kb_read over the **real** store — the safe cap and offset paging.
+// ---------------------------------------------------------------------------
+
+/**
+ * `src/index.mjs`'s `localBodyOf` hands the store a fixed 120 000-character fetch bound
+ * (`KB_READ_FETCH_MAX_CHARS`) whatever `maxChars` the model asked for: the *fetch* window
+ * and the *page* are different things, and the store's own `totalChars` is what keeps a
+ * cut legible. This double keeps that split honest on a real index file.
+ */
+function localReadLatestOf(index, fetchChars = 120_000) {
+  return async ({ documentId }) => index.bodyFor(documentId, fetchChars);
+}
+
+test('真索引上 kb_read 的单次正文不超过安全上限，offset 能把整篇读完（含尾部）', async (t) => {
+  const { open } = await fixture(t, 'read-cap-');
+  const index = open({ spaceKey: spaceKey() });
+
+  // The field workbook that produced the spill: ~110 000 characters of readable text
+  // (215 chunks in the local index), with a head and a tail a test can look for.
+  // 100 000 characters of source is deliberate: the chunked body this store serves is
+  // ~11% longer, and it must stay under the 120 000-character **fetch** ceiling
+  // (`KB_READ_FETCH_MAX_CHARS`) — that ceiling is why `readWindowOf` has a "past the
+  // readable window" branch at all, and it is asserted separately in `kb-tools-impl`.
+  const head = '标题：资产盘点-现网';
+  const tail = '末行：合计 237 台';
+  const source = head + '数'.repeat(100_000 - head.length - tail.length) + tail;
+  index.upsertDocument({
+    documentId: 'doc-long',
+    revision: { md5: 'c'.repeat(32), version: 4, parserVersion: 1 },
+    title: '资产盘点-现网.xlsx',
+    path: '数智能力开发组管理总控表/资产盘点-现网.xlsx',
+    dirId: 'dir-1',
+    text: source,
+    parserVersion: 1,
+  });
+  // The body this store serves is the chunked text joined with `\n\n` (512-character
+  // chunks with 50 characters of overlap), so it is a little longer than the source —
+  // and it is the *stored* body, not the source, that `kb_read` pages through.
+  const body = index.bodyFor('doc-long', 1_000_000).text;
+  const characterCount = body.length;
+  assert.ok(characterCount > 100_000, '正文足够长，远超声明的安全上限');
+  assert.ok(characterCount < 120_000, '正文在单次取回窗口之内，尾段可读');
+  assert.equal(index.bodyFor('doc-long').totalChars, characterCount, '索引知道全文长度');
+  assert.ok(body.startsWith(head), '存下来的正文保留首行');
+  assert.ok(body.endsWith(tail), '存下来的正文保留尾行');
+
+  const read = createKbRead({
+    decode: async () => ({ ok: false, code: 'CITATION_MALFORMED' }),
+    verdict: async () => ({ ok: true }),
+    readKnowledge: async () => ({ text: '' }),
+    readLatest: localReadLatestOf(index),
+    now: () => 1_700_000_000_000,
+  });
+
+  // Explicit 120 000 — exactly what the model passed on 0.7.32 — is clamped, and the
+  // result stays under the measured spill line (13 618 characters).
+  const explicit = await read({ documentId: 'doc-long', mode: 'latest', maxChars: 120_000 });
+  assert.equal(explicit.maxChars, KB_READ_SAFE_MAX_CHARS, '显式 120000 被压到安全上限');
+  assert.ok(KB_READ_MAX_CHARS > KB_READ_SAFE_MAX_CHARS, '120000 仍是内部真上限');
+  assert.equal(explicit.returnedChars, KB_READ_SAFE_MAX_CHARS);
+  assert.equal(explicit.text.length, KB_READ_SAFE_MAX_CHARS);
+  assert.equal(explicit.text.slice(0, 40), body.slice(0, 40), '首页从正文第一字开始');
+  assert.equal(explicit.textLength, characterCount, 'textLength 是全文长度');
+  assert.equal(explicit.truncated, true);
+  assert.equal(explicit.hasMore, true);
+  assert.equal(explicit.nextOffset, KB_READ_SAFE_MAX_CHARS);
+  const explicitPayload = JSON.stringify(kbModelView(explicit)).length;
+  assert.ok(explicitPayload < 13_618,
+    `显式 120000 的请求实际给出 ${explicitPayload} 字 payload，必须低于实测落盘线`);
+
+  // The default page, followed through `nextOffset`, reconstructs the document exactly —
+  // including the tail an answer about "一共几台" actually needs.
+  let cursor = 0;
+  let pages = 0;
+  let whole = '';
+  for (;;) {
+    const page = await read({ documentId: 'doc-long', mode: 'latest', offset: cursor });
+    pages += 1;
+    assert.equal(page.textLength, characterCount);
+    whole += page.text;
+    if (!page.hasMore) break;
+    assert.equal(page.nextOffset, cursor + page.returnedChars);
+    cursor = page.nextOffset;
+    assert.ok(pages < 40, '分页必须终止');
+  }
+  assert.equal(whole.length, characterCount, '从头翻到尾的长度就是全文长度');
+  assert.ok(whole.startsWith(head));
+  assert.ok(whole.endsWith(tail), '最后一段确实读到了尾行');
+  assert.equal(whole.slice(10_000, 10_040), body.slice(10_000, 10_040), '中段也逐字一致');
+  assert.equal(pages, Math.ceil(characterCount / KB_READ_DEFAULT_MAX_CHARS));
+
+  // Past the end: an empty page that says why, not a thrown error (a throw is what sent
+  // the model to `grep` the spill file and open the workbook with Python).
+  const over = await read({ documentId: 'doc-long', mode: 'latest', offset: characterCount + 1 });
+  assert.equal(over.text, '');
+  assert.equal(over.hasMore, false);
+  assert.equal(over.textLength, characterCount);
+  assert.match(over.notice, /offset 超出全文长度/u);
 });

@@ -37,7 +37,13 @@
 // The one thing this layer does not own: the *shape* of a hit's presentation. The
 // body module owns that shape (`./tools-impl.mjs`), so the output hook delegates to
 // it instead of carrying a second copy that could drift.
-import { kbModelView, kbPresentationMeta, toLosslessJson } from './tools-impl.mjs';
+import {
+  KB_READ_DEFAULT_MAX_CHARS,
+  KB_READ_SAFE_MAX_CHARS,
+  kbModelView,
+  kbPresentationMeta,
+  toLosslessJson,
+} from './tools-impl.mjs';
 
 /**
  * The three tool names this switch owns. Frozen because it doubles as the deny
@@ -183,8 +189,20 @@ const KB_READ_PARAMETERS = deepFreeze({
     },
     maxChars: {
       type: 'integer',
-      description: '正文返回上限，默认 6000（默认值刻意压在大结果落盘阈值以下，避免框架把正文存成文件后再让模型二次读取），硬顶 120000。'
-        + '需要更多正文时显式传更大的值；truncated 为 true 时 textLength 仍是全文长度，可据此判断还差多少。',
+      // 这两个数字从实现里取，不写死：它们曾经以 `硬顶 120000` 的形式写在描述里，而模型
+      // 恰好照着它显式传了 60000/120000，拿到 49 931 字，超过落盘阈值被框架存成临时文件，
+      // 只好去 grep 文件。描述与实现同源，是这类"文档诱导出的 bug"的唯一长期解法。
+      description: `单次返回的正文上限，默认 ${KB_READ_DEFAULT_MAX_CHARS}，安全上限 ${KB_READ_SAFE_MAX_CHARS}。`
+        + `传更大的值只会被压到 ${KB_READ_SAFE_MAX_CHARS}，不会报错——单次结果超过这个长度会被框架落盘成文件，`
+        + '模型只能看到首尾，反而更慢。要多读正文请用 offset 分段，不要加大这个值；'
+        + 'truncated 为 true 时 textLength 仍是全文长度，可据此判断还差多少。',
+    },
+    offset: {
+      type: 'integer',
+      description: '从正文第 offset 个字符（0 起算）开始返回，默认 0。'
+        + '长文档分段读：第一段用 offset:0，之后把上一次结果里的 nextOffset（= offset + returnedChars）'
+        + '原样传回来，直到 hasMore 为 false。'
+        + 'offset 超过全文长度不报错：返回空正文、hasMore:false、正确的 textLength，并在 notice 里说明。',
     },
   },
   required: [],
@@ -430,7 +448,9 @@ export function createKbToolDefinitions({
       name: 'kb_read',
       description: '用 kb_search 命中里的 documentId + mode:"latest" 取回该文档的最新正文；'
         + '若宿主提供了引用句柄，也可用 citationId 精确取回那一版（模型通常拿不到它）。'
-        + '调用前会重新校验授权、祖先链与 revision。',
+        + '调用前会重新校验授权、祖先链与 revision。'
+        + `单次只返回一段正文（≤ ${KB_READ_SAFE_MAX_CHARS} 字，整段结果不进落盘）：`
+        + '更长文档用 offset 接着读，结果里的 offset / returnedChars / hasMore / nextOffset 说明这一段在哪、下一段从哪开始。',
       parameters: KB_READ_PARAMETERS,
       output: KB_OUTPUT,
       execute(args, exec) {

@@ -478,8 +478,10 @@ test('seam：kb_index 的 paths 经工具层真的只抓目标目录（其余目
   // `installKbTools` 里那几行转发（`createKbIndex` → `runIndex` → `ingestGrantedRoots`）此前
   // 没有任何端到端覆盖：两个模块各有测试，但转发里字段写错时两端都不会红。
   // 这条只断言能可靠证明的部分——`paths` 生效时抓取从目标文件所在目录开始，而不是空间根。
-  // `mode:'full'` 的强制重读由 `test/kb-tools-impl.test.mjs` 与 `test/kb-ingest.test.mjs`
-  // 分别覆盖；这条不声明覆盖它（变异实验显示：只删 `mode` 转发，本文件不会红）。
+  // `mode:'full'` 的强制重读确实被本文件的第一条 seam 覆盖，但要按整条转发来理解：
+  // `kb_index` 同时送 `mode:'full'` 与 `force:true`，`ingestGrantedRoots` 里是
+  // `forced = force === true || mode === 'full'`，所以只删其中一条不会红（冗余），
+  // **两条都删**才会让第一条 seam 报 `mode:"full" 必须跳过续跑探针、真的重读一次`。
   const dataDir = await tempDir('e2e-seam-paths-');
   const artifactPath = join(dataDir, 'leased-body.txt');
   await writeFile(artifactPath, BODY_TEXT, 'utf8');

@@ -1,6 +1,6 @@
 {
   "name": "@tigaly/dsh-ecpan-cloud",
-  "version": "0.7.35",
+  "version": "0.7.36",
   "private": false,
   "description": "Standalone Ecpan cloud content for DeepSeek Harness: vendored cloud adapters, a self-owned lazy CDP target pool, official-connector identity verification, exact Service Grants and redacted audit.",
   "type": "module",
@@ -8,7 +8,8 @@
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./icon": "./icon.svg"
   },
   "files": [
     "lib",
@@ -17,7 +18,8 @@
     "docs",
     "README.md",
     "scripts/extract-document.py",
-    "scripts/extract"
+    "scripts/extract",
+    "icon.svg"
   ],
   "dsh": {
     "bundle": {

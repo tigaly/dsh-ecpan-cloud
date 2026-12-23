@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" role="img" aria-label="Ecpan Cloud">
+  <g transform="scale(0.36)">
+    <path fill="#2A55C8" fill-rule="evenodd" transform="rotate(0 50 50)" d="M21 26C21 13 36 2 50 2Q65 2 74 14Q81 11 89 22Q81 23 78 20Q77 28 64 29Q64 22 70 18C61 15 59 26 53 33Q44 44 32 40C25 38 21 32 21 26Z M29.2 26a3.8 3.8 0 1 1 7.6 0a3.8 3.8 0 1 1 -7.6 0Z"/>
+    <path fill="#4C8DFF" fill-rule="evenodd" transform="rotate(120 50 50)" d="M21 26C21 13 36 2 50 2Q65 2 74 14Q81 11 89 22Q81 23 78 20Q77 28 64 29Q64 22 70 18C61 15 59 26 53 33Q44 44 32 40C25 38 21 32 21 26Z M29.2 26a3.8 3.8 0 1 1 7.6 0a3.8 3.8 0 1 1 -7.6 0Z"/>
+    <path fill="#16B0D0" fill-rule="evenodd" transform="rotate(240 50 50)" d="M21 26C21 13 36 2 50 2Q65 2 74 14Q81 11 89 22Q81 23 78 20Q77 28 64 29Q64 22 70 18C61 15 59 26 53 33Q44 44 32 40C25 38 21 32 21 26Z M29.2 26a3.8 3.8 0 1 1 7.6 0a3.8 3.8 0 1 1 -7.6 0Z"/>
+  </g>
+</svg>

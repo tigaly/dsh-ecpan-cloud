@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Cloud Space cloud content",
+    "description": "Reads the personal drive, group spaces, the knowledge base, collaborative documents and WPS, gated by exact Service Grants and redacted audit. Configured on the Cloud Space page in the left navigation. One of three Cloud Space plugins: install it together with the connector and policy.",
+    "detail": "docs/DETAIL.md"
+  }
+}
